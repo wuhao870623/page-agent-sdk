@@ -158,6 +158,66 @@ export async function run(ctx: TestCtx): Promise<void> {
     assert(err instanceof StreamMaxDurationError, '✓ 间隔看门狗关闭时总时长上限独立生效(ms<=0, maxMs>0)')
   }
 
+  // 慢时钟三用例(stall-attribution 修复回归,2026-12-23):
+  // 旧实现定时器回调里用 Date.now() >= deadline 重读时钟决定错误类型,定时器时钟与 Date.now()
+  // 粒度不一致时可早于 deadline 整毫秒点火(实测第 99ms),总时长超限被误报成普通停滞(sec-69
+  // 间歇失败的根因)。此处把 Date.now 桩成 1/10 速推进,「到点时时钟读数远未到截止」必然发生 ——
+  // 旧代码下确定性红,新代码(归因在排定时器时按受约束方定死)下绿。三个用例合计约 200ms;finally
+  // 还原为原函数(selftest runner 顺序 await 各模块,桩不会波及其他模块)。
+  {
+    const origNow = Date.now
+    let baseAt = 0
+    const install = (): void => {
+      baseAt = origNow()
+      ;(globalThis as { Date: DateConstructor }).Date.now = () => baseAt + (origNow() - baseAt) / 10
+    }
+    try {
+      install()
+      // R1:间隔看门狗关闭(ms=0)+ 上限 60ms,首 chunk 永不到达 → 必须报 MaxDuration(旧代码误报 Stalled,waitedMs=0)
+      {
+        let err: unknown
+        try {
+          await collect(withStallTimeout((async function* () { await new Promise(() => {}) })(), 0, 60))
+        } catch (e) { err = e }
+        assert(err instanceof StreamMaxDurationError, '✓ 慢时钟 R1:仅总时长生效时到点报 MaxDuration(旧代码误报 Stalled)')
+        assert(err instanceof StreamMaxDurationError && err.waitedMs === 60, '✓ 慢时钟 R1:waitedMs 反映上限值(旧代码为 0)')
+      }
+      // R2:间隔阈值远大于剩余时间(ms=5000, maxMs=60),吐一个后永挂 → race 受截止约束,报 MaxDuration
+      {
+        let err: unknown
+        try {
+          await collect(withStallTimeout(stallAfter(1), 5000, 60))
+        } catch (e) { err = e }
+        assert(err instanceof StreamMaxDurationError, '✓ 慢时钟 R2:race 受截止约束时到点报 MaxDuration(旧代码误报 Stalled)')
+        assert(err instanceof StreamMaxDurationError && err.waitedMs === 60, '✓ 慢时钟 R2:waitedMs 反映上限值')
+      }
+      // R3:间隔阈值就是收口约束(ms=60, maxMs=5000),吐一个后永挂 → 仍报 Stalled(反向不误判)
+      {
+        let err: unknown
+        try {
+          await collect(withStallTimeout(stallAfter(1), 60, 5000))
+        } catch (e) { err = e }
+        assert(err instanceof StreamStalledError && !(err instanceof StreamMaxDurationError), '✓ 慢时钟 R3:间隔约束收口仍报 Stalled(反向不误判)')
+      }
+    } finally {
+      ;(globalThis as { Date: DateConstructor }).Date.now = origNow
+    }
+  }
+
+  // 起点参数 startedAt(stall-launch-max,4.29.2):总时长从调用方给的起点计 —— 流启动阶段(等首个 chunk)
+  // 的耗时要计入单次调用总时长,否则上限可被超出最多一倍。不传起点时仍从包一层那一刻起计(上面的用例)。
+  {
+    const hang = (): AsyncGenerator<number> => (async function* () { await new Promise(() => {}) })()
+    const t0 = Date.now()
+    let err: unknown
+    try { await collect(withStallTimeout(hang(), 0, 60, t0 - 30)) } catch (e) { err = e }
+    assert(err instanceof StreamMaxDurationError && Date.now() - t0 < 55, '✓ 起点早于当前 30ms:上限 60ms 只剩约 30ms,随即判总时长超限(不计起点则要等满 60ms)')
+    const t1 = Date.now()
+    let err2: unknown
+    try { await collect(withStallTimeout(hang(), 0, 60, t1 - 200)) } catch (e) { err2 = e }
+    assert(err2 instanceof StreamMaxDurationError && Date.now() - t1 < 20, '✓ 起点已在截止之后:不等首个 chunk 立即判总时长超限')
+  }
+
   console.log('\n[fix-hang-and-feedback · skills fetch 超时分类]')
   {
     // stub fetch:abort 时以 AbortError 拒(等价 fetchWithTimeout 30s 到点 abort 的形态)

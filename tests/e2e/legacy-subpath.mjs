@@ -3,6 +3,7 @@
 import * as fs from 'fs'
 import { createRequire } from 'node:module'
 import { setupEnv, createAssert, FAKE_LLM, z } from './_helpers.mjs'
+import { limitBytes } from '../size-budget.mjs'  // 体积阈值单一真相源(fix-stall-attribution-and-size-guard 2026-12-23;不再硬编码)
 
 const LEGACY_DIST = new URL('../../dist/page-agent-sdk.legacy.js', import.meta.url)
 const MAIN_DIST = new URL('../../dist/page-agent-sdk.js', import.meta.url)
@@ -70,11 +71,12 @@ export async function run() {
     }
   }
 
-  console.log('[e2e:legacy-subpath] 体积:全量打包(es2017 + anthropic inline)≤ 3.35MB')
+  console.log('[e2e:legacy-subpath] 体积:全量打包(es2017 + anthropic inline)≤ 预算阈值(tests/size-budget.mjs)')
   {
     const sizeKB = fs.statSync(LEGACY_DIST).size / 1024
+    const maxKB = limitBytes('legacy') / 1024
     assert(sizeKB > 1000, `bundle 非空且量级正确(${sizeKB.toFixed(0)}KB,全量打包)`)
-    assert(sizeKB <= 3350, `bundle ≤ 3.35MB(实测 ${sizeKB.toFixed(0)}KB;超阈说明意外依赖被拉入)`) // 3.35MB:drawer-resize 增量后重校(size-check 同口径 3.55MB 为 gzip 前上限)
+    assert(sizeKB <= maxKB, `bundle ≤ ${(maxKB / 1024).toFixed(2)}MB(实测 ${sizeKB.toFixed(0)}KB;超阈说明意外依赖被拉入)`) // 阈值与 size-check 同源(此前 e2e 另设 3350KB 双轨,已收口单一真相源)
   }
 
   return { pass: ctx.pass, fail: ctx.fail }

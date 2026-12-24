@@ -757,3 +757,9 @@ A3 曾写「116 个模块」,实测 sec-*.ts = **115**(runner import 同数)—�
 ## 2026-10-23(4.28.0 发布后修复批的发现登记)
 
 - **测试模块类型卫生欠账(~113 处,被 sec-137 tsgo 解析误报掩盖)**:2026-10-23 修复批试图改写 sec-137.ts:43 的 `async () => ({…, status: 'done' as const})`(TS7/tsgo 对该形态报 7 个 TS1003/1005 语法错,tsx/esbuild 正常所以 npm test 恒绿)—— 改后 tsc 输出从 7 涨到 113:原语法错一直在**压制全 `__tests__` 树的语义检查输出**,底下沉着 ~106 处存量松动(TS2339×47 / TS2722×19 / TS2532×12 / TS6133×10 / 其余类型不匹配,散布 sec-75/104-134 等十余模块,多为手写 stub 漂移与未用变量)。已回退该改写(7 个噪声 < 113 个噪声);项目门禁本就显式过滤 `__tests__`,运行时零影响。**重启触发**:想要 IDE/tsc 零噪声或把 CI 升级为全量 tsc 门禁时专项清理 —— 届时顺手改写 sec-137 该行(块体 return)一并解锁。
+
+## 2026-12-23(fix-stall-attribution-and-size-guard 实施登记:两项不做)
+
+- **单调时钟 deadline(streamMaxDurationMs 计时基准)**:系统时钟回拨会延长单次流的总时长、前跳会提前截止。不做理由:真实环境零报告;`withStallTimeout` 循环头的墙钟检查(`remain <= 0`)与「排定时器定归因」新形态下,单调时钟改造要把 deadline 换成 performance.now 基准并重推全部慢时钟用例,收益不成比例。重启触发条件:任一集成方报告系统时钟事件(NTP 校正/虚拟机挂起恢复)导致的流提前截止或多跑。
+- **主 spec 全量迁入 OpenSpec CLI 布局**:`openspec/specs/page-agent-core.md` 是 legacy 单文件布局(65 条 requirement、0 个 scenario),CLI 2.2.0 不识别(不进 `list --specs`;对它写 MODIFIED 增量归档会被拒)。本次只手工修正其 headless 体积句(引用式,不再内嵌数字)。不做理由:迁入后 `validate --all --strict` 会大面积报红,须逐条补 scenario,是独立文档债。重启触发条件:下一次需要对该 spec 写 MODIFIED 增量的 change(届时一并迁移该条),或维护者决定统一 specs 布局。
+- 另:2026-12-23/24 全项目团队评审(11 域 60 条已核实发现,P1×22)报告在 `local/review-2026-12-23/REPORT.md`(gitignore);五条数据丢失类已立 change `fix-silent-data-loss`,其余待按 REPORT §四顺序立项。

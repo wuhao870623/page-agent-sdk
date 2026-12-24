@@ -43,6 +43,7 @@ import { run as runEvidenceAudit } from './e2e/evidence-audit.mjs'
 import { run as runEvalToolkit } from './e2e/eval-toolkit.mjs'
 import { run as runAutoTitle } from './e2e/auto-title.mjs'
 import { run as runFullStack } from './e2e/full-stack.mjs'
+import { run as runSizeBudget } from './e2e/size-budget.mjs'
 
 const modules = [
   ['systemprompt', runSystemprompt],
@@ -87,6 +88,7 @@ const modules = [
   ['eval-toolkit', runEvalToolkit],
   ['auto-title', runAutoTitle],
   ['full-stack', runFullStack],
+  ['size-budget', runSizeBudget],
 ]
 
 let totalPass = 0, totalFail = 0

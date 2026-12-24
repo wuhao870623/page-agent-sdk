@@ -56,29 +56,38 @@ export class EmptyLLMResponseError extends Error {
   }
 }
 
-/** 默认流总时长上限 10min:flash 生成大组件实测 3-7min 单流,留裕量;黑洞实测冻结 7min+ 永不恢复 */
+/** 默认流总时长上限 30min(行内注记为 2026-08-28 抬升的缘由;此前注释写的 10min 已过期) */
 export const DEFAULT_STREAM_MAX_DURATION_MS = 1_800_000  // 30min(2026-08-28 抬升:100K+ token 输出生成需 20min+,600s 会掐死合法长生成;空转仍由 stall 看门狗 90s 主防)
 
 /**
  * 包一层 chunk 间隔超时 + 可选总时长上限。ms<=0 且 maxMs<=0 → 原样透传(全关闭)。
+ * startedAt:总时量的起点时刻(可选)。调用方在包一层之前还有启动阶段(等 stream() 返回首个 chunk)时传入
+ * 更早的起点,让启动阶段耗时计入单次调用总时长;缺省从包一层那一刻起计。
  * 每收到一个 chunk 重置间隔计时(首个 chunk 同样受控,防 prefill 后黑洞);
  * maxMs 不随 chunk 重置(绝对截止,防空转帧喂饱间隔看门狗)。
  */
-export async function* withStallTimeout<T>(iterable: AsyncIterable<T>, ms: number, maxMs?: number): AsyncGenerator<T> {
+export async function* withStallTimeout<T>(iterable: AsyncIterable<T>, ms: number, maxMs?: number, startedAt?: number): AsyncGenerator<T> {
   if (!(ms > 0) && !(maxMs! > 0)) {
     yield* iterable
     return
   }
   const it = iterable[Symbol.asyncIterator]()
-  const deadline = maxMs! > 0 ? Date.now() + maxMs! : Infinity
+  const deadline = maxMs! > 0 ? (startedAt ?? Date.now()) + maxMs! : Infinity
   for (;;) {
     // 本轮 race 时长 = min(间隔阈值, 距截止剩余);间隔关闭(ms<=0)时只剩截止约束
     const remain = deadline - Date.now()
     if (remain <= 0) throw new StreamMaxDurationError(maxMs!)
-    const raceMs = Math.min(ms > 0 ? ms : Infinity, remain)
+    // 本轮 race 受哪个约束收口,排定时器时就定死错误类型(stall-attribution,2026-12-23):
+    // 旧实现在回调里用 Date.now() >= deadline 重读时钟决定错误类型,但定时器时钟与 Date.now()
+    // 粒度不一致,定时器可早于 deadline 所指的墙钟整毫秒点火(实测第 99ms / deadline 第 100ms),
+    // 总时长超限被误报成普通停滞(sec-69 间歇失败根因)。任何「到点后再读时钟」的判定都要在
+    // 不到 1ms 的窗口里做选择,本身不可靠;而「race 时长等于剩余时间 → 到点即截止,否则到点即
+    // 停滞」在排定时器那一刻是确定的。勿在回调里重读时钟比对 deadline。
+    const byDeadline = !(ms > 0) || remain <= ms
+    const raceMs = byDeadline ? remain : ms
     let timer: ReturnType<typeof setTimeout> | undefined
     const timeout = new Promise<never>((_, rej) => {
-      timer = setTimeout(() => rej(Date.now() >= deadline ? new StreamMaxDurationError(maxMs!) : new StreamStalledError(ms)), raceMs)
+      timer = setTimeout(() => rej(byDeadline ? new StreamMaxDurationError(maxMs!) : new StreamStalledError(ms)), raceMs)
     })
     const nextP = it.next()
     nextP.catch(() => { /* 超时后底层才 reject 的 next():吞掉防 unhandled rejection(清理走 abort) */ })

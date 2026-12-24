@@ -2,6 +2,18 @@
 
 本变更日志基于 git commit 历史整理,遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/) 风格,版本号对应 npm 发布版本。
 
+## [4.29.2] - 2026-12-24
+
+### Fixed
+
+- **流超时归因间歇误判(sec-69 间歇失败根因)**:`withStallTimeout`(`utils/stallTimeout.ts`)的定时器回调此前用 `Date.now() >= deadline` 重读时钟决定抛 `StreamMaxDurationError` 还是 `StreamStalledError`;定时器时钟与 `Date.now()` 毫秒粒度不一致时可早于 deadline 整毫秒点火(实测第 99ms / deadline 第 100ms),「流总时长超限」被误报成「普通停滞」。运行时两种错误都是 408 不重试、处理路径一致,**实际代价是排障归因**:debugLogs 落 `stream_stalled` 而非 `stream_max_duration`,错误文案指向 `streamStallMs` 而该调的是 `streamMaxDurationMs`(间隔看门狗关闭时甚至产出「停滞 0ms…可设 0 关闭」的自相矛盾文案)。修法:超时类型在**排定时器时**按「本轮 race 受哪个约束收口」定死(间隔关闭或剩余时间 ≤ 间隔阈值 → 总时长超限;否则停滞),回调不再读时钟 —— 同输入恒同归因。selftest 新增慢时钟(`Date.now` 1/10 速桩)三用例,旧代码下确定性红(修前同参数 200 次误判 4 次)、修后绿;sec-69 间歇失败自此消失。公共面零变化(两错误类不经任何入口导出)。
+
+- **`streamMaxDurationMs` 对启动阶段的黑洞流不生效**(`createAgent.ts` 启动闸,发布前行为验证时发现,自 3.25.0 引入):`streamer.stream()` 返回的 Promise 要等首个 chunk 产出才 resolve,总时长看门狗包在其后的迭代阶段;启动闸此前只在 `streamStallMs > 0` 时生效 —— 集成方关掉间隔看门狗(`streamStallMs: 0`)只留总时长上限时,首 chunk 之前的黑洞流**永挂**;间隔阈值大于总时长上限时,启动阶段的黑洞也会等满间隔阈值、报成「停滞」。现启动闸取「间隔阈值 / 总时长上限」里先到的那个并按其归因(留痕 `stage: 'stream_max_duration'`),超时后 abort 底层流请求。默认配置(90s / 1800s)行为不变。e2e +4(修前实测:仅开总时长上限时 send 挂满不返回;400ms / 60ms 组合 402ms 报停滞)。usage-guide 中总时长默认值由笔误的 600s 更正为 1800s。
+
+### Changed
+
+- **体积门禁收口单一真相源 + 文档体积数字对账**(2026-12-23 巡检驱动):① 阈值曾三处重复(`tests/size-check.mjs` / e2e `headless-subpath` 800KB / e2e `legacy-subpath` 3350KB)且余量被逐版增长吃光(headless 曾只剩 334 字节);现收口新模块 **`tests/size-budget.mjs`**(`PRODUCTS` 阈值表 + `DOC_SITES` 文档注册表 + 纯函数),size-check 与两处 e2e 体积断言全部改为引用,阈值按「实测 × 约 10%」重校(headless 800KB→880KB / ESM 1.32MB→1.45MB / UMD 1.08MB→1.20MB / legacy 3.55MB→3.60MB / CSS 89KB→98KB,IIFE 2.45MB 不变),余量低于 3% 打印非致命预警。② **文档体积数字对账**:`npm run test:size` 把注册的 21 处文档数字(README 双语产物表与对比表、CLAUDE.md、usage-guide 双语、集成 skill)与 dist 实测严格对账,漂移或注册位失配即红;`node tests/size-check.mjs --write-docs` 按同一格式化规则一键写回(只动数字三元组,保留分隔与加粗)。本次写回修正 7 个文件 23 行三个时代的过期数字(headless ~446KB→~800KB、主包 ~963KB→~1.3MB 等),legacy 主 spec(`openspec/specs/page-agent-core.md`)失实的「≤600KB / ~333KB」句改引用式。`.claude/commands/test-all.md` 预期表去掉硬编码计数、release skill 步骤补 `test:size`。selftest 3946 → **3953** / e2e 1339 → **1394**(新增 size-budget 模块 +51、启动闸用例 +4)/ selftest 3946 → **3953**(含起点参数用例 +2) / browser 194 未变。
+
 ## [4.29.1] - 2026-11-26
 
 ### Changed

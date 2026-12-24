@@ -108,7 +108,7 @@ import { getByPath, setByPath, hashValue } from 'page-agent-sdk/query' // jsonUt
 
 > `storage` / `query` / `llm` 三个 subpath 指向同一份 dist + types(语义清晰 + 便于 CDN 按入口拉取);未来切多入口构建时 import 路径零迁移。
 
-**🎯 headless 精简子路径(独立构建)**:`page-agent-sdk/headless` 是**独立打包的精简产物**(`dist/page-agent-sdk.headless.js`,ESM ~325KB / gzip ~106KB,主包 ESM ~789KB),给 `ui: false` 的 headless 集成方(自建对话框)去掉从不使用的 UI 层依赖(marked/highlight.js/dompurify/ChatDialog 全子树)。公开签名与主包完全一致(`createChatSdk(options): ChatSdk`),仅 `import` 源换一下:
+**🎯 headless 精简子路径(独立构建)**:`page-agent-sdk/headless` 是**独立打包的精简产物**(`dist/page-agent-sdk.headless.js`,ESM ~800KB / gzip ~270KB,主包 ESM ~1.3MB),给 `ui: false` 的 headless 集成方(自建对话框)去掉从不使用的 UI 层依赖(marked/highlight.js/dompurify/ChatDialog 全子树)。公开签名与主包完全一致(`createChatSdk(options): ChatSdk`),仅 `import` 源换一下:
 
 ```js
 // 主包(含内置 ChatDialog UI)
@@ -120,7 +120,7 @@ import { createChatSdk } from 'page-agent-sdk/headless'
 
 > headless 入口创建的 sdk 若不传 `ui:false`(默认 `'default'`)→ `mount()` 会 `console.warn` 提示降级 headless(不渲染 DOM)。显式 `ui:false` 即正常 headless 态,无 warn。如需内置 ChatDialog,用主包 `page-agent-sdk`。详见下文 [headless 自建 UI](#headless-自建-uiuifalse)。
 
-**🧓 legacy 老构建链子路径(webpack ≤4 宿主)**:`page-agent-sdk/legacy` 是 **es2017 + 全量打包**产物(`dist/page-agent-sdk.legacy.js`,~2.9MB,`await import()` 懒加载不进首屏),给 webpack 4 / vue-cli 2-3 等老构建链宿主 —— 老解析器(acorn 6)对主产物的 `?.`/`??` 语法 parse 失败,且 peerDeps(zod/@langchain)全为新 ESM,直接 `import 'page-agent-sdk'` 不可用。legacy 通道:
+**🧓 legacy 老构建链子路径(webpack ≤4 宿主)**:`page-agent-sdk/legacy` 是 **es2017 + 全量打包**产物(`dist/page-agent-sdk.legacy.js`,~3.3MB,`await import()` 懒加载不进首屏),给 webpack 4 / vue-cli 2-3 等老构建链宿主 —— 老解析器(acorn 6)对主产物的 `?.`/`??` 语法 parse 失败,且 peerDeps(zod/@langchain)全为新 ESM,直接 `import 'page-agent-sdk'` 不可用。legacy 通道:
 
 ```js
 // webpack4 宿主:动态 import(自动切独立懒加载 chunk;vue/zod/@langchain 全打包,零 transpileDependencies、零 peer 安装)
@@ -969,7 +969,7 @@ createChatSdk({ maxRetries: 0 })   // 关闭自动重试
 - **MCP 握手超时**:默认 15s(`mcp[].timeoutMs` 可调),黑洞端点降级跳过,不阻塞 SDK 启动
 - **MCP 工具调用超时**(3.6+):单次 callTool 默认 60s(`mcp[].callTimeoutMs` 可调),server 挂起不再拖死 ReAct 轮 —— 超时该次调用作废回灌 LLM 自纠(不重试),连接不断后续调用复用
 - **LLM 流停滞看门狗**:chunk 间隔(含等首个)超 `streamStallMs`(默认 90s,0 关)→ 自动中断报错,防 loading 永转
-- **流总时长上限**:单次模型调用总时长超 `streamMaxDurationMs`(默认 600s,0 关)→ 抛 `StreamMaxDurationError`(408 不重试)。兜「空转帧黑洞」:部分中转站返回 200+SSE 头后以 keepalive 空转帧维持连接(间隔看门狗被喂饱永不触发),实测冻结 7min+ 无报错;超限快速失败后重委派/重发即自愈
+- **流总时长上限**:单次模型调用总时长超 `streamMaxDurationMs`(默认 1800s,0 关)→ 抛 `StreamMaxDurationError`(408 不重试)。兜「空转帧黑洞」:部分中转站返回 200+SSE 头后以 keepalive 空转帧维持连接(间隔看门狗被喂饱永不触发),实测冻结 7min+ 无报错;超限快速失败后重委派/重发即自愈。总时长**从模型流启动起计,含首个 chunk 之前的启动阶段**(4.29.2 起):即使关了间隔看门狗(`streamStallMs: 0`),首 chunk 一直不到达的黑洞流也会在总时长上限处被切断;两者同时开启时,启动阶段按先到者归因
 - **集成方工具看门狗**(`toolTimeoutMs`,默认 120s,0 关):单工具执行超时 → 放弃等待,recoverable 错误结果回灌自纠(防集成方工具永不 settle 拖死整轮:loading 永转 + stop 无效)。只对集成方注入工具生效(`defineTool` / `actions` / skill 工具工厂 / rag retriever);内置工具/MCP/子 agent 委派与乐观锁冲突挂起(等人工裁决)是设计内等待,一律豁免
 - **冲突挂起可中断**:`send`/`batch` 与 UI `stream` 全入口 —— 携带的 AbortSignal abort 时,挂起的乐观锁冲突自动按「保留外部」(keep_external)收口,send 不再永不返回;外部修改保留、agent 值不落地
 

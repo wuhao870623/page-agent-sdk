@@ -2490,7 +2490,7 @@ function buildCore(options: ChatSdkOptions, agentId: string, hostWatchState?: { 
       maxRetries: options.maxRetries,
       // P1-7(fix-hang-and-feedback):流停滞看门狗(默认 90s;0 关;chunk 间隔超时中断防 loading 永转)
       stallMs: options.streamStallMs ?? DEFAULT_STREAM_STALL_MS,
-      // 流总时长上限(默认 600s;0 关):间隔看门狗盲区兜底 —— 空转帧黑洞 chunk 不断但无实质内容
+      // 流总时长上限(默认 1800s;0 关;启动阶段同样受限,见 createAgent 启动闸):间隔看门狗盲区兜底 —— 空转帧黑洞 chunk 不断但无实质内容
       streamMaxMs: options.streamMaxDurationMs ?? DEFAULT_STREAM_MAX_DURATION_MS,
       // per-tool 看门狗(flow-robustness P0#1,默认 120s / 0 关):只对集成方注入工具生效(toolWatchdog 打标)
       toolTimeoutMs: options.toolTimeoutMs,

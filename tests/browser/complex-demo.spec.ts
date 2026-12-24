@@ -968,13 +968,14 @@ test('手动编辑:嵌套子组件可点选(data-path 容器透传)+ 提升到�
 
 test.describe('聚焦取景锚定(focus-shot,4.22+)', () => {
   test('?shot=1:聚焦组件后 take_screenshot 缺省 selector → data-path 锚定截取聚焦组件', async ({ page }) => {
-    await page.goto('/examples/complex-demo/?shot=1')
-    await page.waitForSelector('.chat-dialog', { state: 'attached' })
     // 去网络化:picsum 上游间歇拒连曾致渲染 flake(实测 ERR_CONNECTION_CLOSED)→ 路由拦截回内联 1×1 PNG
+    // 拦截必须早于 page.goto:goto 要等 load 事件,页面里的外部图片在导航期间就发出请求(2026-12-24 实测外网慢时 60s 超时在 goto 上)
     await page.route('**picsum.photos**', (r) => r.fulfill({
       status: 200, contentType: 'image/png',
       body: Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==', 'base64'),
     }))
+    await page.goto('/examples/complex-demo/?shot=1')
+    await page.waitForSelector('.chat-dialog', { state: 'attached' })
     // 两步拾取聚焦 components.0(与 focus 用例同款路径)
     await page.click('[data-path="components.0"]')
     await page.click('.pick-overlay__btn')
@@ -999,12 +1000,14 @@ test.describe('聚焦取景锚定(focus-shot,4.22+)', () => {
 
 test.describe('截图缩略图页内大图查看(lightbox)', () => {
   test('?shot=1:点缩略图 → 页内 overlay 放大不跳页;Esc / 遮罩两路关闭', async ({ page }) => {
-    await page.goto('/examples/complex-demo/?shot=1')
-    await page.waitForSelector('.chat-dialog', { state: 'attached' })
+    // 去网络化:picsum 上游间歇拒连曾致渲染 flake(实测 ERR_CONNECTION_CLOSED)→ 路由拦截回内联 1×1 PNG
+    // 拦截必须早于 page.goto:goto 要等 load 事件,页面里的外部图片在导航期间就发出请求(2026-12-24 实测外网慢时 60s 超时在 goto 上)
     await page.route('**picsum.photos**', (r) => r.fulfill({
       status: 200, contentType: 'image/png',
       body: Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==', 'base64'),
     }))
+    await page.goto('/examples/complex-demo/?shot=1')
+    await page.waitForSelector('.chat-dialog', { state: 'attached' })
     await mockLlm(page, [
       { tool_calls: [{ name: 'take_screenshot', arguments: {} }] },
       { text: '看到了。' },

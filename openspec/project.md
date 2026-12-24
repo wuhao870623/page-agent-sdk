@@ -24,7 +24,7 @@
 
 ## 进行中的 change
 
-_(当前 0 个;2026-08-25 三件套 `flow-robustness` / `config-surface-pruning-round2` / `write-conflict-final-hash` 已随 4.1.0 发布归档,`2026-08-27-html-design-skill` 已随 4.7.0 发布归档,见 [`changes/README.md`](./changes/README.md) 索引。2026-08-28 后的 describe_data 移除 + 同批 set+append 修复走 deferred 直接销账,未立独立 change。)_
+_(2026-12-24 更新:当前 2 个已规划 change 待实施/待发布 —— [`fix-stall-attribution-and-size-guard`](./changes/fix-stall-attribution-and-size-guard/)(P1 巡检修复:stallTimeout 超时归因 + 体积门禁单一真相源与文档对账,实施完成待发布)与 [`fix-silent-data-loss`](./changes/fix-silent-data-loss/)(P1 数据丢失五连:patches 位移写错元素 / verify 误删 / 会话恢复覆盖历史 / 并行委派丢终稿与丢组件,规划完成待实施,来源 = 2026-12-23 全项目团队评审 `local/review-2026-12-23/REPORT.md` 60 条核实发现)。历史:2026-08-25 三件套 `flow-robustness` / `config-surface-pruning-round2` / `write-conflict-final-hash` 已随 4.1.0 发布归档,`2026-08-27-html-design-skill` 已随 4.7.0 发布归档,见 [`changes/README.md`](./changes/README.md) 索引。2026-08-28 后的 describe_data 移除 + 同批 set+append 修复走 deferred 直接销账,未立独立 change。)_
 
 _(此前:`legacy-bundle-channel` 已实施完成随 3.26.0 发布归档,见「最近完成」段)_
 

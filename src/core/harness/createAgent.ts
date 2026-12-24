@@ -640,6 +640,7 @@ export function createAgent(options: CreateAgentOptions) {
       if (signal.aborted) inner.abort()
       else signal.addEventListener('abort', () => inner.abort(), { once: true })
     }
+    const callStart = Date.now()  // 单次模型调用起点:总时长上限从这里计(含启动阶段)
     let stream: AsyncIterable<AIMessageChunk> | undefined
     try {
       // P1-7b(真 LLM 实测补漏):stream「启动」Promise 本身也要有闸 —— streamer.stream() 挂在等响应头
@@ -651,14 +652,21 @@ export function createAgent(options: CreateAgentOptions) {
       try {
         stream = await withRetry(() => {
           clearTimeout(launchTimer)  // 重试间隙清旧计时器
-          const effectiveStallMs = stallMs > 0 ? stallMs : DEFAULT_STREAM_STALL_MS
           const promise = streamer.stream(req.messages, { signal: inner.signal })
-          // 仅当 stallMs > 0 时才套 race 防启动挂死;0 = 完全关闭超时
-          if (stallMs > 0) {
+          // 启动闸 = 间隔阈值 / 总时长上限里生效且先到的那一个;两者都关(<=0)才是真·关闭
+          // (E3:stallMs=0 不再回退默认阈值)。stall-launch-max(4.29.2):streamer.stream() 的 Promise 要等
+          // 首个 chunk 产出才 resolve,总时长看门狗包在其后的迭代阶段 —— 修前只在 stallMs > 0 时套 race,
+          // 关掉间隔看门狗只留总时长上限时首 chunk 之前就挂死的流永挂;间隔阈值大于总时长上限时,
+          // 启动阶段的挂死也等满间隔阈值、报成「停滞」
+          const stallOn = stallMs > 0
+          const maxOn = streamMaxMs > 0
+          if (stallOn || maxOn) {
+            const byMax = maxOn && (!stallOn || streamMaxMs <= stallMs)
+            const launchMs = byMax ? streamMaxMs : stallMs
             return Promise.race([
               promise,
               new Promise<never>((_, rej) => {
-                launchTimer = setTimeout(() => rej(new StreamStalledError(effectiveStallMs)), effectiveStallMs)
+                launchTimer = setTimeout(() => rej(byMax ? new StreamMaxDurationError(streamMaxMs) : new StreamStalledError(stallMs)), launchMs)
               }),
             ])
           }
@@ -668,6 +676,14 @@ export function createAgent(options: CreateAgentOptions) {
     } catch (err) {
       // 启动阶段 abort:带空 partial(等同未开始);其他错误透传(withRetry 已对可重试类重试过)
       if (isAbort(err, signal)) return { message: new AIMessage(''), toolCalls: [], content: '', aborted: true }
+      // 启动闸按总时长上限切断:abort 底层流请求 + 按类型留痕(与迭代段同口径),不落下面的通用
+      // 「模型调用失败」分支 —— 归因必须是总时长超限
+      if (err instanceof StreamMaxDurationError) {
+        inner.abort()
+        llmCallFailures += 1
+        log('error', { stage: 'stream_max_duration', at: 'launch', waitedMs: err.waitedMs, stallMs, streamMaxMs })
+        throw err
+      }
       // P2(harden-context-resilience):启动阶段超限(BaseChatModel.stream/_streamIterator 同步抛,未 emit)→ 激进 trim 重试一次
       if (isContextLengthError(err) && !(req as any)._ctxRetry) {
         ;(req as any)._ctxRetry = true // 单次防死循环
@@ -699,7 +715,7 @@ export function createAgent(options: CreateAgentOptions) {
     try {
       // P1-7:停滞看门狗 —— chunk 间隔(含等首个)超 stallMs 抛 StreamStalledError(stallMs<=0 透传关闭)
       // + 总时长上限 streamMaxMs:空转帧黑洞实测 chunk 不断但无实质内容,间隔计时被无限重置 → 绝对截止兜底
-      for await (const chunk of withStallTimeout(stream, stallMs, streamMaxMs)) {
+      for await (const chunk of withStallTimeout(stream, stallMs, streamMaxMs, callStart)) {
         aggregated = aggregated ? aggregated.concat(chunk) : chunk
         const textDelta = extractTextDelta(chunk)
         if (textDelta && onEvent) {

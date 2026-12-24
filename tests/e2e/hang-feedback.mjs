@@ -589,5 +589,45 @@ export async function run() {
     assert(sdk.debugLogs.value.some((l) => l.data?.stage === 'approval_grants_revoked'), '✓ 撤销留痕 approval_grants_revoked')
     sdk.unmount()
   }
+  console.log('[e2e:hang-feedback] 启动闸受总时长上限约束(stall-launch-max):首 chunk 之前的黑洞流不再漏网')
+  {
+    // 背景:streamer.stream() 的 Promise 要等首个 chunk 产出才 resolve,总时长看门狗包在其后的迭代阶段;
+    // 修前启动闸只在 streamStallMs > 0 时生效 → 关掉间隔看门狗只留总时长上限时,首 chunk 前的黑洞流永挂。
+    const isMax = (e) => e?.name === 'StreamMaxDurationError' || /流总时长超限/.test(String(e?.message ?? ''))
+    // A:仅开总时长上限(间隔看门狗关闭)→ 黑洞流在阈值附近被切断,归因为总时长超限(修前 send 永不返回)
+    {
+      const sdk = createChatSdk({
+        ui: false, id: 'e2e-launch-max-only', storage: false, llm: stubModel({ blackHole: true }),
+        capabilities: { ...CAPS, subagent: false }, streamStallMs: 0, streamMaxDurationMs: 60,
+      })
+      await sdk.mount()
+      const t0 = Date.now()
+      let err
+      const outcome = await Promise.race([
+        sdk.send('hi').then(() => 'resolved', (e) => { err = e; return 'rejected' }),
+        new Promise((r) => setTimeout(() => r('hung'), 3000)),
+      ])
+      const elapsed = Date.now() - t0
+      assert(outcome === 'rejected' && isMax(err), `✓ 仅开总时长上限:首 chunk 前的黑洞流被切断并归因为总时长超限(修前永挂;实测 ${outcome} ${err?.name ?? ''})`)
+      assert(elapsed < 1500, `✓ 启动闸切断耗时 ${elapsed}ms(阈值 60ms 量级,非永挂)`)
+      assert(sdk.debugLogs.value.some((l) => l.type === 'error' && l.data?.stage === 'stream_max_duration'), '✓ 启动闸超时留痕 stage=stream_max_duration(归因为总时长超限,不落 model_call_failed)')
+      sdk.unmount()
+    }
+    // B:间隔阈值(400ms)> 总时长上限(60ms)→ 启动阶段按先到者归因:总时长超限(修前等满 400ms 报停滞)
+    {
+      const sdk = createChatSdk({
+        ui: false, id: 'e2e-launch-max-first', storage: false, llm: stubModel({ blackHole: true }),
+        capabilities: { ...CAPS, subagent: false }, streamStallMs: 400, streamMaxDurationMs: 60,
+      })
+      await sdk.mount()
+      const t0 = Date.now()
+      let err
+      await sdk.send('hi').catch((e) => { err = e })
+      const elapsed = Date.now() - t0
+      assert(isMax(err) && elapsed < 300, `✓ 总时长上限先于间隔阈值到期:归因为总时长超限(${err?.name ?? '无错误'},${elapsed}ms)`)
+      sdk.unmount()
+    }
+  }
+
   return { pass: ctx.pass, fail: ctx.fail }
 }

@@ -2,6 +2,7 @@
 // 覆盖:导出范围(UI 组件缺失 / 核心 API + chatContext 拼装 API 在)/ 降级 warn(ui!=='false')/ ui:false 走通 / bundle 纯净 + 体积
 import * as fs from 'fs'
 import { setupEnv, createAssert, FAKE_LLM, z } from './_helpers.mjs'
+import { limitBytes } from '../size-budget.mjs'  // 体积阈值单一真相源(fix-stall-attribution-and-size-guard;不再硬编码)
 
 const HEADLESS_DIST = new URL('../../dist/page-agent-sdk.headless.js', import.meta.url)
 
@@ -95,7 +96,7 @@ export async function run() {
     sdk.unmount()
   }
 
-  console.log('[e2e:headless-subpath] bundle 纯净性:不含 UI 层依赖 + 体积 ≤ 790KB')
+  console.log('[e2e:headless-subpath] bundle 纯净性:不含 UI 层依赖 + 体积 ≤ 预算阈值(tests/size-budget.mjs)')
   {
     const bundle = fs.readFileSync(HEADLESS_DIST, 'utf8')
     // UI 层重依赖(marked/highlight.js/dompurify)+ ChatDialog 组件,确定性不可达 → 文本应为 0
@@ -104,12 +105,11 @@ export async function run() {
     assert(!bundle.includes('marked'), 'bundle 不含 marked')
     assert(!bundle.includes('ChatDialog'), 'bundle 不含 ChatDialog')
 
-    // 体积断言(headless 实测 ~673KB —— 2026-08-27 html-design-skill 内置 web-design-engineer 后 +216K;
-    // 阈值 800KB 与 tests/size-check.mjs 同口径,防 UI 层意外拉入回归(host-integration-contract 后 ~760KB;
-    // 4.25 edit-and-resend 增 useChat 逻辑 ~1.2KB 抬阈值,改动前 789.2KB 已贴旧阈 790KB)
+    // 体积断言:阈值取自 tests/size-budget.mjs(与 size-check 同源;余量策略与重校见该模块头注释)
     const sizeKB = fs.statSync(HEADLESS_DIST).size / 1024
+    const maxKB = limitBytes('headless') / 1024
     assert(sizeKB > 100, `bundle 非空有内容(${sizeKB.toFixed(0)}KB)`)
-    assert(sizeKB <= 800, `bundle 体积 ≤ 800KB(实测 ${sizeKB.toFixed(0)}KB;超阈值说明 UI 层被意外拉入)`)
+    assert(sizeKB <= maxKB, `bundle 体积 ≤ ${maxKB.toFixed(0)}KB(实测 ${sizeKB.toFixed(0)}KB;超阈值说明 UI 层被意外拉入)`)
   }
 
   return { pass: ctx.pass, fail: ctx.fail }

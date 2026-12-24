@@ -19,6 +19,7 @@ import { AIMessage, AIMessageChunk } from '@langchain/core/messages'
  *  - { toolCalls: [{ name, args }] } → 工具调用(agent 继续 ReAct)
  *  - { throw: Error }               → model 调用抛错(测 retry / 错误恢复)
  *  - { usage: { total_tokens, ... } } → 塞 additional_kwargs.usage(测 budget token 累计)
+ *  - { blackHole: true }            → 黑洞流:永不吐 chunk(测启动闸 / 流总时长上限;send 应被看门狗切断)
  *  - 组合:{ text, toolCalls, usage } 任选字段
  */
 export class StubChatModel extends BaseChatModel {
@@ -57,6 +58,8 @@ export class StubChatModel extends BaseChatModel {
     const resp = this._next()
     // delayMs:响应前延迟(测子 agent 超时 race 等时序场景,fix-main-sub-isolation)
     if (resp.delayMs) await new Promise((r) => setTimeout(r, resp.delayMs))
+    // blackHole:永不吐 chunk 的流(首 chunk 之前挂起)—— 测启动闸与总时长上限是否兜得住
+    if (resp.blackHole) await new Promise(() => {})
     if (resp.throw) {
       // throw:string 自动构造 Error;默认 status:400(4xx 非 retryable,防 withRetry 把普通 Error 当网络错误重试 ——
       //   retry.ts isRetryable 对 status undefined 的 Error 返 true,会重试致错误恢复/batch 测语义错乱)
