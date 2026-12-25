@@ -2,6 +2,44 @@
 
 本变更日志基于 git commit 历史整理,遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/) 风格,版本号对应 npm 发布版本。
 
+## [Unreleased]
+
+## [4.30.0] - 2026-12-25
+
+> 定级 **minor**:本版除缺陷修复外含加法的公共面变化(见 Added);行为变化见 Changed。三个 OpenSpec change 同版落地:`fix-silent-data-loss`、`fix-silent-data-loss-followups`、`fix-covered-patch-replay`。
+
+### Added
+
+- **子栈中间件工厂条目**:`SubagentConfig.middleware` / `SubagentOptions.middleware` 的条目可以是工厂 `() => Middleware`,每次委派各建一个实例 —— 带闭包状态的中间件(todos 的清单与本轮计数)必须用工厂,否则同一配置的先后 / 并行委派共享同一份状态;实例条目行为不变(无状态或刻意共享的中间件照旧)。
+- **`moveByPath` 可选出参**:`moveByPath(root, jsonPath, toPath, landing?)`,成功时回写元素实际落地的下标。
+- **纯函数签名补齐**:`applyPatchesToBind` 的返回类型补上 `appendLanded?`(此前实现有、类型声明漏同步),新增可选入参 `internalOnReplace`;`validateWriteLocally` 新增可选入参 `anchors`。
+- **debugLogs 新增条目**:`session_restore_failed`(会话恢复降级)、`commit_superseded` / `commit_skipped_invalid` / `commit_keep_external`(子 agent 的提交被跳过)。
+
+### Changed
+
+- **新建组件写法**:html 子 agent 的 system prompt / skill 文档 / 分块写说明与 codeAsset 注入提示,从「set `components.<数组长度>`」改为「append 到 `components`」(回执给实际下标)。自定义 systemPrompt 若也教了下标写法请同步 —— 并行委派下按下标 set 会互相替换。
+- **verify 读回不符的回灌文案**:「删除后读回仍有值,疑似未生效」→「删除后读回仍有值 —— 读回与预期不符(可能因数组位移或写入被拒),请先 read 核实后再决定是否重做」(写入读回为空同理):保留观察到的事实,不再定性「疑似未生效」,也不直接指示重做。
+
+### Fixed
+
+- **同批 patches「先改后删/移」写错元素**(`tools/dataOps.ts`,评审 #3):set/merge 的校验值与写回值此前按原路径读终态 clone,兄弟元素位移后取到的是别的元素 —— 非法值借兄弟合法值放行、写回覆盖兄弟、dryRun 预览与落盘不一致。现按**元素身份**取值:patch 应用循环里为每条 set/merge 记下目标所在的容器引用与键,其后 remove/move 应用时同步维护,校验与写回直接读那个元素 —— 覆盖目标自身或祖先被 move(含追加到末尾、越界下标)、两位数下标;对象的类数字键不算位移;目标随后被删的该条跳过。「删掉第一个组件并改另一个」这类自然批量写不再损坏数据。
+- **同批 patches 里 `__pgId` 回填错位**(`tools/dataOps.ts`):批内有 remove/move 时,整体 set 替换的元素拿到被删元素的 `__pgId`、追加的新元素拿到被删或前移元素的 `__pgId`(与现存元素重复)—— 下次委派会检出别的组件的旧代码。现改为整体替换发生的那一刻就地继承,其后随同一个对象被 remove/move 带走;新增元素一律补新 id。
+- **append 回执的新元素下标重复、遗漏或过期**(`tools/dataOps.ts`):同批多次追加、或追加之后批内又有 remove/move 时,回执按「起始下标到数组末尾」推算的索引不对。现写回结束后按元素引用重算。
+- **verify 把删非末位元素误报为未生效并诱导再删**(`harness/verify.ts`,评审 #4):写后读回按字面路径判断,splice 前移后同下标被后一元素占据 → 「删除后读回仍有值」回灌 → 模型再删一次,无辜元素被删。现位移豁免逐条判定:一条写之后(含同一调用内)存在成功的、使数组位移的写(删数组元素 —— `del` 或 `patch` / `patches` 里的 `remove` —— 或 `move`),且这条写自己的路径含数组下标 → 跳过它的逐路径读回;位移之后的写、路径不含下标的写照常判定,被拒绝的写与对象键的删除不算位移;整体 schema 校验照常。写参数的解析与 stale-read 失效收敛为同一份(`expandWriteOps`)。
+- **恢复会话时一次瞬时读失败,原历史被覆盖**(`sdk/createChatSdk.ts`,评审 #35):快照读取抛错后只发 observable 事件,仍用同一会话 id 重建空会话 → 用户再发一条消息,落盘整体覆盖原对话。现读失败与「正常无快照」分流:失败改用新会话 id 建降级会话,`SESSION_RESTORE_FAILED` 的 context 带请求 id + 实际 id;原会话数据不动,存储恢复后 `switchSession(原 id)` 可切回。**行为变化**:显式 `session.id` 读失败时实际会话 id 与请求的不同(事件可查)。
+- **「读失败」的另外两个入口同样覆盖原会话**(`backends/storage.ts`、`sdk/createChatSdk.ts`):① 存储初始化超过 5 秒被放行时,读走临时内存后端、返回空快照而不抛错 —— 显式 `session.id` 被沿用,存储就绪后的第一条新消息就覆盖原会话;② WebStorage(localStorage / sessionStorage)里会话的 meta 记录损坏时被当成「不存在」—— 同样沿用原 id,新消息覆盖仍完好的对话记录。现在这两种情况都按读失败处理:初始化降级到新会话 id;`switchSession` 在这两种情况下调用失败、当前会话不变(修前以目标 id 建空会话)。`SESSION_RESTORE_FAILED` 同时进 debugLogs(此前只有事件);会话列表读取失败的事件也带上实际会话 id。
+- **并行委派丢终稿**(`sdk/htmlSubagent.ts`、`sdk/htmlRenderCheck.ts`、`sdk/codeAssetMiddleware.ts`,评审 #39):HTML 结构校验扫共享 vfs 全部 `html/*` 而非本委派触达的文件 → A 把 B 的半成品当自己的问题去修 → 世代号把 B 的 commit 判旧代跳过,B 的终稿静默丢失。现只扫 `state.__pgTouched`(触达集缺失才回退全前缀扫描;为空不回退 —— 只新建组件的委派零 vfs 触达,回退等于把兄弟的半成品又报给它);渲染检查只认本委派新建的组件(`state.__pgBindNew`,跟踪面含 `eval_script`,每次委派开始时就是空集 —— 此前纯 vfs_edit 的委派没有这个集合,兄弟新建的组件照样进它的检查面);旧代 commit 被跳过时组件名随委派结果回流(`__pgGenSuperseded` → 「本次成果未提交(已被更新的委派接管)」),并在 debugLogs 留痕(`stage: 'commit_superseded'`)。
+- **并行新建组件丢组件**(`tools/dataOps.ts` 回执 + `sdk/htmlSubagent.ts` / `sdk/codeAssetMiddleware.ts` 提示,评审 #40):新建走「写 `components.<长度>`」且编排提示引导并行 → 两子同写同下标,后者替换前者。现新建改**追加语义**(三处子 agent 提示 + codeAsset 追加提示改 `op:'append'`,不依赖读到的长度);append 回执给出新元素实际下标与 __pgId(分块写按该下标续接);并行新建全部保留。随包分发的 `skills/html-fragment/SKILL.md` 同步为追加写法(此前仍教 `set components.N`);内置提示词里「N = 数组长度」的残留句删掉。
+- **并行下 sub agent 的 todos 中间件实例跨委派共享**(评审 #53,P2):清单与本轮计数在闭包,先后两次委派里第二次带着上一次的清单(含未完成项),并行时互相干扰(同轮第二次 `write_todos` 被兄弟的轮次推进放行)。现 html 子 agent 的 todos 条目是工厂,每次委派各建一个实例;`SubagentConfig.middleware` 相应允许工厂条目(见 Added)。
+- **`createHtmlRenderCheck` 的 bind 新建分支把兄弟并行新建的组件拉进检查面**(评审 #39 同族):只认 `state.__pgBindNew`(codeAsset 对 data 写的前后 pgId 差集),并且每次委派开始时就是空集(修前只在调过 write 之后才创建)。
+- **子 agent 提交被跳过只有 console.warn**(`sdk/codeAssetMiddleware.ts`):提交因内容未通过结构校验(中止 / 超时留下的半成品)被跳过时,`data.code` 保持旧值,但只在控制台留下一行;现在 debugLogs 里有一条 `stage: 'commit_skipped_invalid'`(保留人工版本的 keep_external 同款 `commit_keep_external`)。
+- **同批 patches 里,整体写入之后的后续 patch 被重复应用**(`tools/dataOps.ts`,既有缺陷):一条 patch 的写回值是某块数据的全批终值(整体 set 对象或数组、merge、append 进来的新元素)时,其后同批再改这块数据内部的 patch 会被再放一遍 —— 整体替换数组后删一个变删两个、重排挪两次、move 落空或重复、追加变两份、追加的新组件再追加 code 段会写成 `ABCBC`;dryRun 预览显示正确终态,落盘却是另一回事。现在应用循环里登记每块「以终值写回」的数据,其后只改这块数据内部的 patch 不再重放;跨边界的 move 只重放未被覆盖的一半(只插不删 / 只删不插);「set 之后同路径 append」并入这条通用规则,merge 的原始值键之后再追加不再写两遍。随机批差分的生成器扩到整体替换、嵌套数组、跨边界移动、字符串追加与 merge,并配一份不依赖 SDK 的参考实现(「预览 == 落盘 == 参考」)。
+- **字符串追加的目标被同批其后的删除位移后片段丢失**(`tools/dataOps.ts`):append 的目标类型此前在校验时按终态原路径现判,叶子随元素挪位后取空,字符串追加被当成数组追加,写回时静默丢弃。现在按应用时刻的类型判定,拼接后的终值按叶子的实际位置读。
+- **merge / set 的目标被同批后面的整体替换覆盖时被误拒**(`tools/dataOps.ts`):按原路径从终态读 merge 的键取到空,合法批次(如 `merge sections.1` 之后 `set sections=[…]`)被判 `SCHEMA_INVALID`。按对象身份取值之后,目标已被覆盖的那条直接跳过。
+- **write 的 dryRun 预览泄露内部字段**(`tools/dataOps.ts`):edit / delete 两个分支在脱敏之前就返回,预览里带着 `__pgId` 与 `__pgNotes`(主 scope 的 read 投影是隐藏这些字段的)。三个 dryRun 分支统一与成功回执同源脱敏。
+- 计数:selftest 3953 → **4154**(+201:fix-silent-data-loss +31、followups +77、fix-covered-patch-replay +93〔新模块 sec-145〕)/ e2e 1394 → **1422**(+28:storage +25、capability-packs +3)/ browser 194 未变。
+- 真 LLM 回归基线重录(`tests/runtime/real-llm-baseline.json`,2026-12-25)。rag 的 C / D 两场景需要 `.env` 的 `VITE_RAG_MCP_URL`,本次环境未配、未重录,沿用 2026-09-29 的值。
+
 ## [4.29.2] - 2026-12-24
 
 ### Fixed

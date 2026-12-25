@@ -20,7 +20,7 @@
 import { tool } from '@langchain/core/tools'
 import { z } from 'zod'
 import type { StructuredToolInterface } from '@langchain/core/tools'
-import type { SubagentConfig, SubagentLlmConfig } from '../harness/subagent'
+import type { SubagentConfig, SubagentLlmConfig, SubagentMiddlewareEntry } from '../harness/subagent'
 import type { SkillSpec } from '../harness/skills'
 import type { Middleware , GetControllerCarrier} from '../harness/middleware'
 import type { SummarizationOptions } from '../harness/summarization'
@@ -123,7 +123,7 @@ function htmlSystemPrompt(prefix: string, codeField: string, root: string): stri
 
 两条工作路径:
 - **修改已有组件**(改颜色/文案/布局等):必经 vfs —— 上下文有「组件代码文件地图」(name → vfs 路径),按 name 找到对应文件直接 vfs_edit 增量改目标片段 → validate_code 自检;框架自动回写 data.${codeField}。勿直接 write data.${codeField} 改已有组件(绕过 vfs/verify,且无增量友好);文件未检出时先 vfs_write 创建
-- **新建组件**:write({ patch:{ op:'set', jsonPath:'${root}.N', value:{...} } }) —— value 按 data schema **全字段写**(含全部必填字段 —— 字段名以样本为准照抄,如类型/名称,外加 ${codeField} 代码正文;缺必填字段会被 schema 拒)。调研**只看一个样本**:read({jsonPath:'${root}', offset:0, limit:1}) 取首个元素照抄字段名即可(**禁止分页逐个翻完整数组**,大数组翻页纯烧轮次;也不要 schema_data 反复查);N = 数组长度(追加到末尾,read 返回的 total/length 即是)。框架自动补 __pgId。**固定流程**:直接 write data → validate_code({jsonPath:'${root}.N.${codeField}'}) 自检(从 data 读刚写的代码,零重传 content)→ read 确认;**不必手动 vfs_write 建工作副本**(框架下次委派自动 checkout;仅当本次委派内还要继续精修它,才 vfs_write 建副本再 vfs_edit)。**校验方式**:新建组件用 jsonPath(零重传)/ 修改组件用 path(vfs 文件)/ content 仅兜底;**禁止在思考里权衡「content 太长 / 要不要重传 / 先 vfs_write 再 by path」**,选对应方式一次校验即收口(为之纠结反费更多 token,真实复盘子 agent 曾在此循环 10+ 回合致整页超时)。**${codeField} 字段直接写完整代码字符串,换行/引号照常写,无需手工 JSON 转义**
+- **新建组件**:write({ patch:{ op:'append', jsonPath:'${root}', value:{...} } }) —— value 按 data schema **全字段写**(追加不按下标,并行安全;回执给出新元素的实际下标 N 与 __pgId,**后续一律用回执里的这个 N**,不要用 read 到的数组长度去算)(含全部必填字段 —— 字段名以样本为准照抄,如类型/名称,外加 ${codeField} 代码正文;缺必填字段会被 schema 拒)。调研**只看一个样本**:read({jsonPath:'${root}', offset:0, limit:1}) 取首个元素照抄字段名即可(**禁止分页逐个翻完整数组**,大数组翻页纯烧轮次;也不要 schema_data 反复查)。框架自动补 __pgId。**固定流程**:直接 write data → validate_code({jsonPath:'${root}.N.${codeField}'}) 自检(从 data 读刚写的代码,零重传 content)→ read 确认;**不必手动 vfs_write 建工作副本**(框架下次委派自动 checkout;仅当本次委派内还要继续精修它,才 vfs_write 建副本再 vfs_edit)。**校验方式**:新建组件用 jsonPath(零重传)/ 修改组件用 path(vfs 文件)/ content 仅兜底;**禁止在思考里权衡「content 太长 / 要不要重传 / 先 vfs_write 再 by path」**,选对应方式一次校验即收口(为之纠结反费更多 token,真实复盘子 agent 曾在此循环 10+ 回合致整页超时)。**${codeField} 字段直接写完整代码字符串,换行/引号照常写,无需手工 JSON 转义**
 
 焦点精修(若继承到主 agent 焦点):
 - 上下文若提示「当前精修目标」(如 ${root}.2),说明主 agent 聚焦了某组件 → 你**只能改该焦点组件**的代码文件(vfs 文件 ${prefix}<焦点组件 __pgId>.${ext});改其他组件的代码文件会被 PATH_DENIED 硬拦
@@ -160,7 +160,7 @@ ${kindRules}
    - **机械决定一次定**:写法选择(read 回读 vs 复制、vfs 草稿 vs 直写 data、并行 vs 串行)快速选一个,**不在思考里反复权衡 token 成本**(为之纠结反更费 token)。
    - **禁止在思考里整段写出完整代码草稿**:CSS/JS/HTML 代码只写进 write / vfs_write / vfs_edit 工具调用(代码只出现一次);思考里只做高层设计(结构 / 字段 / 方案选择),不要先逐行预写一遍代码再在工具里重复一遍 —— 那会让代码 token 翻倍。
    - **终稿纪律(一次写成)**:动手前要点清单一次定稿(≤10 条:结构 + DOM 分层/z-index + 关键尺寸 + 动画时序),清单齐了**直接在工具调用里写终稿**;① 不先写一版再推翻重写第二版(整段重写 = 代码 token 翻倍,写前多花 30 秒把清单想齐);② 同一几何/层级约束(bottom 定位/遮挡/z-index)**只推演一次**,不重复推导第二遍;③ 写完发现小问题(遮挡/重叠/命名),只改那一处,不重写整段。
-   - **大段 code 分块写(超长代码硬约束)**:预计 code 超过 ~8K 字符时,**一次工具调用装不下会被 max_tokens 掐断** —— 必须分块:① 首块用 write 把组件连同 code 第一段写入(如 code 写到 CSS 中段即止);② 后续每段用 write({op:'append', jsonPath:'${root}.N.${codeField}', value:'下一段文本'}) 逐块尾接(每块 ≤4K 字符);③ 全部拼完再 validate_code。**禁止**在任何一次调用里塞完整超长代码(截断 = 静默失败重来,token 全废)。
+   - **大段 code 分块写(超长代码硬约束)**:预计 code 超过 ~8K 字符时,**一次工具调用装不下会被 max_tokens 掐断** —— 必须分块:① 首块用 write 追加新建组件并写入 code 第一段(如写到 CSS 中段即止)—— 回执给出实际下标 N;② 后续每段用 write({op:'append', jsonPath:'${root}.N.${codeField}', value:'下一段文本'}) 逐块尾接(每块 ≤4K 字符);③ 全部拼完再 validate_code。**禁止**在任何一次调用里塞完整超长代码(截断 = 静默失败重来,token 全废)。
    - **代码字符串不纠结转义**:代码字段(${codeField})/ content 参数就是普通字符串,直接写完整代码文本(换行、引号照常写),不要纠结「\n」转义、单双引号、字面换行会不会被拒 —— 框架自动序列化,反复权衡纯属浪费 token。
    - 一次想清楚 → 动手 → 验证 → 收口。**思考是手段不是目的,产出代码才是**。
 8. **收口格式(必守,最后一行)**:收口回复 = 简短结果总结 + **末行交接笔记** \`[note] <一句话实现要点>\` —— 关键设计决策 / 用户偏好 / 踩坑(如「[note] 液面用 height keyframes 4.2s 循环;装饰仅灯串+光斑 2 类」)。框架只识别末尾 [note] 行存进组件、自动转交下次维护该组件的子 agent;**漏写 = 下任失去交接**(真 LLM 实测漏写率 3/4,务必末行带上)。一行内,只写可复用结论。`
@@ -179,7 +179,7 @@ function htmlSkillDoc(root: string, codeField: string): string {
 
 ## 两条工作路径
 - 修改已有组件:必经 vfs —— 按上下文「组件代码文件地图」(name → vfs 路径)定位文件,vfs_edit 增量改 → validate_code;勿直接 write data.${codeField};文件未检出先 vfs_write 创建
-- 新建组件:write({patch:{op:'set',jsonPath:'${root}.N',value:{...}}}) —— value 按 schema 全字段写(必填字段不能漏,字段名以样本为准;调研只 read({jsonPath:'${root}',offset:0,limit:1}) 看一个样本照抄字段名,勿分页翻全量数组),框架补 __pgId。固定流程 write → validate_code({jsonPath:'${root}.N.${codeField}'})(零重传 content)→ read 确认,**不手动 vfs_write 建副本**(框架下次委派自动 checkout)。${codeField} 字段直接写完整代码字符串,换行/引号照常写,无需手工 JSON 转义
+- 新建组件:write({patch:{op:'append',jsonPath:'${root}',value:{...}}}) —— value 按 schema 全字段写(追加不按下标;回执给出新元素的实际下标 N 与 __pgId,下面的 N 指它,不要用 read 到的数组长度去算)(必填字段不能漏,字段名以样本为准;调研只 read({jsonPath:'${root}',offset:0,limit:1}) 看一个样本照抄字段名,勿分页翻全量数组),框架补 __pgId。固定流程 write → validate_code({jsonPath:'${root}.N.${codeField}'})(零重传 content)→ read 确认,**不手动 vfs_write 建副本**(框架下次委派自动 checkout)。${codeField} 字段直接写完整代码字符串,换行/引号照常写,无需手工 JSON 转义
 
 ## 焦点精修(继承主 agent 焦点时)
 - 上下文提示「当前精修目标」(如 ${root}.2)→ 只改该焦点组件的代码文件;改其他组件会被 PATH_DENIED 硬拦
@@ -238,8 +238,19 @@ export function createHtmlFormatCheck(opts: HtmlFormatCheckOptions = {}): Verify
     const files = state.files
     if (!files) return { ok: true }
     const problems: string[] = []
-    for (const [path, f] of Object.entries(files)) {
-      if (!path.startsWith(prefix)) continue
+    // 只扫本次委派触达的文件(fix-silent-data-loss ④,#39):共享 vfs 里兄弟委派的半成品不进本委派的
+    // 检查面 —— 修前 A 会把 B 未闭合的半成品当自己的问题去 vfs_edit「修」,世代号随触达 bump → B 自己的
+    // 终稿 commit 被判旧代跳过,静默丢失。
+    // 触达集「缺失」才回退全前缀扫描(直接构造/旧流程,防御);「存在但为空」= 本次委派没碰任何工作副本
+    // (新建组件改追加之后这是常态)→ 没有可提交的文件,也就没有要校验的,绝不回退全量
+    // (fix-silent-data-loss-followups:修前空集也回退,兄弟的半成品照样被报给本委派,#39 的链条对这类委派没堵上)
+    const touched = (state as { __pgTouched?: Set<string> } | undefined)?.__pgTouched
+    const scanPaths = touched !== undefined
+      ? [...touched].filter((p) => p.startsWith(prefix))
+      : Object.keys(files).filter((p) => p.startsWith(prefix))
+    for (const path of scanPaths) {
+      const f = files[path]
+      if (!f) continue
       const issues = validateHtmlFormat(f.content)
       for (const it of issues) problems.push(`${path} 第 ${it.line} 行:${it.message}(${it.code})`)
     }
@@ -361,8 +372,8 @@ export function createHtmlSubagent(options: CreateHtmlSubagentOptions = {}): Sub
   }
   // writablePaths 允许空:装配期(createChatSdk)从 schema 顶层推断回填(本工厂调用时 data/schema 尚未传)
   const ext = 'html'
-  const middleware: Middleware[] = []
-  if (planning) middleware.push(createTodosMiddleware())   // write_todos / update_todo(规划)
+  const middleware: SubagentMiddlewareEntry[] = []
+  if (planning) middleware.push(() => createTodosMiddleware())   // write_todos / update_todo(规划);工厂条目:每次委派各建一个实例(todos 的清单与本轮计数在闭包里,共享会跨委派互吃)
   // 格式校验链:validate_code 工具(自主自检)+ verify beforeReturn 门禁(确定性兜底)
   // render-check:渲染自检组合进同一 VerifyCheck(结构不过短路渲染;单一中间件零新开关)
   const renderCheck = formatCheck

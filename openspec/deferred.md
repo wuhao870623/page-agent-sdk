@@ -263,7 +263,7 @@ SDK 定位是**框架无关的轻量页面 JSON 操作 Agent**(自研 Deep Agent
 
 ### 安全(3 项)
 
-1. ⏸ **沙箱原型链逃逸残留(S1)**——【低,纵深防御已就位】`(function(){}).constructor` 原型链可达 Function → 任意代码执行,但 `lockSandboxGlobal` 锁死全部外发通道(fetch/XHR/WebSocket/importScripts/sendBeacon/EventSource/BroadcastChannel/indexedDB/Worker)→ 数据发不出,危害受控(二审 §11.3 论证链)。浏览器实测待做(审计 §八.1;Node 无 Worker 不可测)。**升级触发**:集成方 CSP 放宽 / 新增侧信道 / 沙箱引入网络回包。
+1. ⏸ **沙箱原型链逃逸残留(S1)**——【低,纵深防御已就位】`(function(){}).constructor` 原型链可达 Function → 任意代码执行,但 `lockSandboxGlobal` 锁死全部外发通道(fetch/XHR/WebSocket/importScripts/sendBeacon/EventSource/BroadcastChannel/indexedDB/Worker)→ 数据发不出,危害受控(二审 §11.3 论证链)。浏览器实测待做(审计 §八.1;Node 无 Worker 不可测)。**升级触发**:集成方 CSP 放宽 / 新增侧信道 / 沙箱引入网络回包。 〔2026-12-24 更正:全项目评审核实计算成员访问可绕过静态扫描、原型链上的 fetch 可达并能外发数据(报告 #1),「数据发不出」的前提不成立;修复见 change `contain-untrusted-execution`(沙箱改全局白名单、受保护字段真值不进沙箱),落地后重评本条〕
 2. ⏸ domTool href/src 值敏感参数不扫描 ——【低】get_dom(opt-in)返回 href 可能含 OAuth token query 参数 + LLM 转述外发。同型:P3 envTool 输出完整 href/window.name 可读。
 3. ✅ glob 单星跨段匹配(permissions)——【已修】audit-five-dimensions P1-2 升级修复:`globToRegex` 单星 `[^/]*`→`[^.]*`(对齐 scope 的 `.` 分隔,不跨段;permissions.ts),随 3.0.0 发布。
 
@@ -575,7 +575,7 @@ P3×16 以代码卫生 / 文档漂移 / 测试覆盖为主,留归档 `audit-<DIM
 
 | 项 | 说明 | 触发条件 |
 |---|---|---|
-| 摘要缓存前缀对齐在 trim/restore 后失效 | useContextManager.ts:88-93 注释宣称「trim 错位时缓存不命中」与实现不符(命中判定只比 coveredCount 数值,③trim 后轮号重编 → 错位摘要);近窗原文无损纯质量问题。修:缓存条目存 older 首轮 user 指纹做对齐锚 | 长会话过 ③trim 后摘要质量异常实测 |
+| 摘要缓存前缀对齐在 trim/restore 后失效 | useContextManager.ts:88-93 注释宣称「trim 错位时缓存不命中」与实现不符(命中判定只比 coveredCount 数值,③trim 后轮号重编 → 错位摘要);近窗原文无损纯质量问题。修:缓存条目存 older 首轮 user 指纹做对齐锚 | 长会话过 ③trim 后摘要质量异常实测 | 〔2026-12-24 更正:实测是内容丢失而非质量问题 —— 裁剪后新滚入摘要的轮次既不在摘要也不在近窗(报告 #42,P1);修复见 change `fix-common-path-failures`〕
 | ✅ token 估算计入 steps/reasoning 而 toLC 从不发送 | **已修销账 2026-09-01(4.9.2,wire 口径)**:新增 `estimateMessageWireTokens`/`estimateRoundWireTokens`(仅 content),压缩触发 + 窗口切分 + inspect_context 三消费方统一切换;公开导出 `estimateMessageTokens`/`estimateRoundTokens` 语义不变;OOM 硬防线本就对真实 LC 请求实测不受影响 | — |
 | ✅ 批读失效占位文案不实 | **已修销账(先期已修,2026-09-09 补回归测试钉死 + 本表销账)**:buildPlaceholder 文案已改「原读取结果整体已过期(含未触及的兄弟路径)」如实口径,不再宣称「仍可参考」;sec-99 增批读部分击中回归断言(整体过期声明 + 无误导语 + 钉全部原读路径);逐路径行级重写仍不做(整条替换语义下文案如实即可) | — |
 | ✅ invoke 内新 offload 不进保护集 | **已修销账 2026-09-09(当轮创建恒保护方案)**:vfs `setProtectedRefs` 记 invoke 起点水位,`updatedAt ≥ 水位` 的 large_results 同轮 LRU 豁免(mid-invoke 新 offload 不需要进入口引用集);下次 invoke 入口水位随引用集刷新回落;OOM 1.5x 硬兜底仍可越保护强删;从未注入引用集零行为变化;sec-55 三态回归断言(当轮保护/未注入零变化/OOM 强删) | — |
@@ -763,3 +763,79 @@ A3 曾写「116 个模块」,实测 sec-*.ts = **115**(runner import 同数)—�
 - **单调时钟 deadline(streamMaxDurationMs 计时基准)**:系统时钟回拨会延长单次流的总时长、前跳会提前截止。不做理由:真实环境零报告;`withStallTimeout` 循环头的墙钟检查(`remain <= 0`)与「排定时器定归因」新形态下,单调时钟改造要把 deadline 换成 performance.now 基准并重推全部慢时钟用例,收益不成比例。重启触发条件:任一集成方报告系统时钟事件(NTP 校正/虚拟机挂起恢复)导致的流提前截止或多跑。
 - **主 spec 全量迁入 OpenSpec CLI 布局**:`openspec/specs/page-agent-core.md` 是 legacy 单文件布局(65 条 requirement、0 个 scenario),CLI 2.2.0 不识别(不进 `list --specs`;对它写 MODIFIED 增量归档会被拒)。本次只手工修正其 headless 体积句(引用式,不再内嵌数字)。不做理由:迁入后 `validate --all --strict` 会大面积报红,须逐条补 scenario,是独立文档债。重启触发条件:下一次需要对该 spec 写 MODIFIED 增量的 change(届时一并迁移该条),或维护者决定统一 specs 布局。
 - 另:2026-12-23/24 全项目团队评审(11 域 60 条已核实发现,P1×22)报告在 `local/review-2026-12-23/REPORT.md`(gitignore);五条数据丢失类已立 change `fix-silent-data-loss`,其余待按 REPORT §四顺序立项。
+
+## 2026-12-24(功能拓展与架构优化讨论登记:不立项项与剩余 P2 的去向)
+
+> 输入、结论与排序见 `doc/前景规划.md` §5。已立项的 5 个 change(`fix-silent-data-loss` / `fix-common-path-failures` / `structure-tool-outcomes` / `enforce-write-authorization` / `contain-untrusted-execution`)不在此重复;评审 22 条 P1 至此全部有归属。每项格式:结论 / 核心理由(已核实)/ 重启触发条件。
+
+### 架构优化(评估后暂不单独立项)
+
+| 候选 | 结论 | 核心理由 | 重启触发条件 |
+|---|---|---|---|
+| `single-write-commit-pipeline`(写路径提交单点) | ⏸ 排在两批修复之后 | dataOps 有 9 个 commit 位,每条写路径要记 6 项横切义务(取锁 / hash / `internalAfterWrite` / 基线 / `effectiveWritePaths` / 失效),4.9.1 与 4.11.2 两次「补齐」仍漏;eval 整体替换手抄了提交逻辑(#16) | `fix-silent-data-loss` 与 `fix-common-path-failures` 合入后(同动 `dataOps.ts`),顺带修 #15 #16 #17 |
+| `runtime-reconfig-consistency`(重配置后派生状态重算) | ⏸ | `setTools` 会清掉 proposals 通道的两个工具,提示词与裁决通道仍在教它(#57);`subagent.enabled:false` 关不掉预声明与自动装配的子 agent(#56);引用计数与 `unmount` 非幂等(#55) | 可随时(S–M、无前置);动到 `createChatSdk.ts` 的重配置入口时 |
+| `subagent-stack-isolation`(子栈挂载物按委派实例化) | 🟡 落地中(todos 实例按委派实例化:2026-12-24 曾记为已修,评审核实**未落地**,改由 `fix-silent-data-loss-followups` 4.1 补做 —— 中间件数组接受工厂条目;hostWatcher 链 #22 与 signal 监听器残留仍开放) | 同左 | 下次动 `htmlSubagent.ts` / `hostWatcher.ts` 时 |
+| `assemble-by-feature`(`createChatSdk.ts` 按特性装配) | ⏸ 不按行数拆 | `buildCore` 约 2100 行单函数;4.14.0 拆分后回涨约 530 行 —— 问题在「新特性默认内联」的扩展方式,不在行数 | 动到某块时迁某块(dom-edit、skill 持久化先);此后新特性一律外迁 |
+| `align-engineering-truth-sources`(CI / 主 spec / 测试类型) | ⏸ | CI 只构建两个产物却要跑全套门禁、只在 master 触发、步骤名还是远古计数;legacy 主 spec 65 条 requirement、0 个 scenario,还规定着已移除的工具;`__tests__` 约 113 处松动类型 | 先定 CI 的消费者是谁;主 spec 改为标「历史」并触碰哪条迁哪条 |
+| `design-skill-lazy-load` | ⏸ | 只对 ESM / UMD / headless 有收益(约 128K);IIFE 与 legacy 是单文件契约;4.7.0 已拍板全量内置 | headless 体积阈值余量吃紧时(现约 9%) |
+
+### 功能拓展(等触发)
+
+| 候选 | 结论 | 触发条件 |
+|---|---|---|
+| table / chart 能力包 | ⏸ 停驻 change `2026-09-03-capability-pack-factories` | 首个确认的宿主场景。**待拍板**:继续等,还是主动去找一个 |
+| 操作时间线 / 回放 UI | ⏸ | 第二个集成方需要(数据面 `onAudit` / `history_data` / `diff_data` / checkpoint 已齐) |
+| Node 任务队列落盘 + 进程重启续跑 | ⏸ | 真实的定时批任务场景(沿用 2026-09-07 登记) |
+| 轻量编排中间件(问题.md #12) | ⏸ | planner-demo 实测证明现有中间件组合不够 |
+| Schema 草稿推导(从 bind 样本生成 Zod 白名单草稿) | ⏸ | 集成方反馈 schema 编写成本高(目前无证据);推导结果只能作草稿 |
+| 模型面文案国际化 | ✅ 已拍板并立项(2026-12-24 用户拍板国际化)→ change `model-text-i18n`(跟随 `i18n.locale`,zh 缺省零变化;第一期 = 工具描述 + usageHints + 门禁回灌) | — |
+| GitHub Issues 模板 + 反馈链接(问题.md #13) | 🔄 可随时做 | 无前置;GitHub 镜像 2026-11-26 已恢复,`bugs` 链接可承接 |
+| 记忆分层(问题.md #20)、组件 / schema 市场 | ❌ 不做 | 与 2026-08-03 的决策一致 |
+
+### 评审剩余 P2 / P3 的去向
+
+| 编号 | 问题 | 建议归属 |
+|---|---|---|
+| #19 | 零工具门禁按工具名计等效写(dryRun、失败写都算);引用块前置致带引用恒非祈使 | `structure-tool-outcomes` 顺风(改读 `outcome`;引用块窗口在 `actionGate` 调) |
+| #24 | actions 返回值序列化失败被报成「执行失败」,模型重跑致双执行 | `structure-tool-outcomes` 顺风 |
+| #48 | 焦点调序后 `remove_focus` 按提示词所示路径移除恒失败 | `enforce-write-authorization` 顺风(同动 `focus.ts`) |
+| #50 | verify 否决后恰逢轮次耗尽,返回被否决的旧答案 | `fix-common-path-failures` 顺风(`createAgent.ts` 收口) |
+| #55 | 引用计数只在构造时加一、`unmount` 非幂等 | `runtime-reconfig-consistency` |
+| #18 #20 #21 #22 #25 #26 | readSkillDoc 正文无超时;第 0 轮叙述门禁对示例问答误伤;`approval.timeoutMs: Infinity` 立即自动拒;hostWatcher 链被后装实例跳过;裁决段被无条件清空;字符串替换展开 `$&` 等(`vfs_edit` 与提案 replace) | 各是一处条件,合成一个「小修批」 |
+| #27 #28 #29 #30 | flush 超时后卡死的提交占着串行链;IDB 事务出错时以 null 拒绝致配额分支不可达;HTML 工作副本与用户图片共池;导入会话不校验 checkpoints | 持久化一批,动到 `storage.ts` / `vfs.ts` 时 |
+| #31 #32 #33 | 并行确认条单槽;回退按钮滞后一轮;清空对话后排队任务自动开跑 | 界面一批 |
+| #51 #52 | softCap 死区致压缩不生效;`contextOptions:false` 被当成空对象 | 上下文一批 |
+| #15 #16 #17 | restore 按字面路径回填冻结值;eval 整体替换漏 `mergeMode` 与重锚定;`protectedCtx` 是创建期常量 | `single-write-commit-pipeline` |
+| #34 #58 #59 #60 | 诊断 URL 打码只盖一个字段(#34 已并入 `contain-untrusted-execution`);checkpoint 脏标记丢失;`inspect_context` 占用缩水;offload 寻址碰撞 | 尾批,顺手修 |
+
+### 对既有条目的更正(2026-12-24)
+
+- `deferred.md:266`:以「沙箱数据发不出」为前提的判级不成立,已在原条目行尾加更正注记;修复见 `contain-untrusted-execution`。
+- `deferred.md:578`:摘要缓存条目原记为质量问题,实为内容丢失(P1),已在原条目行尾加更正注记;修复见 `fix-common-path-failures`。
+
+## 2026-12-25(fix-silent-data-loss 评审跟进:提升空间里不进本 change 的结构性项)
+
+> 输入 = 2026-12-24/25 对已提交未发布的 `fix-silent-data-loss` 的三方独立评审(报告在 `local/review-2026-12-24/reports/{A,B,C}.md`,探针在同目录 `probes/`,主评审已逐条复跑核实)。缺陷与「声明没有代码」的部分已立项 [`fix-silent-data-loss-followups`](./changes/fix-silent-data-loss-followups/);本段登记评审同时提出的结构性改进里,本 change 不做、值得留住的几项。每项格式:结论 / 核心理由(已核实)/ 重启触发条件。
+
+- **「本委派作用集」的单一来源**:⏸ 暂缓。结构校验读 `__pgTouched`、提交读 `__pgTouched ∪ pendingRetry`、渲染检查读 `__pgTouched ∪ bind 中 vfs 未检出的组件` —— 三处各自拼装,评审已经抓到三处口径漂移(空触达集回退全量、`__pgBindNew` 懒创建、`eval_script` 新建不计入)。本 change 只做逐点补齐;抽成「本次委派该检查哪些文件、该提交哪些文件」的单一函数要跨 `htmlSubagent` / `codeAssetMiddleware`,`pendingRetry` 还得经 state 传到 verify 侧。重启触发条件:下一次改提交或校验口径时,或与 `structure-tool-outcomes` 同批做。
+- **`__pgBindNew` 按 write 回执归属**:⏸ 暂缓。现在的「写前后 pgId 差集」不是原子的:兄弟委派的新建落在本委派「写前快照 → 写后差集」的窗口里,会被记成本委派的新建(评审构造性复现;真实并行下的概率是推定)。精确做法是按本次 write 自己的 `appendLanded` 归属,但工具结果只有 `content` 与 `status`,没有结构化通道。重启触发条件:`structure-tool-outcomes` 落地(工具结果带结构化元数据)之后。
+- **write 成功回执的「当前值」取落盘后的数据**:⏸ 暂缓。回执、dryRun 预览、approval 预览三处都取自应用中间态(clone),写回一旦算错,回执显示的就是请求值而不是落盘值(评审的每个复现里都是这个形态)。成功回执拼串前有 `redactPgInPlace`,不带 `__pg*`;dryRun 预览没有(见下一条)。本 change 用身份锚定加随机批差分让「预览 = 落盘」成立,不改回执来源 —— 改成读投影会改变子 agent 能看到的字段(尤其 `__pgId`),需要真机验证。重启触发条件:身份锚定落地后仍出现「回执与落盘不一致」的报告,或动 read 投影时顺带。
+- **半成品跳过的文本回流**:⏸ 暂缓。提交因内容未通过结构校验被跳过时,本 change 补 debugLogs;不回流文本 —— 这条路径多来自中止或超时,子 agent 可能根本没有收口文本,回流文案要分情况。重启触发条件:真实场景出现「子 agent 报成功但代码没进 data」的报告。
+- **路径小工具收敛到 `jsonUtils`**:⏸ 暂缓。`dataOps.ts` 里有三处内联的 `/^\d+$/` 尾段判断、`verify.ts` 又有一份,`splitPathLast` 与既有的 `parentPathOf` / `resolveParent` 重复。本 change 删掉静态重基的辅助函数后,剩余的内联判断零行为变化,不值得单独动。重启触发条件:下次动 `dataOps` 的路径解析时顺手合并导出。
+
+### 实施期新发现(2026-12-25,实施 `fix-silent-data-loss-followups` 时撞见;均为既有缺陷 —— ✅ 两条已随 `fix-covered-patch-replay` 实施完成(2026-12-26,未提交))
+
+- **「整体 set 一个容器」之后,同批又对容器内部做结构性 patch —— 写回重复应用**(✅ 已随 [`fix-covered-patch-replay`](./changes/fix-covered-patch-replay/) 实施完成;立项与实施两轮把范围核实大了:append 进来的新元素同样是终值来源;实施期又并入字符串追加位移丢片段、merge 的键之后追加写两遍、目标被整体替换时误拒三处)。
+  - **实施期再登记一条(未修)**:审批预览(`previewWrite`,给审批条看的 old→new 摘要)直接读原始 bind,摘要里可能带 `__pg*`。面向的是人不是模型,危害小;本 change 只修了回给 agent 的三个 dryRun 分支。重启触发条件:下一次动审批预览。set 的写回值是它的**全批终值**(已包含其后 remove / move / 嵌套 set 的效果),而其后的 patch 写回照常再重放一次 → 删一个变删两个、move 落空或重复、嵌套 set 凭空造出一个元素。`local/review-2026-12-24/probes/main/p-container-set.ts` 七个形态里五个「预览 ≠ 落盘」,在 HEAD `3f41bc6` 上即如此(与本 change 的身份锚定无关,锚定实现前后结果逐项相同);「set + append」早已被 `setCoveredJps` 跳过,是同一个问题已经修过的唯一特例。成因在写回模型的一处口径:「后续写回是否已被更早的整体 set 覆盖」只对同路径的 append 判断,没有对 remove / move / 嵌套 set 判断。
+  - **建议修法**:把 `setCoveredJps` 一般化为「被更早的整体 set 覆盖的后续写回不再重放」—— 目标容器落在该 set 终值子树内的 remove / append / merge / 嵌套 set 直接跳过;move 分三种(两端都在 → 跳过;源在内、目标在外 → 只插不删;目标在内、源在外 → 只删不插),跨边界的两种需要 move 时刻的元素快照。随机批差分的生成器要加进「容器级 set」才会变红(现在的生成器只有元素级操作,所以门禁是绿的)。
+  - **为什么没并进 `fix-silent-data-loss-followups`**:超出它的规格面与任务(评审核实的五类都在元素级),改的是写回模型的既有口径,风险另算;按 apply 流程,超出规格的工作要先问。
+  - 重启触发条件:用户定归属 —— 并进当前发布单元(建议:与身份锚定在同一处代码,一起验)、单立 change、或并入 `single-write-commit-pipeline`。
+- **write 的 dryRun 预览没有脱敏 `__pg*`**(✅ 已随 `fix-covered-patch-replay` 第 3 组实施完成):成功回执在拼串前走 `redactPgInPlace(r.clone)`,dryRun 分支在它之前就 return 了 → 预览里带着 `__pgId` 与 `__pgNotes`(探针 `probes/main/p-dryrun-redact.ts`);主 scope 的 read 投影是隐藏这些字段的,这里漏了一处。
+
+- **真 LLM 基线陈旧(`tests/runtime/real-llm-baseline.json`,2026-09-29 录制)**:`parallel` 套件本次 7/7 通过,对比基线 prompt +20% ▲(135847 → 163228)、completion −39% ▼、toolCount 31 → 34、耗时 183s → 176s;相对上一个提交上的实测(+24% / +13%)没有劣化,▲ 来自多个 minor 的累积。没有在本次 `--baseline-update`:基线是入库文件,采集时机由发布流程决定。重启触发条件:发布 4.30 时连同其余套件一起重录。
+
+### 对既有条目的更正(2026-12-25)
+
+- 上面「架构优化」表里的 `subagent-stack-isolation` 行:原记「todos 实例按委派实例化,随 `fix-silent-data-loss`」不成立 —— 该 change 的 CHANGELOG 与 CLAUDE.md 写了已修,代码没动(`createHtmlSubagent()` 仍在工厂期只建一个实例);已改行内表述,修复归 `fix-silent-data-loss-followups` 4.1。
+- `fix-silent-data-loss` 的 design D3 写「顺带覆盖了存储 5 秒未就绪的路径」不成立:该窗口内 `load` 返回 `undefined` 而不抛错,显式 `session.id` 仍被沿用,存储就绪后的第一条新消息就覆盖原会话(评审探针复跑确认);已在原 design 加勘误,修复归 `fix-silent-data-loss-followups` 第 3 组。
+- `openspec/changes/README.md` 里 `fix-silent-data-loss` 的「实施完成」:22 个任务按当时口径勾选,但评审核实其规格在若干形态下不成立、三处断言是空测试;该条目已加发布前置提示。

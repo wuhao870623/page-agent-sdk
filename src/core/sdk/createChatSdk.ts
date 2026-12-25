@@ -1094,11 +1094,13 @@ function buildCore(options: ChatSdkOptions, agentId: string, hostWatchState?: { 
       onWarning: (msg) => console.warn(`[page-agent-sdk][code-asset] ${msg}`),
       getController: () => dataOpsController,
       vfsStore,
+      // 提交被跳过(世代过期 / 半成品 / 保留人工版本)进主 agent 的 debugLogs(子 agent 的日志本就下沉到这里)
+      onLog: (entry) => { core.agent?.debugLogs?.value?.push(entry) },
     })
     const newMiddleware = [...(s.middleware ?? []), codeAssetMw]
     // 注入 validate_code jsonPath 能力:遍历子 agent middleware 找带 _setGetController 的 validate 中间件,注入同源 getController(直读 data code 校验,零重传 content)
     for (const m of newMiddleware) {
-      if (m && hasGetController(m)) {
+      if (m && typeof m !== 'function' && hasGetController(m)) {  // 工厂条目没有可注入的句柄(委派时才实例化)
         m._setGetController(() => dataOpsController)
       }
     }
@@ -2251,6 +2253,12 @@ function buildCore(options: ChatSdkOptions, agentId: string, hostWatchState?: { 
     },
   }
 
+  /**
+   * 初始化期的 debugLogs 留痕(fix-silent-data-loss-followups):会话恢复降级发生在 agent 构造之前,直接 push 不进
+   * debugLogs —— 修前只有 SESSION_RESTORE_FAILED 事件,集成方不挂 onEvent 就零可观察。先缓冲,agent 建好后补写。
+   */
+  const initLogs: Array<{ timestamp: number; type: 'middleware'; data: Record<string, unknown> }> = []
+
   /** 解析会话 id + 载入快照(仅 store 非 null 时) */
   async function resolveAndLoad(): Promise<void> {
     if (!store) return
@@ -2258,20 +2266,36 @@ function buildCore(options: ChatSdkOptions, agentId: string, hostWatchState?: { 
     // core.agent 永不构造 → mount/send 全 reject,SDK 整体不可用;REST 瞬时 500/内置 IDB QuotaExceeded 同炸,
     // doc/usage-guide「后端抛错不炸 SDK」承诺原只覆盖写路径)。降级空会话 + SESSION_RESTORE_FAILED observable
     // (与 switchSession 的 SESSION_SNAPSHOT_LOAD_FAILED 同口径);createSession 自身已吞 backend.set 错(降级语义)。
-    const safeLoad = async (sid: string): Promise<SessionSnapshot | undefined> => {
+    // 恢复读失败与「正常无快照」分流(fix-silent-data-loss ③,#35):失败时调用方换新会话 id 建降级会话,
+    // 绝不沿用请求的 id 落盘 —— 修前同 id 重建空会话,用户再发一条消息就把原会话历史整体覆盖。
+    // 「读失败」含三种:load 抛错、存储就绪状态未落定(storage 层明确拒绝)、已存记录损坏(followups D6)。
+    const safeLoad = async (sid: string): Promise<{ snap?: SessionSnapshot; failed?: string }> => {
       try {
-        return await store.load(agentId, sid)
+        return { snap: await store.load(agentId, sid) }
       } catch (e) {
-        emit({ type: 'error', message: `会话快照读取失败,已降级空会话:${e instanceof Error ? e.message : String(e)}`, severity: 'observable', code: 'SESSION_RESTORE_FAILED', context: { sessionId: sid } } as any)
-        return undefined
+        return { failed: e instanceof Error ? e.message : String(e) }
       }
     }
-    const safeList = async (): Promise<{ sessionId: string }[]> => {
+    /** 降级会话:换新随机 id(原 id 数据不动)+ 发 SESSION_RESTORE_FAILED(context = 请求 id(可得时)+ 实际 id)+ debugLogs 留痕 */
+    const startDegradedSession = async (requestedId: string | undefined, message: string, title?: string): Promise<void> => {
+      core.sessionId = await store.createSession(agentId, title)
+      emit({
+        type: 'error',
+        message: `会话快照读取失败,已降级空会话:${message}。原会话(${requestedId ?? '?'})数据未动,存储恢复后可 switchSession 切回。`,
+        severity: 'observable',
+        code: 'SESSION_RESTORE_FAILED',
+        context: { ...(requestedId !== undefined ? { requestedSessionId: requestedId } : {}), sessionId: core.sessionId },
+      } as any)
+      const entry = { timestamp: Date.now(), type: 'middleware' as const, data: { stage: 'session_restore_failed', code: 'SESSION_RESTORE_FAILED', message, ...(requestedId !== undefined ? { requestedSessionId: requestedId } : {}), sessionId: core.sessionId } }
+      if (core.agent?.debugLogs) core.agent.debugLogs.value.push(entry)
+      else initLogs.push(entry)
+    }
+    /** 会话列表读取:失败不抛,由调用方在拿到新 id 后经 startDegradedSession 留痕(带实际 id) */
+    const safeList = async (): Promise<{ sessions: { sessionId: string }[]; failed?: string }> => {
       try {
-        return await store.listSessions(agentId)
+        return { sessions: await store.listSessions(agentId) }
       } catch (e) {
-        emit({ type: 'error', message: `会话列表读取失败,已降级新建会话:${e instanceof Error ? e.message : String(e)}`, severity: 'observable', code: 'SESSION_RESTORE_FAILED' } as any)
-        return []
+        return { sessions: [], failed: e instanceof Error ? e.message : String(e) }
       }
     }
     // flow-robustness P1#5:ready 包 race 5s —— IDB open 卡 blocked(跨 tab 版本锁)时原实现拖死
@@ -2289,27 +2313,35 @@ function buildCore(options: ChatSdkOptions, agentId: string, hostWatchState?: { 
     const sessOpts = options.session || {}
     if (sessOpts.id) {
       core.sessionId = sessOpts.id
-      const snap = await safeLoad(core.sessionId)
+      const { snap, failed } = await safeLoad(core.sessionId)
       if (snap) {
         core.applySnapshot(snap)
         emit({ type: 'session_restored', sessionId: core.sessionId, rounds: snap.messages?.length ?? 0 })
-      } else await store.createSession(agentId, sessOpts.title, core.sessionId)
+      } else if (failed) await startDegradedSession(sessOpts.id, failed, sessOpts.title)
+      else await store.createSession(agentId, sessOpts.title, core.sessionId)  // 读正常但无快照(meta 空会话):沿用显式 id(现状)
     } else if (sessOpts.autoResume !== false) {
-      const sessions = await safeList()
-      if (options.debug) console.log('[page-agent-sdk][restore] listSessions', agentId, sessions.length, sessions.map((s) => s.sessionId))
-      if (sessions.length) {
-        core.sessionId = sessions[0].sessionId
-        const snap = await safeLoad(core.sessionId)
-        if (snap) {
-          core.applySnapshot(snap)
-          emit({ type: 'session_restored', sessionId: core.sessionId, rounds: snap.messages?.length ?? 0 })
-          if (options.debug) console.log('[page-agent-sdk][restore] 恢复会话', core.sessionId, `${snap.messages?.length ?? 0} msgs`)
-        } else if (options.debug) {
-          console.log('[page-agent-sdk][restore] 会话 meta 存在但快照为空', core.sessionId)
-        }
+      const { sessions, failed: listFailed } = await safeList()
+      if (listFailed) {
+        await startDegradedSession(undefined, `会话列表读取失败(${listFailed})`, sessOpts.title)  // 列表都读不到:新建会话并留痕(带实际 id),不猜哪条是最近会话
       } else {
-        core.sessionId = await store.createSession(agentId, sessOpts.title)
-        if (options.debug) console.log('[page-agent-sdk][restore] 新建会话(无历史)', core.sessionId)
+        if (options.debug) console.log('[page-agent-sdk][restore] listSessions', agentId, sessions.length, sessions.map((s) => s.sessionId))
+        if (sessions.length) {
+          const firstId = sessions[0].sessionId
+          core.sessionId = firstId
+          const { snap, failed } = await safeLoad(core.sessionId)
+          if (snap) {
+            core.applySnapshot(snap)
+            emit({ type: 'session_restored', sessionId: core.sessionId, rounds: snap.messages?.length ?? 0 })
+            if (options.debug) console.log('[page-agent-sdk][restore] 恢复会话', core.sessionId, `${snap.messages?.length ?? 0} msgs`)
+          } else if (failed) {
+            await startDegradedSession(firstId, failed, sessOpts.title)  // 降级到新会话,不采纳首条 id(防覆盖原历史)
+          } else if (options.debug) {
+            console.log('[page-agent-sdk][restore] 会话 meta 存在但快照为空', core.sessionId)
+          }
+        } else {
+          core.sessionId = await store.createSession(agentId, sessOpts.title)
+          if (options.debug) console.log('[page-agent-sdk][restore] 新建会话(无历史)', core.sessionId)
+        }
       }
     } else {
       core.sessionId = await store.createSession(agentId, sessOpts.title)
@@ -2516,6 +2548,8 @@ function buildCore(options: ChatSdkOptions, agentId: string, hostWatchState?: { 
       },
       debug: options.debug,
     })
+    // 初始化期缓冲的 debugLogs 留痕补写(SESSION_RESTORE_FAILED 发出时 agent 还没构造,见 resolveAndLoad)
+    for (const entry of initLogs.splice(0)) core.agent.debugLogs.value.push(entry)
     agentRef.current = core.agent
     // 注入 subagents 动态重配置钩子:controller.set/add/remove 后触发 createAgent rebind(重新 bindTools)
     if (subagentsMw) {

@@ -47,7 +47,8 @@ export async function run(ctx: TestCtx): Promise<void> {
     await sleep(80) // 越过 deadline,无人 hold/resolve
     const r = await p
     assert(r.status === 'error' && /用户拒绝了 write/.test(String(r.content)), '✓ approval 超时自动拒 → error 结果(含工具名)')
-    assert(rejections.length === 1 && rejections[0].toolName === 'write' && rejections[0].waitedMs >= 40, `✓ onAutoReject 留痕一次(toolName/waitedMs≥超时值,实得 ${rejections[0]?.waitedMs})`)
+    // 留 5ms 时钟粒度容差:定时器按单调时钟到点,waitedMs 用 Date.now() 相减,偶发比 40 少 1ms(2026-12-25 全量自测实测一次 39,单跑恒绿)
+    assert(rejections.length === 1 && rejections[0].toolName === 'write' && rejections[0].waitedMs >= 35, `✓ onAutoReject 留痕一次(toolName/waitedMs≥超时值,实得 ${rejections[0]?.waitedMs})`)
     assert(evt() !== undefined, '✓ approval_request 事件已发出(未被应答)')
   }
 

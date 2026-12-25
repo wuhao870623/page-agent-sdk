@@ -16,7 +16,7 @@ description: 完整 HTML 页面生成规范——代码作为 data 资产 / vfs 
 ## 两条工作路径
 
 - **修改已有组件**:必经 vfs(`vfs_read` → `vfs_edit` 增量改 → `validate_code`);勿直接 `write data.code`
-- **新建组件**:`write({patch:{op:'set',jsonPath:'components.N',value:{...全字段}}})` —— value 按 data schema **全字段写**(必填字段如 `type` 不能漏;先 `read` 看现有组件结构照抄字段名),code 直接进 data,框架补 `__pgId`。固定流程 write → `validate_code({content})` → read 确认,**不手动 vfs_write 建副本**(框架下次委派自动 checkout)。`code` 字段直接写完整代码字符串,换行/引号照常写,无需手工 JSON 转义
+- **新建组件**:`write({patch:{op:'append',jsonPath:'components',value:{...全字段}}})` —— 追加到数组末尾,不按下标(并行委派时按下标写会互相替换);回执给出新元素的实际下标与 `__pgId`,后续按回执里的下标定位(不要用 read 到的数组长度去算)。value 按 data schema **全字段写**(必填字段如 `type` 不能漏;先 `read` 看现有组件结构照抄字段名),code 直接进 data,框架补 `__pgId`。固定流程 write → `validate_code({content})` → read 确认,**不手动 vfs_write 建副本**(框架下次委派自动 checkout)。`code` 字段直接写完整代码字符串,换行/引号照常写,无需手工 JSON 转义
 
 ## 输出:完整、自包含、能独立成页的 HTML
 

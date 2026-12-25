@@ -38,9 +38,23 @@ function extractLLMPayloads(bodies: any[]): { sysText: string; toolContents: str
  *  - **mission capture**:send 任务型 user → LLM 请求 systemPrompt 含「当前主线目标」pin 段(revive-mission-anchor)
  *  - **深嵌套 patch**:section → grid → coupon 的深层 jsonPath 改(验证 isPathAllowed 逐段校验 + 大 schema 递归)
  */
+
+/** 1×1 PNG:picsum 占位图的离线替身(picsum 上游间歇拒连 / 外网慢时阻塞 load 事件) */
+const PX_PNG = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==', 'base64')
+
+/**
+ * 打开 complex-demo:先拦截外部图片再导航(2026-12-24,外网慢时 picsum 阻塞 load 事件 → goto 60s 超时)。
+ * 拦截必须早于 page.goto —— 页面里的外部图片在导航期间就发出请求。
+ * 带 query 的入口(`?huge=1` / `?deep=1` / `?shot=1`)一律走这里,别写裸 page.goto(2026-12-25 评审:这三处曾各写一份内联拦截或裸跳)。
+ */
+async function openComplexDemo(page: Page, query = '') {
+  await page.route('**picsum.photos**', (r) => r.fulfill({ status: 200, contentType: 'image/png', body: PX_PNG }))
+  await page.goto(`/examples/complex-demo/${query}`)
+}
+
 test.describe('complex-demo: 真实复杂度(30 类型 + 70 实例)', () => {
   test.beforeEach(async ({ page }) => {
-    await page.goto('/examples/complex-demo/')
+    await openComplexDemo(page)
     await page.waitForSelector('.chat-dialog')
     await page.waitForSelector('textarea') // 等 ChatDialog input 渲染就绪(异步)
   })
@@ -374,7 +388,7 @@ test.describe('complex-demo: 真实复杂度(30 类型 + 70 实例)', () => {
  */
 test.describe('complex-demo huge(1M 大页面 · ?huge=1)', () => {
   test('read 分页 + write patch 改某实例(800 组件)', async ({ page }) => {
-    await page.goto('/examples/complex-demo/?huge=1')
+    await openComplexDemo(page, '?huge=1')
     await page.waitForSelector('.chat-dialog')
     await page.waitForSelector('textarea')
     // 截断提示可见(800 组件 > RENDER_LIMIT 100,PageRenderer 只渲染前 100 防卡死)
@@ -396,7 +410,7 @@ test.describe('complex-demo huge(1M 大页面 · ?huge=1)', () => {
 
 test.describe('complex-demo: 组件操作(调换顺序 / 改层级 / 聚焦纯代码)', () => {
   test.beforeEach(async ({ page }) => {
-    await page.goto('/examples/complex-demo/')
+    await openComplexDemo(page)
     await page.waitForSelector('.chat-dialog')
     await page.waitForSelector('textarea')
   })
@@ -855,7 +869,7 @@ test.describe('complex-demo: 组件操作(调换顺序 / 改层级 / 聚焦纯�
 
 test.describe('complex-demo deep(深嵌套页 · ?deep=1)', () => {
   test('深路径 read + write:递归嵌套区最深 card 的 text 改写(10+ 段 jsonPath)', async ({ page }) => {
-    await page.goto('/examples/complex-demo/?deep=1')
+    await openComplexDemo(page, '?deep=1')
     await page.waitForSelector('.chat-dialog')
     await page.waitForSelector('textarea')
     // DFS 找最深的递归区 card(deepNest 生成器产物,id 以 -c 结尾),收集真实下标路径
@@ -895,7 +909,7 @@ test.describe('complex-demo deep(深嵌套页 · ?deep=1)', () => {
 
 // ===== 手动编辑三件套(拖拽调序 / 拖拽移入容器 / 属性面板;纯 UI 无 LLM 依赖)=====
 test('手动编辑:属性面板选中改值落地 + 删除属性', async ({ page }) => {
-  await page.goto('/examples/complex-demo/')
+  await openComplexDemo(page)
   await page.waitForSelector('.chat-dialog')
   await page.waitForFunction(() => (window as any).page?.components?.length > 20)
   // 点击 navbar → 属性面板出现,改 title → bind 落地(视图与数据同源)
@@ -913,7 +927,7 @@ test('手动编辑:属性面板选中改值落地 + 删除属性', async ({ page
 })
 
 test('手动编辑:拖拽到组件上沿调序(顶层相邻互换)', async ({ page }) => {
-  await page.goto('/examples/complex-demo/')
+  await openComplexDemo(page)
   await page.waitForSelector('.chat-dialog')
   await page.waitForFunction(() => (window as any).page?.components?.length > 20)
   const before = await page.evaluate(() => (window as any).page.components.slice(0, 2).map((c: any) => c.type))
@@ -924,7 +938,7 @@ test('手动编辑:拖拽到组件上沿调序(顶层相邻互换)', async ({ pa
 })
 
 test('手动编辑:拖拽到容器中部移入(顶层消失 + section 子树出现)', async ({ page }) => {
-  await page.goto('/examples/complex-demo/')
+  await openComplexDemo(page)
   await page.waitForSelector('.chat-dialog')
   await page.waitForFunction(() => (window as any).page?.components?.length > 20)
   const countdownIdx = await page.evaluate(() => (window as any).page.components.findIndex((c: any) => c.type === 'countdown'))
@@ -946,7 +960,7 @@ test('手动编辑:拖拽到容器中部移入(顶层消失 + section 子树出�
 })
 
 test('手动编辑:嵌套子组件可点选(data-path 容器透传)+ 提升到顶层', async ({ page }) => {
-  await page.goto('/examples/complex-demo/')
+  await openComplexDemo(page)
   await page.waitForSelector('.chat-dialog')
   await page.waitForFunction(() => (window as any).page?.components?.length > 20)
   // section 的第一个子组件有 data-path(容器 comp-path 透传链)且可点选出属性面板
@@ -968,13 +982,7 @@ test('手动编辑:嵌套子组件可点选(data-path 容器透传)+ 提升到�
 
 test.describe('聚焦取景锚定(focus-shot,4.22+)', () => {
   test('?shot=1:聚焦组件后 take_screenshot 缺省 selector → data-path 锚定截取聚焦组件', async ({ page }) => {
-    // 去网络化:picsum 上游间歇拒连曾致渲染 flake(实测 ERR_CONNECTION_CLOSED)→ 路由拦截回内联 1×1 PNG
-    // 拦截必须早于 page.goto:goto 要等 load 事件,页面里的外部图片在导航期间就发出请求(2026-12-24 实测外网慢时 60s 超时在 goto 上)
-    await page.route('**picsum.photos**', (r) => r.fulfill({
-      status: 200, contentType: 'image/png',
-      body: Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==', 'base64'),
-    }))
-    await page.goto('/examples/complex-demo/?shot=1')
+    await openComplexDemo(page, '?shot=1')
     await page.waitForSelector('.chat-dialog', { state: 'attached' })
     // 两步拾取聚焦 components.0(与 focus 用例同款路径)
     await page.click('[data-path="components.0"]')
@@ -1000,13 +1008,7 @@ test.describe('聚焦取景锚定(focus-shot,4.22+)', () => {
 
 test.describe('截图缩略图页内大图查看(lightbox)', () => {
   test('?shot=1:点缩略图 → 页内 overlay 放大不跳页;Esc / 遮罩两路关闭', async ({ page }) => {
-    // 去网络化:picsum 上游间歇拒连曾致渲染 flake(实测 ERR_CONNECTION_CLOSED)→ 路由拦截回内联 1×1 PNG
-    // 拦截必须早于 page.goto:goto 要等 load 事件,页面里的外部图片在导航期间就发出请求(2026-12-24 实测外网慢时 60s 超时在 goto 上)
-    await page.route('**picsum.photos**', (r) => r.fulfill({
-      status: 200, contentType: 'image/png',
-      body: Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==', 'base64'),
-    }))
-    await page.goto('/examples/complex-demo/?shot=1')
+    await openComplexDemo(page, '?shot=1')
     await page.waitForSelector('.chat-dialog', { state: 'attached' })
     await mockLlm(page, [
       { tool_calls: [{ name: 'take_screenshot', arguments: {} }] },

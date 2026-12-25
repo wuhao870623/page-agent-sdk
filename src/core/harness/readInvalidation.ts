@@ -128,6 +128,41 @@ export function extractReadPaths(name: string, args: Record<string, unknown> | u
   return out.length ? out.map(normalizePath) : [ROOT]
 }
 
+/** 写记录展开后的一条操作:目标路径(原样,未归一;空串 = 整体)+ op(move 的 value 是目标路径) */
+export interface WriteOpPair {
+  path: string
+  op: string
+  value?: unknown
+}
+
+/**
+ * 写记录 → (path, op, value) 列表(stale-read 失效、verify 读回判定两处共用的单一来源;fix-silent-data-loss-followups D5 ——
+ * 此前三处各写一份参数解析,只有这里认 patch / patches 里的 remove,口径已经分叉)。
+ * del → remove;patches → 逐条;patch → 一条;jsonPath / path 顶层直传 → set;其余(整体 set / root transform)→ 空路径。
+ * EXCLUDED_WRITE_TOOLS 返回 null。
+ */
+export function expandWriteOps(rec: StaleWriteRecord): WriteOpPair[] | null {
+  if (EXCLUDED_WRITE_TOOLS.has(rec.name)) return null
+  const args = (rec.args || {}) as Record<string, any>
+  if (args.del === true) return [{ path: String(args.patch?.jsonPath ?? args.jsonPath ?? ''), op: 'remove' }]
+  if (Array.isArray(args.patches)) {
+    const out: WriteOpPair[] = []
+    for (const p of args.patches) {
+      if (p && typeof p === 'object') out.push({ path: String((p as any).jsonPath || ''), op: String((p as any).op || 'set'), value: (p as any).value })
+    }
+    return out
+  }
+  if (args.patch && typeof args.patch === 'object') {
+    return [{ path: String(args.patch.jsonPath || ''), op: String(args.patch.op || 'set'), value: args.patch.value }]
+  }
+  if (typeof args.jsonPath === 'string' && args.jsonPath) {
+    // eval_script transform 子树(jsonPath 顶层直传,set 语义;edit_data 顶层形态已随工具移除)
+    return [{ path: args.jsonPath, op: 'set' }]
+  }
+  if (typeof args.path === 'string' && args.path) return [{ path: args.path, op: 'set' }]
+  return [{ path: ROOT, op: 'set' }] // 整体 write(value) / eval transform 根 / restore
+}
+
 interface EffectiveWrite {
   /** op 感知展开后的失效面(set/merge/append = 自身;remove/move/del = 自身+父数组;move = +目标+目标父) */
   paths: string[]
@@ -138,27 +173,9 @@ interface EffectiveWrite {
 
 /** 写记录 → 失效面展开(纯函数;排除 resource_*;空路径 = ROOT) */
 export function effectiveWritePaths(rec: StaleWriteRecord): EffectiveWrite | null {
-  if (EXCLUDED_WRITE_TOOLS.has(rec.name)) return null
-  const args = (rec.args || {}) as Record<string, any>
-  const isDelete = args.del === true
-  // 统一为 (path, op, value) 列表:del / patches / patch / jsonPath 直传 / 其余(整体 set / root transform)= ROOT
-  const pairs: Array<{ path: string; op: string; value?: unknown }> = []
-  if (isDelete) {
-    pairs.push({ path: String(args.patch?.jsonPath ?? args.jsonPath ?? ''), op: 'remove' })
-  } else if (Array.isArray(args.patches)) {
-    for (const p of args.patches) {
-      if (p && typeof p === 'object') pairs.push({ path: String((p as any).jsonPath || ''), op: String((p as any).op || 'set'), value: (p as any).value })
-    }
-  } else if (args.patch && typeof args.patch === 'object') {
-    pairs.push({ path: String(args.patch.jsonPath || ''), op: String(args.patch.op || 'set'), value: args.patch.value })
-  } else if (typeof args.jsonPath === 'string' && args.jsonPath) {
-    // eval_script transform 子树(jsonPath 顶层直传,set 语义;edit_data 顶层形态已随工具移除)
-    pairs.push({ path: args.jsonPath, op: 'set' })
-  } else if (typeof args.path === 'string' && args.path) {
-    pairs.push({ path: args.path, op: 'set' })
-  } else {
-    pairs.push({ path: ROOT, op: 'set' }) // 整体 write(value) / eval transform 根 / restore
-  }
+  const pairs = expandWriteOps(rec)
+  if (!pairs) return null
+  const isDelete = (rec.args || {}).del === true
   const paths = new Set<string>()
   for (const { path, op, value } of pairs) {
     const np = normalizePath(path)

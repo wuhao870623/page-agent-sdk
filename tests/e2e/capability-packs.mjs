@@ -337,6 +337,38 @@ export async function run() {
     sdk.unmount()
   }
 
+  console.log('[e2e:capability-packs] todos 中间件按委派实例化(fix-silent-data-loss-followups,#53:第二次委派不带上一会的清单)')
+  {
+    const { StubChatModel } = await import('./_stub-model.mjs')
+    // 记录每次模型调用收到的完整 messages(主子共享同一个桩,按调用顺序消费队列)
+    class Recording extends StubChatModel {
+      constructor(responses) { super(responses); this.allMessages = [] }
+      async *_streamResponseChunks(messages, opts, runm) { this.allMessages.push(messages); yield* super._streamResponseChunks(messages, opts, runm) }
+    }
+    // 队列:①主委派 ②子 write_todos(留一项 pending)③子收口 ④主再委派 ⑤子直接收口 ⑥主收口
+    const llm = new Recording([
+      { toolCalls: [{ name: 'use_html', args: { task: '第一件事' } }] },
+      { toolCalls: [{ name: 'write_todos', args: { todos: [{ id: 't-1', content: '第一件事-已做', status: 'completed' }, { id: 't-2', content: '第一次遗留的未完成任务', status: 'pending' }] } }] },
+      { text: '第一件做完' },
+      { toolCalls: [{ name: 'use_html', args: { task: '第二件事' } }] },
+      { text: '第二件做完' },
+      { text: '完成' },
+    ])
+    const bind = { title: 't', components: [{ type: 'custom', name: 'banner', code: '<section>旧</section>', __pgId: 'c_banner' }] }
+    const sdk = createChatSdk({
+      ui: false, id: 'e2e-cap-todos-instance', storage: false, llm,
+      capabilities: { fetch: false, planning: false, skills: false, summarization: false, memory: false },
+      data: { schema: z.object({ title: z.string(), components: z.array(z.object({ type: z.string(), name: z.string().optional(), code: z.string().optional() })) }), bind, description: '测试' },
+      subagents: [createHtmlSubagent({ writablePaths: ['components'], formatCheck: false })],
+    })
+    await sdk.mount()
+    await sdk.send('做两件事')
+    assert(llm.allMessages.length === 6, `前置:主子共 6 次模型调用(实际 ${llm.allMessages.length})`)
+    assert(JSON.stringify(llm.allMessages[2] ?? []).includes('第一次遗留的未完成任务'), '前置:第一次委派里 write_todos 写入的清单确实进了子 agent 的提示词')
+    assert(!JSON.stringify(llm.allMessages[4] ?? []).includes('第一次遗留的未完成任务'), '✓ 第二次委派的子 agent 提示词里没有上一次委派的任务清单(修前:todos 中间件实例跨委派共享,第二次带着上一会的未完成项)')
+    sdk.unmount()
+  }
+
   console.log('[e2e:capability-packs] 子 agent reasoning 转发(思考过程可见 → stream onEvent 收到 subagent reasoning)')
   {
     const { stubModel } = await import('./_stub-model.mjs')

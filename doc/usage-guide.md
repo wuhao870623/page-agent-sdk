@@ -108,7 +108,7 @@ import { getByPath, setByPath, hashValue } from 'page-agent-sdk/query' // jsonUt
 
 > `storage` / `query` / `llm` 三个 subpath 指向同一份 dist + types(语义清晰 + 便于 CDN 按入口拉取);未来切多入口构建时 import 路径零迁移。
 
-**🎯 headless 精简子路径(独立构建)**:`page-agent-sdk/headless` 是**独立打包的精简产物**(`dist/page-agent-sdk.headless.js`,ESM ~800KB / gzip ~270KB,主包 ESM ~1.3MB),给 `ui: false` 的 headless 集成方(自建对话框)去掉从不使用的 UI 层依赖(marked/highlight.js/dompurify/ChatDialog 全子树)。公开签名与主包完全一致(`createChatSdk(options): ChatSdk`),仅 `import` 源换一下:
+**🎯 headless 精简子路径(独立构建)**:`page-agent-sdk/headless` 是**独立打包的精简产物**(`dist/page-agent-sdk.headless.js`,ESM ~810KB / gzip ~270KB,主包 ESM ~1.3MB),给 `ui: false` 的 headless 集成方(自建对话框)去掉从不使用的 UI 层依赖(marked/highlight.js/dompurify/ChatDialog 全子树)。公开签名与主包完全一致(`createChatSdk(options): ChatSdk`),仅 `import` 源换一下:
 
 ```js
 // 主包(含内置 ChatDialog UI)
@@ -319,6 +319,8 @@ write({ patch: { jsonPath: 'oldField' }, del: true })
 ```
 
 `write` 自动:① schema 校验(失败不写)② 存快照(可 `restore_data` 回退)③ 乐观锁(3.32 起 opt-in:`conflictWatchFields` 白名单或 `['*']` 全字段;冲突触发 `VERSION_CONFLICT` 或人工介入)。
+
+**同批 `patches` 的写回保证(4.30)**:一次 `write` 里的多条 patch 按顺序应用,写回针对的是**调用方指定的那个元素**(按元素身份取值)—— 批内先改一个元素、再删或移它前面的元素,改动仍落在那个元素上;一条 patch 整体写入某块数据(整体 set / merge / append)之后,同批再改这块数据内部的 patch 不会重复应用(不再出现「删一个变删两个」「追加写两份」);跨数组的 `move` 一端在整体写入的数据里、另一端在外部时,元素落在预览所示的位置。`dryRun` 预览、成功回显与实际落盘一致(随机批差分是自测门禁);`dryRun` 预览与成功回执一样不回显 `__pg*` 内部字段。
 
 ### 工具面恒全暴露（3.31 起移除 `toolMode`）
 
@@ -665,7 +667,7 @@ sdk.vfsWrite('docs/components/hero.md', 'Hero 组件用于首屏主视觉...')
 - **注入尝试遥测(4.28+,默认开无开关,只留痕不阻断)**:外部内容通道(`fetch_document` 与 RAG search/load 回执,**含 trusted 源** —— 受控源被投毒同样是信号)在回执组装点做轻量正则扫描(≤10 中英模式,覆盖「忽略/无视此前指令」「伪装新身份/系统提示词泄露」「chat 模板泄漏标记」;精度优先宁漏勿误,正常业务文本零命中);命中 → debugLogs `stage:'suspected_injection'`(含 `tool`/`pattern`/`snippet`)留痕 + `inspect().injectionSuspicions` 会话累计(`switchSession`/`resetSession` 清零)。不改回执内容、不阻断执行、不外发事件 —— 给归因与源治理提供数据,裁决仍归围栏/权限面/LLM。RAG 工厂另可传 `onSuspicion?: (tool, hint) => void` 自订阅命中(每模式每 hit 一次)。DOM 读(`read_page`/`get_dom` 等)与数据槽读**不在扫描面**(量大误报高)。
 - **`fetch_document` 安全提示**:URL 由 LLM 控制,同源请求默认带 cookie(浏览器 fetch 默认 `credentials:'same-origin'`)—— 文档内容以「不可信围栏」包裹防注入,但抓取本身可达任意同源 GET。敏感接口(如 `/api/user`)请服务端配 CSRF/鉴权校验,或 `capabilities:{fetch:false}` 关闭该工具。
 - **HTML**(生成型,3.0 单模式 breaking):规划(`write_todos`/`update_todo`)+ **代码作为 data 资产**(`data.<writablePath>[i].code` 字段,随 data json 持久化进服务端 DB;UI 直接绑 `data.code` 响应式渲染)+ **vfs 作编辑工作副本** + 限定写(`writablePaths` path guard)。**框架自动 checkout/commit**(主 agent 透明):beforeAgent 把 `data.code` 按 `__pgId` 检出到 vfs(`html/<__pgId>.html`,覆盖式刷新)→ 子 agent 在 vfs 改 → afterAgent 增量回写改过的 vfs → `data.code`(直改 bind,不经 write,不进快照栈)。默认开 `summarization`(频繁改代码累积快)
-  - **两条工作路径**:① 新建组件 → 子 agent `write({patch:{op:'set',jsonPath:'components.N',value:{name,code,props}}})`,code 直接进 data(框架补 `__pgId`,不经 vfs/checkout/commit);② 修改组件 → 框架 checkout → 子 `vfs_read`+`vfs_edit` 增量改工作副本 → 框架 commit 回写
+  - **两条工作路径**:① 新建组件 → 子 agent `write({patch:{op:'append',jsonPath:'components',value:{name,code,props}}})`(追加不按下标,并行委派安全;回执给出实际下标与 `__pgId`),code 直接进 data(不经 vfs/checkout/commit);② 修改组件 → 框架 checkout → 子 `vfs_read`+`vfs_edit` 增量改工作副本 → 框架 commit 回写
   - **`__pgId` 框架无感注入**:集成商 schema 不声明;read 投影自动隐藏(`__pg*` 前缀);agent 写不进(path guard);persist 透明带(跨会话/跨设备稳定);vfs 文件名 = `codeVfsPrefix+__pgId+ext`
   - **输出形态(单模式)**:生成**完整、自包含的 HTML 页面**(可独立成页);交互逻辑默认 `<script>`(仅当用户明确「不要 script」时不写)、CSS 集中放 `<style>` 块、可引外部 JS/CSS;改造(抽 body/包组件/片段化)由下游插件/tool 做,html agent 不关注宿主渲染方式(v-html/SFC/iframe)
   - **输出格式校验**(`formatCheck`,默认开):① `validate_code` 自检工具(子 agent 生成/修改后自主调用;标签配对闭合等结构合法性,带行号报错)② verify beforeReturn 门禁(返回前确定性扫 vfs 工作副本,不通过回灌 feedback 自纠,`maxVerifyAttempts:2` 兜底防循环)。校验器为纯函数 `validateHtmlFormat`(已导出,集成方渲染层可复用做纵深防御);`formatCheck:false` 关闭整条校验链
@@ -688,7 +690,7 @@ sdk.vfsWrite('docs/components/hero.md', 'Hero 组件用于首屏主视觉...')
   - **额外只读工具 `allowedTools`(3.45.1+)**:集成方可把宿主自定义查询工具(如 `rag_component_docs`/`list_components`)并入 html 子 agent 工具池 —— 子 agent 写代码时能自查组件文档/页面结构,委派 task 提及组件名时不再幻觉「工具不存在」;只建议放查询类,写权限仍由 `writablePaths` 管控(与顶层 `subagent.allowedTools` 同名不同面:那是 spawn 链路白名单,这是能力包工厂参数)
   - **独立模型 + 思考深度锁定(output-quality-uplift)**:主 agent 保持轻量模型编排、代码生成换强模型 —— `createHtmlSubagent({ llm: { apiKey, baseUrl, model }, thinkingMode: 'deep' })`。`thinkingMode` 锁思考深度:`'deep'` 注入思考参数(质量优先,token/耗时约 2-5×)/ `'simple'` 剥除(省 token 加速)/ 缺省继承主;顶层 `subagent.thinkingMode` 作全局缺省(子显式设优先)。**默认 deep(default-deep-thinking)**:集成方零配置时,主/子模型若能力表标 `thinking:true`(deepseek-v4/reasoner、claude-3.7+/4 系、glm-5.2 等)自动注入 deep 保质量;非思考型模型(gpt-4o 等)不注入(防 400)。主模型可 `llm:{ thinkingMode:'simple' }` 显式剥思考省 token;summary/title/压缩决策等辅助通道自动 simple 免思考。OpenAI 兼容走 `extraBody.thinking`,Anthropic 走 `thinking` 字段(budget_tokens 缺省 `min(maxTokens??4096, 8000)`,开启时 temperature 按 API 要求强制 1)。**仅 LLMConfig 构造路径生效**:子 agent 复用预构造 `BaseChatModel` 实例时思考配置钉死构造期 → warn + observable no-op(需改传 `SubagentLlmConfig`)。需模型本身支持思考(deepseek thinking 版 / claude;flash 类传了无效)。生效状态经 `inspect().subagent.subagents[].thinkingApplied` 反射(`applied`/`inherited`/`instance-noop`)
   - **breaking 迁移(2.x → 3.0)**:① schema:`components[i]` 加 `code:z.string()`(替代 `codeRef`),去 `codeSnapshots` 镜像;② UI:绑 `data.components[i].code`(替代 `codeSnapshots[p]`);③ `createHtmlSubagent`:去 `onComplete`(框架 afterAgent 自动 commit);④ persist:整体 data json 发服务端(含 code + `__pgId`);⑤ 渲染层:遇 `type:'custom'` 读 `data.code` 渲染(不再 `codeRef`→vfs 取)
-- **底层:子 agent 架构扩展**:`SubagentConfig` 加 `allowedTools`(从主 allTools 拿 vfs/draft 工具)/ `middleware`(装规划中间件)/ `summarization`(跨轮压缩);`sdk.vfsWrite(path, content)` 异步注入 vfs。两包都基于这些扩展;集成方亦可直接用 `SubagentConfig` 三字段自配任意专用子 agent
+- **底层:子 agent 架构扩展**:`SubagentConfig` 加 `allowedTools`(从主 allTools 拿 vfs/draft 工具)/ `middleware`(装规划中间件;条目可以是实例,也可以是工厂 `() => Middleware` —— **带内部状态的中间件(如 `createTodosMiddleware()`)请写工厂 `() => createTodosMiddleware()`**,每次委派各建一个实例;写实例则同一配置的先后、并行委派共享同一份状态,第二次委派会带着上一次的任务清单)/ `summarization`(跨轮压缩);`sdk.vfsWrite(path, content)` 异步注入 vfs。两包都基于这些扩展;集成方亦可直接用 `SubagentConfig` 三字段自配任意专用子 agent
 
 #### 子 agent 观察层:active/history 运行态(2.38+)
 
@@ -941,7 +943,7 @@ agent.resetSession()                     // 清空当前会话(同步):重置全
 
 **清空会话 `resetSession()`(2.41.0+,同步)**:与 UI「清空对话」同语义 —— 中止在途流 + 收口挂起冲突(按「保留外部」)+ 重置 messages/vfs/todos/memory/mission/workingMemory/focus/checkpoint/debugLogs + 换新 sessionId + emit `session_restored`。**storage 未开启时同样完整重置内存态**(2.41.0 修复:此前无 storage 会早退,mission/focus/todos 泄漏进新对话);开启 storage 时同步新建持久会话。headless 集成方的「新建对话」按钮用它。
 
-**自动恢复**:`session.autoResume`(默认 true)刷新后自动恢复该 agent 最近会话。
+**自动恢复**:`session.autoResume`(默认 true)刷新后自动恢复该 agent 最近会话。**恢复读失败自动降级(fix-silent-data-loss)**:初始化恢复(`session.id` 显式指定或 autoResume 命中)遇到快照读取抛错(后端瞬时 500 等)时,自动换新会话 id 降级运行 —— 原会话数据不动,`SESSION_RESTORE_FAILED` 事件的 context 同时带请求 id 与实际 id,存储恢复后 `switchSession('原 id')` 可切回。「读失败」还包括两种情况:存储初始化超过 5 秒仍未就绪(多半是被其他标签页的版本升级锁住),以及 localStorage / sessionStorage 里该会话的元数据记录已损坏 —— 这两种情况下读到的「没有」不代表原会话不存在,同样降级到新会话 id,不会用新消息覆盖原对话;此时调 `switchSession('原 id')` 会失败、当前会话不变,等存储就绪(或修好记录)后再切。降级同时写一条 debugLogs(`SESSION_RESTORE_FAILED`),不挂事件回调也能在调试日志里查到。
 
 **恢复提示(resume-notice,默认开)**:从持久化恢复了**非空历史**(刷新 autoResume / `session.id` / `switchSession` 载入)后,恢复后的**首轮** system prompt 会注入一段提示:「你不在场期间宿主数据可能已变(如刷新回退到上次保存态、未保存修改丢失);断言『已生成/已完成』前先用 read/list 核实当前状态」。背景:恢复的对话/todos 是历史快照,而**主数据 `bind` 不持久化**——若集成方刷新后把 `bind` 重置回上次保存态,历史里的「已完成」与现状就脱节,agent 曾据此对「重新生成」直接答「完毕」而不核实。该段为一次性(本轮结束自动消失),只递信号不阻断工具;留痕 `debugLogs stage:'resume_notice'`。
 

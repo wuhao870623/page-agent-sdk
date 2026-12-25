@@ -49,19 +49,28 @@ function collectDeclared() {
     else parseWarnings.push(`${f}:未匹配到 tests 徽章`)
   }
 
-  // 3) CHANGELOG 最新**版本**段的测试计数(取「selftest X → **Y**」等终值;段内无该项则跳过)
-  //    ⚠️ 必须跳过 [Unreleased](2026-09-30 修):它恒排在最新版本段之前,且发布时条目会被搬进版本段
-  //    留它为空壳 —— 取它 = latest 是空串 = 该维度恒为 null = CHANGELOG 对账自始形同虚设(静默失效)。
+  // 3) CHANGELOG 的测试计数(取「selftest X → **Y**」等终值;段内无该项则跳过)
+  //    ⚠️ 不能无条件取 [Unreleased](2026-09-30 修):它恒排在最新版本段之前,发布时条目会被搬进版本段、
+  //    留它为空壳 —— 取空壳 = latest 是空串 = 该维度恒为 null = CHANGELOG 对账自始形同虚设(静默失效)。
   //    修法只前移到「最新版本段」而**不**回退到历史声明:CHANGELOG 的计数是「变化时才写」的增量记录
   //    (4.25.2 只写 selftest、4.25.0 才三个都写),且历史存在声明缺口(browser 末次声明 4.25.0 的 184、
   //    实际已 185)—— 拿历史值当基准会把这类缺口误报成漂移。段内无计数 = 该版未改计数 = 跳过,语义正确。
+  //    2026-12-25 修订:开发期 CLAUDE.md / README 已按 [Unreleased] 的新计数更新,而 [Unreleased] 里就有
+  //    「计数:… → **Y**」行 —— 这时仍拿上一个发布段当基准,整个开发周期对账都是红的(fix-silent-data-loss
+  //    评审实测)。所以:[Unreleased] 里有计数箭头就拿它,没有(发布后被搬空的壳)才回落到最新版本段。
   const changelog = read('CHANGELOG.md')
   const firstVer = (() => { const m = /^## \[(?!Unreleased\])/m.exec(changelog); return m ? m.index : -1 })()
   if (firstVer === -1) parseWarnings.push('CHANGELOG:未找到版本段(是否全被 [Unreleased] 占据?)')
   const nextVer = firstVer === -1 ? -1 : changelog.indexOf('## [', firstVer + 1)
   const latest = firstVer === -1 ? '' : changelog.slice(firstVer, nextVer === -1 ? undefined : nextVer)
-  const verName = firstVer === -1 ? '最新版本' : ((changelog.slice(firstVer, firstVer + 40).match(/## \[([^\]]+)\]/) || [])[1] || '最新版本')
-  const pick = (re) => { const g = new RegExp(re.source, re.flags.includes('g') ? re.flags : re.flags + 'g'); const m = [...latest.matchAll(g)].pop(); return m ? +m[1] : null }
+  const unrelStart = changelog.search(/^## \[Unreleased\]/m)
+  const unrelEnd = unrelStart === -1 ? -1 : changelog.indexOf('\n## [', unrelStart + 1)
+  const unreleased = unrelStart === -1 ? '' : changelog.slice(unrelStart, unrelEnd === -1 ? undefined : unrelEnd)
+  const hasCounts = (text) => /(?:selftest|e2e|browser)\s+\d+\s*→\s*\*{0,2}\d+/.test(text)
+  const useUnreleased = hasCounts(unreleased)
+  const section = useUnreleased ? unreleased : latest
+  const verName = useUnreleased ? 'Unreleased' : firstVer === -1 ? '最新版本' : ((changelog.slice(firstVer, firstVer + 40).match(/## \[([^\]]+)\]/) || [])[1] || '最新版本')
+  const pick = (re) => { const g = new RegExp(re.source, re.flags.includes('g') ? re.flags : re.flags + 'g'); const m = [...section.matchAll(g)].pop(); return m ? +m[1] : null }
   const st = pick(/selftest\s+\d+\s*→\s*\*{0,2}(\d+)\*{0,2}/)
   const e2 = pick(/e2e\s+\d+\s*→\s*\*{0,2}(\d+)\*{0,2}/)
   const br = pick(/browser\s+\d+\s*→\s*\*{0,2}(\d+)\*{0,2}/)

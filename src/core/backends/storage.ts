@@ -306,8 +306,19 @@ export function createIdbBackend(dbName: string): Promise<StorageBackend> {
 }
 
 /** WebStorage 后端(localStorage/sessionStorage 适配 StorageBackend 接口;同步 API 包 Promise) */
+/** 存储记录存在但无法解析 —— 与「不存在」是两回事:读到它的调用方不能据此认定没有已存内容 */
+class CorruptRecordError extends Error {
+  constructor(key: string) {
+    super(`存储记录损坏,无法解析:${key}`)
+    this.name = 'CorruptRecordError'
+  }
+}
+/** 严格读(模块内部通道,不在 StorageBackend 接口上):记录存在但无法解析时抛 CorruptRecordError。load 用它区分
+ *  「损坏」与「不存在」(fix-silent-data-loss-followups D6);`get` 本身维持 P1-12 口径(损坏 → undefined,写路径照常自愈) */
+const STRICT_GET = Symbol('pageAgentStrictGet')
+
 export function createWebStorageBackend(storage: Storage): StorageBackend {
-  return {
+  const backend: StorageBackend = {
     async get(key) {
       const v = storage.getItem(key)
       if (v == null) return undefined
@@ -345,6 +356,13 @@ export function createWebStorageBackend(storage: Storage): StorageBackend {
       for (const k of keys) storage.removeItem(k)
     },
   }
+  return Object.assign(backend, {
+    [STRICT_GET]: async (key: string): Promise<unknown> => {
+      const v = storage.getItem(key)
+      if (v == null) return undefined
+      try { return JSON.parse(v) } catch { throw new CorruptRecordError(key) }
+    },
+  })
 }
 
 /** per-key 串行队列:同一 metaKey 的 read-modify-write 不并发(防 lost-update) */
@@ -399,40 +417,49 @@ function createSessionStoreImpl(config: StorageConfig = {}, backendOverride?: St
   // 放行后到 init 落定前的窗口内 load/save 直达内存:写丢(降级窗口已留痕)、读 undefined(空快照),不炸 TypeError)
   let backend: StorageBackend = createMemoryBackend()
   let degradedToMemory = false // 运行时撞配额后一次性降级标志(避免反复重试)
+  // 就绪状态是否落定(fix-silent-data-loss-followups D6):目标后端是持久后端、而 init 还没落定的时候,预置内存后端的
+  // 「没有」不代表已存内容不存在 —— load 明确拒绝,调用方按读失败降级(见 load)。显式 memory 与测试注入的后端
+  // 同步落定,不受影响;后端不可用降级内存之后 同样不受影响(那时内存就是全部状态)
+  let settled = false
+  const durablePending = () => !settled && !backendOverride && backendType !== 'memory'
   let readyResolve!: (v: boolean) => void
   const ready = new Promise<boolean>((r) => {
     readyResolve = r
   })
+  const settle = (ok: boolean) => {
+    settled = true
+    readyResolve(ok)
+  }
 
   // 启动:按 backend 类型选后端;不可用降级 memory(永不冒泡)
   ;(async () => {
     try {
       if (backendOverride) { // 测试注入:后端直达就绪
         backend = backendOverride
-        readyResolve(true)
+        settle(true)
         return
       }
       if (backendType === 'indexed') {
         if (typeof indexedDB === 'undefined') throw new Error('indexedDB 不可用')
         backend = await createIdbBackend(dbName)
-        readyResolve(true)
+        settle(true)
       } else if (backendType === 'session') {
         if (typeof sessionStorage === 'undefined') throw new Error('sessionStorage 不可用')
         backend = createWebStorageBackend(sessionStorage)
-        readyResolve(true)
+        settle(true)
       } else if (backendType === 'local') {
         if (typeof localStorage === 'undefined') throw new Error('localStorage 不可用')
         backend = createWebStorageBackend(localStorage)
-        readyResolve(true)
+        settle(true)
       } else {
         // 'memory':显式内存后端(非持久,ready=false,不触发 degraded)
         backend = createMemoryBackend()
-        readyResolve(false)
+        settle(false)
       }
     } catch (err: unknown) {
       backend = createMemoryBackend()
       const reason = err instanceof Error ? err.message : String(err)
-      readyResolve(false)
+      settle(false)
       // 延迟到微任务:确保 createSessionStore 返回、onEvent 注册后再 emit,避免事件丢失
       Promise.resolve().then(() => emit({ type: 'degraded', reason }))
     }
@@ -565,13 +592,20 @@ function createSessionStoreImpl(config: StorageConfig = {}, backendOverride?: St
       return metas.sort((a, b) => b.lastAccessed - a.lastAccessed) // 最近在前
     },
     async load(agentId, sessionId) {
+      // 未就绪窗口(初始化超时放行、持久后端还没换上)读的是预置内存后端:它的「没有」不代表已存内容不存在 ——
+      // 明确拒绝,调用方按读失败降级到新会话 id(fix-silent-data-loss-followups D6)。修前返回 undefined 被当成
+      // 「无快照」:显式会话 id 被沿用,存储就绪后的第一条新消息就覆盖原会话;switchSession 同理会以目标 id 建空会话。
+      if (durablePending()) throw new Error('存储尚未就绪(初始化超时放行窗口内),无法确认已存内容')
       const metaKey = encodeKey(dbName, agentId, sessionId, META_KIND)
+      // 后端提供严格读时用它:记录存在但解析不了 = 读失败(同一个坑的另一入口);没有严格读的后端按 get 口径
+      const strictGet = (backend as unknown as Record<symbol, ((k: string) => Promise<unknown>) | undefined>)[STRICT_GET]
+      const read = strictGet ?? ((k: string) => backend.get(k))
       const snap = await runSerial(chains, metaKey, async () => {
-        const meta = (await backend.get(metaKey)) as SessionMeta | undefined
+        const meta = (await read(metaKey)) as SessionMeta | undefined
         if (!meta) return undefined
         const s: SessionSnapshot = { messages: [], vfs: {}, todos: [], memory: '' }
         for (const kind of SNAPSHOT_KINDS) {
-          const v = await backend.get(encodeKey(dbName, agentId, sessionId, kind))
+          const v = await read(encodeKey(dbName, agentId, sessionId, kind))
           if (v != null) (s as unknown as Record<string, unknown>)[kind] = v
         }
         meta.lastAccessed = Date.now()

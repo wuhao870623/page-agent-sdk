@@ -349,6 +349,10 @@ export function createHtmlRenderCheck(opts: HtmlRenderCheckOptions = {}): HtmlRe
     const st = state as unknown as HarnessState & Record<string, unknown>
     const files = (st.files ?? {}) as Record<string, VfsFile>
     const touched = (st.__pgTouched as Set<string> | undefined) ?? new Set<string>()
+    // 只认本委派新建的组件(fix-silent-data-loss ④):兄弟并行 append 的新组件(vfs 未检出)不进本委派
+    // 检查面 —— 修前 A 的渲染反馈会指向 B 的组件,诱导 A vfs_write 创建 B 的文件 → 世代 bump → B 终稿被跳过。
+    // __pgBindNew 由 codeAsset wrapToolCall 对 data 写做前后差集维护;缺失(直接构造)→ 维持全量(防御)
+    const bindNew = (st as Record<string, unknown>).__pgBindNew as Set<string> | undefined
     // 组装检查面:touched vfs 文件(工作副本为准)+ vfs 缺位的 bind code 组件(write 新建)
     const targets: Array<{ label: string; html: string }> = []
     for (const p of touched) {
@@ -367,6 +371,7 @@ export function createHtmlRenderCheck(opts: HtmlRenderCheckOptions = {}): HtmlRe
           const pgId = item.__pgId
           const code = getByPath(item, codeField)
           if (typeof pgId !== 'string' || typeof code !== 'string') continue
+          if (bindNew && !bindNew.has(pgId)) continue
           const vfsPath = `${prefix}${pgId}.html`
           if (files[vfsPath]) continue // 已在 vfs(checkout 过)→ touched 口径覆盖,不重复
           targets.push({ label: `${wp}.${i}(write 新建,vfs 未检出)`, html: code })

@@ -208,7 +208,7 @@ export async function run(ctx: TestCtx): Promise<void> {
     const map = (mw as any).augmentPrompt!()
     assert(typeof map === 'string' && map.includes('组件代码文件地图'), '✓ augmentPrompt:注入「组件代码文件地图」段')
     assert(map.includes('hero [0] → html/c_a.html') && map.includes('banner [1] → html/c_b.html'), '✓ 地图含 name [索引] → vfs 路径映射(按 name 直接定位文件,无需猜随机 __pgId)')
-    assert(/新建组件追加索引.*components\.2.*当前共 2 个/.test(map), '✓ 地图注入追加索引提示(components.N,N=当前数组长度,防子 agent 猜索引覆盖)')
+    assert(/新建组件用追加.*op:'append',jsonPath:'components'.*回执给出实际下标/.test(map), '✓ 地图注入追加提示(append 语义,fix-silent-data-loss ④:并行下按下标 set 会互相替换)')
     assert(!map.includes('尚未检出'), '✓ 已 checkout 的组件不标「尚未检出」')
     // 新组件(bind 有 __pgId 但 vfs 未检出)→ 标注「尚未检出,先 vfs_write 创建」
     bind.components.push({ __pgId: 'c_new', name: 'fresh', code: '<i/>' })

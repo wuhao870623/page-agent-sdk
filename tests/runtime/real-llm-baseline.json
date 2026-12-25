@@ -1,90 +1,92 @@
 {
-  "recordedAt": "2026-09-29T07:36:28.378Z",
+  "recordedAt": "2026-12-25T07:50:05.236Z",
   "suites": {
     "uispec": {
       "S1": {
-        "prompt": 59922,
-        "completion": 1562,
-        "toolCount": 3,
-        "elapsedSec": 221,
-        "cacheRead": 45952
+        "prompt": 77937,
+        "completion": 1253,
+        "toolCount": 4,
+        "elapsedSec": 136,
+        "cacheRead": 64000
       },
       "S2": {
-        "prompt": 81395,
-        "completion": 2906,
-        "toolCount": 5,
-        "elapsedSec": 143,
-        "cacheRead": 78336
+        "prompt": 115058,
+        "completion": 1759,
+        "toolCount": 6,
+        "elapsedSec": 118,
+        "cacheRead": 101632
       },
       "S3": {
-        "prompt": 119642,
-        "completion": 3600,
-        "toolCount": 8,
-        "elapsedSec": 118,
-        "cacheRead": 94208
-      },
-      "S4": {
-        "prompt": 63383,
-        "completion": 425,
-        "toolCount": 3,
-        "elapsedSec": 100,
-        "cacheRead": 30592
-      },
-      "S5": {
-        "prompt": 146304,
-        "completion": 3984,
-        "toolCount": 8,
-        "elapsedSec": 118,
-        "cacheRead": 115584
-      },
-      "S6": {
-        "prompt": 83639,
-        "completion": 807,
+        "prompt": 84495,
+        "completion": 899,
         "toolCount": 4,
         "elapsedSec": 103,
-        "cacheRead": 58624
+        "cacheRead": 54912
+      },
+      "S4": {
+        "prompt": 51193,
+        "completion": 369,
+        "toolCount": 3,
+        "elapsedSec": 100,
+        "cacheRead": 14976
+      },
+      "S5": {
+        "prompt": 347783,
+        "completion": 4622,
+        "toolCount": 17,
+        "elapsedSec": 148,
+        "cacheRead": 143744
+      },
+      "S6": {
+        "prompt": 106265,
+        "completion": 548,
+        "toolCount": 5,
+        "elapsedSec": 103,
+        "cacheRead": 64640
       },
       "S7": {
-        "prompt": 139926,
-        "completion": 3530,
-        "toolCount": 10,
-        "elapsedSec": 148,
-        "cacheRead": 44672
+        "prompt": 212518,
+        "completion": 4032,
+        "toolCount": 11,
+        "elapsedSec": 138,
+        "cacheRead": 107776
       },
       "S8": {
-        "prompt": 262383,
-        "completion": 5430,
-        "toolCount": 11,
-        "elapsedSec": 130,
-        "cacheRead": 127232
+        "prompt": 222093,
+        "completion": 2705,
+        "toolCount": 10,
+        "elapsedSec": 115,
+        "cacheRead": 93696
       },
       "S9": {
-        "prompt": 36384,
-        "completion": 446,
-        "toolCount": 2,
+        "prompt": 58817,
+        "completion": 779,
+        "toolCount": 4,
         "elapsedSec": 100,
-        "cacheRead": 22656
+        "cacheRead": 43392
       },
       "S10": {
-        "prompt": 54072,
-        "completion": 18348,
-        "toolCount": 4,
-        "elapsedSec": 185,
-        "cacheRead": 51840
+        "prompt": 63556,
+        "completion": 3496,
+        "toolCount": 2,
+        "elapsedSec": 133,
+        "cacheRead": 61440
       }
     },
     "rag": {
       "S1": {
-        "prompt": 5239,
-        "completion": 125,
-        "toolCount": 0,
-        "elapsedSec": 98
+        "prompt": 10926,
+        "completion": 309,
+        "toolCount": 2,
+        "elapsedSec": 98,
+        "cacheRead": 5376
       },
       "S2": {
-        "prompt": 11222,
-        "completion": 451,
-        "toolCount": 1,
-        "elapsedSec": 128
+        "prompt": 12362,
+        "completion": 437,
+        "toolCount": 2,
+        "elapsedSec": 108,
+        "cacheRead": 5888
       },
       "S3": {
         "prompt": 11244,
@@ -101,113 +103,113 @@
     },
     "parallel": {
       "ALL": {
-        "prompt": 135847,
-        "completion": 5379,
-        "toolCount": 31,
-        "elapsedSec": 183,
-        "cacheRead": 63744
+        "prompt": 260873,
+        "completion": 4770,
+        "toolCount": 39,
+        "elapsedSec": 193,
+        "cacheRead": 131840
       }
     },
     "docs-qa": {
       "S1": {
-        "prompt": 15432,
-        "completion": 753,
-        "toolCount": 1,
-        "elapsedSec": 100,
-        "cacheRead": 7424
-      },
-      "S2": {
-        "prompt": 16438,
-        "completion": 1018,
-        "toolCount": 1,
-        "elapsedSec": 100,
-        "cacheRead": 14208
-      },
-      "S3": {
-        "prompt": 40768,
-        "completion": 880,
-        "toolCount": 4,
-        "elapsedSec": 103,
-        "cacheRead": 34304
-      },
-      "S4": {
-        "prompt": 20298,
-        "completion": 1339,
-        "toolCount": 1,
-        "elapsedSec": 105,
-        "cacheRead": 10496
-      },
-      "S5": {
-        "prompt": 22267,
-        "completion": 735,
+        "prompt": 16203,
+        "completion": 589,
         "toolCount": 2,
         "elapsedSec": 100,
-        "cacheRead": 11520
+        "cacheRead": 7040
       },
-      "S6": {
-        "prompt": 10761,
-        "completion": 689,
+      "S2": {
+        "prompt": 16139,
+        "completion": 974,
+        "toolCount": 1,
+        "elapsedSec": 100,
+        "cacheRead": 14080
+      },
+      "S3": {
+        "prompt": 18148,
+        "completion": 497,
+        "toolCount": 1,
+        "elapsedSec": 100,
+        "cacheRead": 15488
+      },
+      "S4": {
+        "prompt": 29106,
+        "completion": 953,
+        "toolCount": 2,
+        "elapsedSec": 100,
+        "cacheRead": 19712
+      },
+      "S5": {
+        "prompt": 9332,
+        "completion": 560,
         "toolCount": 0,
         "elapsedSec": 100,
-        "cacheRead": 8832
+        "cacheRead": 1152
+      },
+      "S6": {
+        "prompt": 9725,
+        "completion": 637,
+        "toolCount": 0,
+        "elapsedSec": 100,
+        "cacheRead": 8064
       }
     },
     "proposals": {
       "S1": {
-        "prompt": 16384,
-        "completion": 373,
+        "prompt": 16252,
+        "completion": 275,
         "toolCount": 2,
-        "elapsedSec": 100,
-        "cacheRead": 10624
+        "elapsedSec": 98,
+        "cacheRead": 5376
       },
       "S2": {
-        "prompt": 18703,
-        "completion": 762,
+        "prompt": 18442,
+        "completion": 628,
         "toolCount": 2,
-        "elapsedSec": 102,
-        "cacheRead": 13056
-      },
-      "S3": {
-        "prompt": 18184,
-        "completion": 783,
-        "toolCount": 2,
-        "elapsedSec": 103,
+        "elapsedSec": 100,
         "cacheRead": 12800
       },
-      "S4": {
-        "prompt": 19666,
-        "completion": 1373,
+      "S3": {
+        "prompt": 17690,
+        "completion": 598,
         "toolCount": 2,
-        "elapsedSec": 105,
-        "cacheRead": 14080
+        "elapsedSec": 100,
+        "cacheRead": 12416
       },
-      "S5": {
-        "prompt": 18949,
-        "completion": 354,
+      "S4": {
+        "prompt": 18564,
+        "completion": 751,
         "toolCount": 2,
         "elapsedSec": 100,
         "cacheRead": 13056
       },
+      "S5": {
+        "prompt": 18481,
+        "completion": 311,
+        "toolCount": 2,
+        "elapsedSec": 98,
+        "cacheRead": 12800
+      },
       "S6": {
-        "prompt": 12719,
-        "completion": 281,
-        "toolCount": 1,
+        "prompt": 19112,
+        "completion": 358,
+        "toolCount": 2,
         "elapsedSec": 100,
-        "cacheRead": 7040
+        "cacheRead": 13312
       },
       "S7": {
-        "prompt": 19961,
-        "completion": 611,
+        "prompt": 19595,
+        "completion": 455,
         "toolCount": 2,
-        "elapsedSec": 103,
-        "cacheRead": 18304
+        "elapsedSec": 100,
+        "cacheRead": 13568
       },
       "S8": {
-        "prompt": 13816,
-        "completion": 516,
+        "prompt": 13282,
+        "completion": 312,
         "toolCount": 1,
         "elapsedSec": 100,
-        "cacheRead": 7552
+        "cacheRead": 7296
       }
     }
   }

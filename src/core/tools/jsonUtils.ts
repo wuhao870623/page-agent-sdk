@@ -218,7 +218,7 @@ export function watchFieldsHash(value: unknown, watchKeys: ReadonlySet<string>):
   }
   walk(value)
   parts.sort()
-  return cyrb53(parts.join(' ')).toString(36)
+  return cyrb53(parts.join('\u0000')).toString(36)
 }
 
 export function applyPatchToClone(clone: any, op: EditOp, jsonPath: string, value: unknown): string | null {
@@ -277,8 +277,10 @@ function resolveParent(obj: unknown, path: string): [parent: any, lastKey: strin
  * 或数组内下标路径(插入到该下标,如 'components.0')。**目标下标按移除源元素后的数组解释**(与直觉一致:
  * move components.2 → components.0 即"提到最前")。仅支持数组元素(对象属性移动不做,语义含歧义)。
  * 返回错误信息或 null(成功)。纯函数,applyPatchToClone / applyPatchToLive 共用。
+ * `landing`(可选出参):成功时回写元素实际落地的下标 —— 调用方需要知道元素落在了哪里时用它,
+ * 不要在别处复述「先删后插 / 越界 clamp / 数组本身 = 追加」这套语义(fix-silent-data-loss-followups D1)。
  */
-export function moveByPath(root: any, jsonPath: string, toPath: unknown): string | null {
+export function moveByPath(root: any, jsonPath: string, toPath: unknown, landing?: { index: number }): string | null {
   if (!jsonPath) return 'move 操作需要 jsonPath(源数组元素路径,如 components.2)'
   if (typeof toPath !== 'string' || !toPath) return 'move 的 value 必须是目标路径字符串(数组本身=追加,如 "sections.1.children";数组内下标=插入,如 "components.0")'
   if (isUnsafePath(toPath)) return `move 目标路径 "${toPath}" 含非法段`
@@ -288,9 +290,20 @@ export function moveByPath(root: any, jsonPath: string, toPath: unknown): string
   if (!Number.isInteger(srcIdx) || srcIdx < 0 || srcIdx >= src[0].length) return `move 源下标越界:${jsonPath}(父数组长度 ${src[0].length})`
   const element = src[0][srcIdx]
   src[0].splice(srcIdx, 1)  // 先移除;目标下标按移除后的数组解释
+  return placeMovedElement(root, toPath, element, landing)
+}
+
+/**
+ * move 的后半程:把(已从源位移除的)元素放到目标位置 —— 目标是数组本身 → 追加到末尾;目标数组尚不存在且父级是
+ * 对象 → 自动建空数组再追加;目标是数组内下标 → 插入(越界 clamp 到末尾)。
+ * moveByPath 与写回的「只插不删」半程重放共用(fix-covered-patch-replay D3):落点语义只在这里实现一次。
+ * 只在本模块导出,不进包入口。
+ */
+export function placeMovedElement(root: any, toPath: string, element: unknown, landing?: { index: number }): string | null {
   const dest = getByPath(root, toPath)
   if (Array.isArray(dest)) {
     dest.push(element)      // 目标是数组本身 → 追加末尾
+    if (landing) landing.index = dest.length - 1
     return null
   }
   // 目标数组尚不存在(如容器首次挂 children)且父级是对象 → 自动建空数组再追加(与 setByPath 自动建中间容器语义一致)
@@ -298,6 +311,7 @@ export function moveByPath(root: any, jsonPath: string, toPath: unknown): string
     const dp = resolveParent(root, toPath)
     if (dp && dp[0] != null && typeof dp[0] === 'object' && !/^\d+$/.test(dp[1])) {
       dp[0][dp[1]] = [element]
+      if (landing) landing.index = 0
       return null
     }
   }
@@ -305,6 +319,7 @@ export function moveByPath(root: any, jsonPath: string, toPath: unknown): string
   if (dst && Array.isArray(dst[0]) && /^\d+$/.test(dst[1])) {
     const idx = Math.min(Number(dst[1]), dst[0].length)  // 越界 clamp 到末尾
     dst[0].splice(idx, 0, element)
+    if (landing) landing.index = idx
     return null
   }
   return `move 目标 "${toPath}" 不是数组(目标须为数组本身(追加)或数组内某下标(插入))`

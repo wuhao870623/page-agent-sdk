@@ -161,8 +161,12 @@ export interface SubagentOptions {
   getSchema?: () => ZodType | null | undefined
   /** 取主数据 bind getter(focus 尾部追加分判:isTailAppend 读数组实际长度;透传主 liveData bind) */
   getBind?: () => unknown
-  /** 子 agent 自定义中间件(如 createTodosMiddleware 给规划能力);装在 skills/递归/focus 之后,对齐主「内置→用户」序 */
-  middleware?: Middleware[]
+  /**
+   * 子 agent 自定义中间件(如 createTodosMiddleware 给规划能力);装在 skills/递归/focus 之后,对齐主「内置→用户」序。
+   * 条目可以是中间件实例,也可以是**工厂** `() => Middleware`(fix-silent-data-loss-followups D4):工厂条目每次委派
+   * 各建一个实例 —— 带闭包状态的中间件(todos 的清单与本轮计数就是)必须用工厂,否则同一配置的先后 / 并行委派共享同一份状态。
+   */
+  middleware?: SubagentMiddlewareEntry[]
   /** 跨轮上下文压缩;true=默认索引摘要(零 LLM),或 SummarizationOptions 自配(含 llmInvoke 升级 LLM 摘要)。不传=不装 */
   summarization?: boolean | SummarizationOptions
   /** 观察层 tracker(createChatSdk 注入共享实例;记录委派 active/history)。不传=不记录(零回归) */
@@ -358,9 +362,13 @@ export function wrapWithScope(t: StructuredToolInterface, scopeId: string, enter
  * 纯函数可单测。
  */
 export function decorateSubagentResult(result: string, state: unknown): string {
+  let out = result
   const kept = (state as { __pgKeepExternal?: string[] } | undefined)?.__pgKeepExternal
-  if (!kept?.length) return result
-  return `${result}\n\n⚠️ [keep_external] 委派期间组件「${kept.join('、')}」的代码被外部(人工/宿主)修改,已保留外部版本,本次子 agent 的修改未提交。这不是子 agent 失败。请勿直接重写、也勿立即重新委派 —— 先向用户如实说明「检测到你在生成期间手动修改了该组件,已保留你的版本」,由用户决定是否仍按原任务继续。`
+  if (kept?.length) out = `${out}\n\n⚠️ [keep_external] 委派期间组件「${kept.join('、')}」的代码被外部(人工/宿主)修改,已保留外部版本,本次子 agent 的修改未提交。这不是子 agent 失败。请勿直接重写、也勿立即重新委派 —— 先向用户如实说明「检测到你在生成期间手动修改了该组件,已保留你的版本」,由用户决定是否仍按原任务继续。`
+  // 旧代 commit 被跳过 → 组件名回流(fix-silent-data-loss ④,#39 修后半;state 形状同 __pgKeepExternal 字面量约定)
+  const superseded = (state as { __pgGenSuperseded?: string[] } | undefined)?.__pgGenSuperseded
+  if (superseded?.length) out = `${out}\n\n⚠️ [delegation-superseded] 组件「${superseded.join('、')}」的本次成果未提交(已被更新的委派接管,以最新委派的 commit 为准)。这不是失败;请勿直接重写该组件,如需继续修改请重新委派。`
+  return out
 }
 
 /**
@@ -508,7 +516,7 @@ async function runSubagent(
       // P1-16(fix-authorization-surface):子栈继承主 permissions/approval(序同主栈:permissions 外层自动拒 → approval 内层人工确认)。
       // 修原「委派路径整体绕过把关」:配 approval:{tools:['write']} 的集成方,子 agent 写同样需用户确认
       ...(opts.guardMiddleware ?? []),
-      ...(opts.middleware ?? []),
+      ...(opts.middleware ?? []).map(resolveSubagentMiddleware),  // 工厂条目按委派实例化(D4)
     ],
     maxToolRounds: opts.maxToolRounds ?? DEFAULT_CHILD_ROUNDS,
     // beforeReturn 自纠上限(子 agent verify 门禁;默认 0 = 不跑 beforeReturn 钩子,零回归)
@@ -716,6 +724,14 @@ export function createSubagentMiddleware(opts: SubagentOptions): Middleware {
 // ===== 预声明子 agent(subagents:[] → 专属委派工具 use_<id>)=====
 
 /** 预声明子 agent 配置(同主配置子集 + id/description;缺省继承主 agent) */
+/** 预声明子 agent 的中间件条目:实例(无状态 / 刻意共享)或工厂(每次委派各建一个实例) */
+export type SubagentMiddlewareEntry = Middleware | (() => Middleware)
+
+/** 委派期解析中间件条目:工厂在这一刻调用(runSubagent 每次委派都会走到这里,所以每个委派拿到自己的实例) */
+function resolveSubagentMiddleware(entry: SubagentMiddlewareEntry): Middleware {
+  return typeof entry === 'function' ? (entry as () => Middleware)() : (entry as Middleware)
+}
+
 export interface SubagentConfig {
   /** 唯一标识;生成委派工具名 use_<id>(须合法工具名 [a-zA-Z_][a-zA-Z0-9_]*) */
   id: string
@@ -743,8 +759,8 @@ export interface SubagentConfig {
   writablePaths?: string[]
   /** 从主 allTools 额外拿的工具名(追加到默认只读白名单);如 ['vfs_grep','vfs_write','draft_write'] */
   allowedTools?: string[]
-  /** 子 agent 自定义中间件(如 createTodosMiddleware 给规划能力);configToSubOpts 透传 */
-  middleware?: Middleware[]
+  /** 子 agent 自定义中间件(实例或工厂条目,见 SubagentConfig.middleware);configToSubOpts 透传 */
+  middleware?: SubagentMiddlewareEntry[]
   /** 跨轮上下文压缩;true=默认索引摘要(零 LLM),或 SummarizationOptions 自配。不传=不装 */
   summarization?: boolean | SummarizationOptions
   /** beforeReturn 自纠上限(默认 0 = 关闭);>0 时返回前跑中间件 beforeReturn 钩子(如 verify 格式门禁),feedback 回灌自纠防死循环。配 verify 类中间件时必开 */

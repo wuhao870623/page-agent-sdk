@@ -38,6 +38,8 @@ const CODE_HASHES = '__pgCodeHashes'
  * 同一字符串常量在 subagent.ts 以字面量使用(harness 不 import sdk,同 __pgSubagentCall 先例)。
  */
 const KEEP_EXTERNAL = '__pgKeepExternal'
+const GEN_SUPERSEDED = '__pgGenSuperseded'
+const BIND_NEW = '__pgBindNew'
 
 /** 工匠笔记 sidecar 字段名(read 投影隐藏 __pg* 现成;框架直改 bind,不进 schema) */
 const NOTES = '__pgNotes'
@@ -103,6 +105,11 @@ export interface CodeAssetMiddlewareOptions {
   getController: () => DataOpsController | null | undefined
   /** 主 vfsStore(工作副本共享池;__pgId 文件名隔离;与子 agent vfs 工具同引用) */
   vfsStore: VfsStore
+  /**
+   * 日志回调(fix-silent-data-loss-followups D7):提交被跳过(世代过期 / 半成品 / 保留人工版本)这类「静默」事件
+   * 经它进 debugLogs —— 条目形状与 debugLogs 现有条目同构(装配期直接 push)。缺省退回 console.warn(直接构造的测试)。
+   */
+  onLog?: (entry: { timestamp: number; type: 'middleware'; data: Record<string, unknown> }) => void
 }
 
 /** 从 vfs 工作副本路径提 __pgId(html/<__pgId>.html → <__pgId>);非该前缀 / 空 id(html/.html) → null */
@@ -193,6 +200,22 @@ export function createCodeAssetMiddleware(opts: CodeAssetMiddlewareOptions): Mid
   // bump 时机 = 本轮 touch 代码文件 / checkout 走 pendingRetry 复用分支 —— 只锚定「本委派接管了该组件」的信号,
   // 全量 checkout 不 bump(并行异组件委派互不株连);afterAgent 比对,旧代 commit 跳过
   const touchGen = (vfsAny.__pgTouchGen ??= new Map<string, number>())
+  /** 留痕:有日志回调走 debugLogs,没有就退回 console.warn */
+  const report = (stage: string, data: Record<string, unknown>, consoleMsg: string): void => {
+    if (opts.onLog) opts.onLog({ timestamp: Date.now(), type: 'middleware', data: { stage, ...data } })
+    else console.warn(consoleMsg)
+  }
+  // 收集 bind 中 writablePaths 下全部代码组件的 __pgId(fix-silent-data-loss ④:data 写前后差集 =
+  // 本委派新建组件;渲染检查的 bind 新建分支只认这批,兄弟并行 append 的组件不进本委派检查面)
+  const collectPgIds = (b: unknown): Set<string> => {
+    const out = new Set<string>()
+    if (!b || typeof b !== 'object') return out
+    forEachCodeItem(b, writablePaths, (o) => {
+      const id = (o as { __pgId?: unknown }).__pgId
+      if (typeof id === 'string') out.add(id)
+    })
+    return out
+  }
   return {
     name: 'code-asset-checkout-commit',
     beforeAgent: (state) => {
@@ -253,7 +276,9 @@ export function createCodeAssetMiddleware(opts: CodeAssetMiddlewareOptions): Mid
       //    + __pgFinalText holder(wrapModelCall 捕获子 agent 最终回复,工匠笔记提取源;对象引用 mutate,并发实例隔离)
       // ③ 注入 vfsStore.files 引用到 state.files(verify 门禁扫 state.files 见 code 工作副本;与 vfs-bridge 同引用,覆盖无副作用)
       //    __pgTouched/__pgFinalText 是框架内部 state 扩展(类 __pgId);TS 上以 Partial<typeof state> 表达,运行时浅合并保留引用
-      return { files: vfsStore.files, [TOUCHED]: new Set<string>(), [FINAL]: { text: '' }, [CODE_HASHES]: codeHashes, [KEEP_EXTERNAL]: [] as string[], [GEN_SNAPSHOT]: genSnapshot } as unknown as Partial<typeof state>
+      // __pgBindNew 在这里就初始化为空集(followups D7):渲染检查的「只认本委派新建」对每次委派都生效 ——
+      //      修前只在调过 write 之后才创建,纯 vfs_edit 的委派没有这个集合,兄弟新建的组件照样进它的检查面
+      return { files: vfsStore.files, [TOUCHED]: new Set<string>(), [FINAL]: { text: '' }, [CODE_HASHES]: codeHashes, [KEEP_EXTERNAL]: [] as string[], [GEN_SNAPSHOT]: genSnapshot, [BIND_NEW]: new Set<string>(), [GEN_SUPERSEDED]: [] as string[] } as unknown as Partial<typeof state>
     },
     // 捕获子 agent 收口回复(无 tool_calls 的模型响应 = 最终文本;wrap-up 收口轮同经洋葱):工匠笔记提取源。
     // 不用 beforeReturn(maxVerifyAttempts>0 才跑,formatCheck:false 不覆盖)/afterAgent state.messages(createAgent 消息流
@@ -289,12 +314,12 @@ export function createCodeAssetMiddleware(opts: CodeAssetMiddlewareOptions): Mid
         }
       })
       if (!lines.length) return undefined
-      // 追加起始索引(防子 agent 猜索引覆盖已有组件:write components.N 的 N 必须 = 当前数组长度)
+      // 新建组件的追加提示(不按下标:并行委派时按各自读到的长度写会互相替换;回执给出实际下标)
       let appendHint = ''
       for (const wp of writablePaths) {
         const arr = getByPath(bind, wp)
         if (Array.isArray(arr)) {
-          appendHint = `\n新建组件追加索引:write({patch:{op:'set',jsonPath:'${wp}.${arr.length}',value:{...}}})(当前共 ${arr.length} 个,勿覆盖已有索引)`
+          appendHint = `\n新建组件用追加(不按下标,并行安全):write({patch:{op:'append',jsonPath:'${wp}',value:{...}}}) —— 回执给出实际下标与 __pgId`
           break
         }
       }
@@ -327,8 +352,18 @@ export function createCodeAssetMiddleware(opts: CodeAssetMiddlewareOptions): Mid
         }
       }
 
-      // ② 执行
+      // ② 执行;data 写前后差集收集本委派新建组件的 pgId(fix-silent-data-loss ④:渲染检查的 bind 新建
+      //    分支只认本委派新建 —— 兄弟并行 append 的组件不进本委派的检查面,防反馈诱导改别人的文件)
+      //    跟踪面 = write 与 eval_script(带 jsonPath 的 transform 也能新建组件;修前只认 write → 渲染检查漏检)
+      const tracksNew = ctx.name === 'write' || ctx.name === 'eval_script'
+      const pgIdsBefore = tracksNew ? collectPgIds(getController()?.get?.()?.bind) : null
       const result = await next(ctx)
+      if (pgIdsBefore) {
+        const newIds = collectPgIds(getController()?.get?.()?.bind)
+        const st2 = ctx.state as unknown as Record<string, unknown>
+        const set = (st2[BIND_NEW] ??= new Set<string>()) as Set<string>
+        for (const id of newIds) if (!pgIdsBefore.has(id)) set.add(id)
+      }
 
       // ③ hook vfs 改动 → 记 touched(只认 codeVfsPrefix 下:防误记 offload/drafts 等无关 vfs 写)
       //    + P1#6 世代 bump:本委派首次 touch 该组件 → 接管信号(本轮快照记 gen;重复 touch 不再 bump,防自抬)
@@ -368,7 +403,14 @@ export function createCodeAssetMiddleware(opts: CodeAssetMiddlewareOptions): Mid
           const genSnap = ((state as unknown as Record<string, unknown>)[GEN_SNAPSHOT] as Map<string, number> | undefined)
           const myGen = genSnap?.get(pgId)
           if (myGen !== undefined && touchGen.get(pgId) !== myGen) {
-            console.warn(`[page-agent-sdk][code-asset] 组件 ${o.name ?? pgId}(${vfsPath})已有更新的委派接管,跳过本次旧代 commit(不排队不重放;新委派的 commit 为准)`)
+            // 回流(fix-silent-data-loss ④,#39 修后半)+ debugLogs 留痕(followups D7):跳过不再只有 console.warn ——
+            // 组件名随委派结果回流给主 agent,debugLogs 里也有一条可检索的记录
+            const supLabel = String(o.name || pgId)
+            const sup = (state as unknown as Record<string, unknown>)[GEN_SUPERSEDED] as string[] | undefined
+            if (Array.isArray(sup)) sup.push(supLabel)
+            else (state as unknown as Record<string, unknown>)[GEN_SUPERSEDED] = [supLabel]
+            report('commit_superseded', { component: supLabel, vfsPath, generation: myGen, currentGeneration: touchGen.get(pgId) },
+              `[page-agent-sdk][code-asset] 组件 ${supLabel}(${vfsPath})已有更新的委派接管,跳过本次旧代 commit(不排队不重放;新委派的 commit 为准)`)
             return  // 跳过该组件 commit;dataPgIds 已加(孤儿清理仍认此组件在 data 中)
           }
           try {
@@ -381,12 +423,14 @@ export function createCodeAssetMiddleware(opts: CodeAssetMiddlewareOptions): Mid
               if (rec !== undefined) {
                 const cur = getByPath(o, codeField)
                 if (typeof cur !== 'string' || hashString(cur) !== rec) {
-                  console.warn(`[page-agent-sdk][code-asset] 组件 ${o.name ?? pgId}(${vfsPath})在修改期间被外部更新,已保留外部版本(keep_external),本次子 agent 修改未提交`)
                   // 记入 state 清单:runSubagent 收口时追加进委派返回值(主 agent 才知道 stub 是人工修改,不会误判后直写覆盖)
                   const kept = (state as unknown as Record<string, unknown>)[KEEP_EXTERNAL] as string[] | undefined
-                  const label = String(o.name ?? pgId)
+                  const label = String(o.name || pgId)
                   if (Array.isArray(kept)) kept.push(label)
                   else (state as unknown as Record<string, unknown>)[KEEP_EXTERNAL] = [label]
+                  // 这一条保留 console.warn(既有契约,e2e 钉着),同时补一条 debugLogs(同族:提交被跳过不能只有控制台)
+                  console.warn(`[page-agent-sdk][code-asset] 组件 ${label}(${vfsPath})在修改期间被外部更新,已保留外部版本(keep_external),本次子 agent 修改未提交`)
+                  opts.onLog?.({ timestamp: Date.now(), type: 'middleware', data: { stage: 'commit_keep_external', component: label, vfsPath } })
                   return  // 跳过该组件 commit;dataPgIds 已加(孤儿清理仍认此组件在 data 中)
                 }
               }
@@ -394,7 +438,8 @@ export function createCodeAssetMiddleware(opts: CodeAssetMiddlewareOptions): Mid
               // 正常路径 verify 门禁已用同校验器验过,此处必过(零误伤);仅兜底拦 abort/timeout 半成品,data.code 保持旧值。
               const issues = validateHtmlFormat(f.content)
               if (issues.length) {
-                console.warn(`[page-agent-sdk][code-asset] 跳过 commit 未通过校验的半成品(可能 abort/timeout 未跑完 verify):${vfsPath} - ${issues[0].message}(${issues[0].code})`)
+                report('commit_skipped_invalid', { component: String(o.name || pgId), vfsPath, issue: `${issues[0].message}(${issues[0].code})` },
+                  `[page-agent-sdk][code-asset] 跳过 commit 未通过校验的半成品(可能 abort/timeout 未跑完 verify):${vfsPath} - ${issues[0].message}(${issues[0].code})`)
                 return  // forEachCodeItem 回调内 return = 跳过当前组件 commit;dataPgIds 已加(孤儿清理仍认此组件)
               }
               setByPath(o, codeField, f.content)  // 直改 bind(Vue 响应式触发 UI;不进快照栈;按 codeField 写回嵌套字段)

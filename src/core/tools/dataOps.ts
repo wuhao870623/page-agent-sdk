@@ -22,7 +22,7 @@ import { toolError, zodError, jsonParseError, formatZodIssues } from './toolErro
 import {
   isUnsafePath, safeMerge, getByPath, setByPath, deleteByPath, deepClone, maybeParseValue,
   projectFields, limitDepth, safeStringify, hashValue, watchFieldsHash,
-  applyPatchToClone, restoreLive, restoreInPlace, diffObjects, findStrippedKeys, moveByPath,
+  applyPatchToClone, restoreLive, restoreInPlace, diffObjects, findStrippedKeys, moveByPath, placeMovedElement,
   UNSAFE_KEYS,
   type EditOp,
 } from './jsonUtils'
@@ -282,6 +282,12 @@ export interface LocalWriteBack {
   elems?: unknown[]
   /** appendStr:字符串拼接的追加片段(chunked-code-write) */
   str?: string
+  /** 终值覆盖(fix-covered-patch-replay D2):本条的效果已经在更早的整体写入(set / merge / append)写回的终值里 → 写回时不重放 */
+  covered?: boolean
+  /** 跨边界 move(D3)只重放一半:'insert-only' = 源在终值子树里(移除已在终值中),只插不删;'remove-only' = 目标在终值子树里,只删不插 */
+  partial?: 'insert-only' | 'remove-only'
+  /** insert-only 用的元素快照(move 发生那一刻) */
+  elem?: unknown
 }
 
 export interface LocalValidationPlan {
@@ -292,6 +298,147 @@ export interface LocalValidationPlan {
   notices: string[]
 }
 
+/**
+ * 元素身份锚(fix-silent-data-loss-followups D1):一条 set / merge 的目标 =「父容器在 clone 里的引用 + 键」。
+ * 校验与写回读的是这个元素本身;批内其后的 remove / move / 整体替换发生时同步维护(下标平移、改挂到落点、
+ * 失效),不做路径算术。修前是静态重基(按后续 patch 把原路径换算成终态下标)—— 那是 moveByPath 语义的
+ * 第二份实现,首版即在五种形态下算错:目标自身后移差一 / 两位数下标的插入点字符串比较 / 追加型目标被当成
+ * 「元素消失」整条跳过 / 越界下标取空误拒 / record 的类数字键被当成数组下标。
+ * 身份在现有机制里是现成的:clone 无别名、remove 对数组是 splice、move 复用同一个元素对象;
+ * appendCaptures / moveCaptures 已经在用「引用在 clone 内,后续改动取到的即最终态」。
+ */
+interface WriteAnchor {
+  /** 目标的父容器(clone 内引用);根目标时为 clone 自身 */
+  holder: any
+  /** 目标在父容器里的键(数组元素为下标串;根目标为空串) */
+  key: string
+  /** 目标(或其所在子树)在批内被删 / 被整体替换 → 该条 set / merge 跳过 */
+  dead?: boolean
+}
+const INDEX_SEG_RE = /^\d+$/
+const anchorValue = (a: WriteAnchor): unknown => (a.key === '' ? a.holder : a.holder?.[a.key])
+
+/** 路径切出「父路径 + 末段」(无点 → 父为空串) */
+function splitTail(p: string): { parent: string; last: string } {
+  const dot = p.lastIndexOf('.')
+  return dot < 0 ? { parent: '', last: p } : { parent: p.slice(0, dot), last: p.slice(dot + 1) }
+}
+const holderOf = (root: any, parent: string): any => (parent ? getByPath(root, parent) : root)
+
+/** 记锚:set / merge 应用之后,目标此刻的父容器引用与键 */
+function anchorOf(clone: any, jp: string): WriteAnchor {
+  const { parent, last } = splitTail(jp)
+  return { holder: holderOf(clone, parent), key: last }
+}
+
+/** 容器 oldVal 被摘除(删除或整体替换)后,挂在它(或其子树里任一对象)上的锚全部失效 */
+function killAnchorsInside(anchors: WriteAnchor[], oldVal: unknown): void {
+  if (!oldVal || typeof oldVal !== 'object') return
+  const gone = new Set<unknown>()
+  const stack: unknown[] = [oldVal]
+  while (stack.length) {
+    const v = stack.pop() as any
+    if (!v || typeof v !== 'object' || gone.has(v)) continue
+    gone.add(v)
+    if (Array.isArray(v)) { for (const e of v) if (e && typeof e === 'object') stack.push(e) }
+    else for (const k of Object.keys(v)) { const e = v[k]; if (e && typeof e === 'object') stack.push(e) }
+  }
+  for (const a of anchors) if (gone.has(a.holder)) a.dead = true
+}
+
+/**
+ * move 之后的锚维护(下标均为「移除源之后」的口径,与 moveByPath 一致):源位之后的同数组目标前移一位;
+ * 正好在源位上的目标改挂到落点;落点及其之后的同数组目标后移一位。目标在被移动元素内部的锚不用动(引用跟元素走)。
+ */
+function shiftAnchorsForMove(anchors: WriteAnchor[], src: { holder: any; idx: number }, destHolder: any, landing: number): void {
+  for (const a of anchors) {
+    if (a.dead) continue
+    let landed = false
+    if (a.holder === src.holder) {
+      const k = Number(a.key)
+      if (k === src.idx) { a.holder = destHolder; a.key = String(landing); landed = true }
+      else if (k > src.idx) a.key = String(k - 1)
+    }
+    if (!landed && a.holder === destHolder && Number(a.key) >= landing) a.key = String(Number(a.key) + 1)
+  }
+}
+
+/**
+ * 一条 remove / move / set 应用之后的锚维护(写前信息 pre 在应用之前取)。
+ * remove:数组元素 → 同数组更靠后的目标前移一位、正好在被删位置上的目标失效;对象键 → 该键上的目标失效;
+ *         被删值子树里的目标一并失效。move:见 shiftAnchorsForMove。set:被整体替换掉的旧值不再在树上。
+ */
+function maintainAnchors(
+  anchors: WriteAnchor[],
+  op: EditOp,
+  pre: { holder: any; key: string; isIdx: boolean; oldVal: unknown },
+  clone: any,
+  to: string,
+  landing: number,
+): void {
+  if (op === 'remove') {
+    if (pre.isIdx) {
+      const idx = Number(pre.key)
+      for (const a of anchors) {
+        if (a.dead || a.holder !== pre.holder) continue
+        const k = Number(a.key)
+        if (k === idx) a.dead = true
+        else if (k > idx) a.key = String(k - 1)
+      }
+    } else {
+      for (const a of anchors) if (!a.dead && a.holder === pre.holder && a.key === pre.key) a.dead = true
+    }
+    killAnchorsInside(anchors, pre.oldVal)
+  } else if (op === 'move') {
+    // 落点容器的判定与 moveByPath 的成功分支同序:to 指向的值是数组(数组本身 / 自动建容器)→ 就是它;否则是其父
+    const viaTo = getByPath(clone, to)
+    const destHolder = Array.isArray(viaTo) ? viaTo : holderOf(clone, splitTail(to).parent)
+    shiftAnchorsForMove(anchors, { holder: pre.holder, idx: Number(pre.key) }, destHolder, landing)
+  } else {
+    killAnchorsInside(anchors, pre.oldVal)
+  }
+}
+
+/**
+ * 终值覆盖(fix-covered-patch-replay D1):同批 patches 里,set / merge / append 的写回值是它那块数据的**全批终值** ——
+ * 这类写回一旦重放,live 上对应子树就已是终态;其后同批再改这块数据内部的 patch 若照常重放,就是第二次应用
+ * (修前:整体替换数组后删一个变删两个、move 落空或重复、追加变两份、整体替换后改内部字段再删前面的会凭空多出残缺元素;
+ * dryRun 预览显示正确终态,落盘却是另一回事)。同路径的 set+append 曾由 setCoveredJps 单独打补丁,是本规则的最小形态。
+ * 判定按**对象身份**而不是路径:一条 patch「改动的东西」此刻是否在某个更早的终值子树里 —— 路径和终值对象的位置
+ * 都会随批内的 remove / move 变化,比较路径就要重做一遍下标换算;clone 内身份稳定、move 复用同一个元素对象。
+ */
+interface PatchCover {
+  /** remove / set / merge / append / appendStr:改动的东西整体落在更早的终值子树里 */
+  covered?: boolean
+  /** move:源数组 / 目标数组各自是否落在终值子树里(两端都在 → 整条不重放;只一端在 → 只重放另一半) */
+  srcCovered?: boolean
+  dstCovered?: boolean
+  /** move「只插不删」用的元素快照(move 发生那一刻;之后同批对它的改动会照常重放)与落点下标 */
+  elem?: unknown
+  landing?: number
+}
+
+/** 按引用遍历 v 子树里的全部对象(原始值跳过;环安全) */
+function walkObjects(v: unknown, visit: (o: object) => void): void {
+  const seen = new Set<object>()
+  const stack: unknown[] = [v]
+  while (stack.length) {
+    const x = stack.pop()
+    if (!x || typeof x !== 'object' || seen.has(x as object)) continue
+    seen.add(x as object)
+    visit(x as object)
+    if (Array.isArray(x)) { for (const e of x) if (e && typeof e === 'object') stack.push(e) }
+    else for (const k of Object.keys(x)) { const e = (x as Record<string, unknown>)[k]; if (e && typeof e === 'object') stack.push(e) }
+  }
+}
+
+/** target 是否就是 rootObj 本身,或位于它的子树里(按引用,找到即返回) */
+function holdsObject(rootObj: object, target: object): boolean {
+  let found = false
+  walkObjects(rootObj, (o) => { if (o === target) found = true })
+  return found
+}
+
 export function validateWriteLocally(args: {
   schema: ZodType
   bindRef: unknown
@@ -299,8 +446,8 @@ export function validateWriteLocally(args: {
   patches: { op?: EditOp; jsonPath?: string; value?: unknown }[]
   /** schema 校验失败错误模式(与 applyPatchesToBind 的 schemaErrorMode 同参):'zod'(zodError)/'schema_invalid'(toolError) */
   schemaErrorMode?: 'zod' | 'schema_invalid'
-  /** append 元素引用(apply 循环捕获,与 patches 序对齐;每项 = {jp, elems}) */
-  appendCaptures: { jp: string; elems: unknown[] }[]
+  /** append 元素引用(apply 循环捕获,与 patches 序对齐;每项 = {jp, elems};str / anchorIdx 见 applyPatchesToBind 的字符串追加说明) */
+  appendCaptures: { jp: string; elems: unknown[]; str?: boolean; anchorIdx?: number }[]
   /** move 元素引用(apply 循环捕获;每项 = {jp, toPath, elem}) */
   moveCaptures: { jp: string; toPath: string; elem: unknown }[]
   /**
@@ -310,10 +457,26 @@ export function validateWriteLocally(args: {
    * 旧路径 undefined)—— 位移后旧路径取空不代表写入内容坏,按快照值校验。快照由 apply 循环逐 patch 捕获。
    */
   valueAt?: (jp: string) => unknown
+  /**
+   * 元素身份锚(fix-silent-data-loss-followups D1):与 set / merge 逐条对齐,由 applyPatchesToBind 传入;
+   * 校验值与写回值直接读锚指向的元素;锚已失效(目标随后被删 / 被整体替换)→ 该条跳过。
+   * 缺省(直接调用本函数)= 按原路径直读终态 clone + 快照兜底。
+   */
+  anchors?: WriteAnchor[]
+  /**
+   * 终值覆盖(可选):与 patches 逐条对齐,由 applyPatchesToBind 在应用循环里算好传入(见 PatchCover)。内部通道,不进类型声明。
+   * 被覆盖的 set / merge 在这里跳过(它所在的那次整体写入已把整块子树校验过);remove / move / append 带上标记,写回时处理。
+   */
+  cover?: PatchCover[]
+  /**
+   * 字符串追加目标的锚(可选,与 appendCaptures 里 str 项的 anchorIdx 对应):批内有位移时按它读拼接后的终值 ——
+   * 字符串叶子随所在元素挪了位置,按原路径从终态 clone 上读会取空或读到别的元素(fix-covered-patch-replay)
+   */
+  strAnchors?: WriteAnchor[]
   /** 受保护字段名集(frozen-required-hint,2026-08-28):缺必填命保护字段时给死锁提示防编造值硬闯;缺省不提示 */
   protectedFieldNames?: Set<string>
 }): LocalValidationPlan {
-  const { schema, bindRef, clone, patches, schemaErrorMode = 'zod', appendCaptures, moveCaptures } = args
+  const { schema, bindRef, clone, patches, schemaErrorMode = 'zod', appendCaptures, moveCaptures, anchors, cover, strAnchors } = args
   const notices: string[] = []
   const valueAt = (jp: string): unknown => {
     const v = getByPath(clone, jp)
@@ -381,7 +544,9 @@ export function validateWriteLocally(args: {
   if (schemaHasRefinement(schema)) notices.push('根级 refine/superRefine 不再在 write 时执行(走 capabilities.verify)')
   let appendIdx = 0
   let moveIdx = 0
-  for (const p of patches) {
+  let anchorIdx = 0  // set / merge 逐条对应一个锚(anchors 存在时)
+  for (let pi = 0; pi < patches.length; pi++) {
+    const p = patches[pi]
     const op: EditOp = p.op ?? 'set'
     const jp = p.jsonPath || ''
     if (op === 'remove') {
@@ -402,7 +567,7 @@ export function validateWriteLocally(args: {
           }
         }
       }
-      writeBacks.push({ op: 'remove', jp })
+      writeBacks.push({ op: 'remove', jp, covered: cover?.[pi]?.covered })
       continue
     }
     if (op === 'move') {
@@ -429,7 +594,13 @@ export function validateWriteLocally(args: {
         // open / missing(目标为 schema 未声明的开放结构)→ 放行(元素是既有数据,无 strip 面)
         else if (dres.kind === 'open') notices.push(`${destPath}=开放节点放行`)
       }
-      writeBacks.push({ op: 'move', jp, toPath: String(p.value) })
+      const cv = cover?.[pi]
+      writeBacks.push({
+        op: 'move', jp, toPath: String(p.value),
+        covered: !!(cv?.srcCovered && cv?.dstCovered),  // 两端都在终值子树里:整条不重放
+        partial: cv?.srcCovered && !cv?.dstCovered ? 'insert-only' : !cv?.srcCovered && cv?.dstCovered ? 'remove-only' : undefined,
+        elem: cv?.elem,
+      })
       continue
     }
     if (op === 'append') {
@@ -440,34 +611,39 @@ export function validateWriteLocally(args: {
       // 校验「拼接后终值」(终值才是落盘形态;裸片段可能过不了 enum 等约束)+ appendStr 写回计划。
       // 终值取 clone(apply 循环已按 patch 序应用,含同批此前 set/append 的中间态;deferred 修):
       // 取 bindRef 写前值会用旧值拼 chunk —— 同批 set 首块+append 次块时校验的是裸次块,合法终值整批误拒
+      // 目标类型按应用时刻的标记(cap.str;fix-covered-patch-replay):修前按终态 clone 的原路径现判 ——
+      // 叶子随所在元素被同批其后的 remove / move 挪了位置时,原路径取空或读到别的元素,字符串追加被误判成
+      // 数组追加,片段在写回时静默丢失(或校验到别的元素上)。批内有位移时终值按锚读(叶子此刻的真实位置)
       const curStr = getByPath(clone, jp)
-      if (typeof curStr === 'string' && typeof elems[0] === 'string') {
+      if (cap?.str === true || (cap?.str === undefined && typeof curStr === 'string' && typeof elems[0] === 'string')) {
         const chunk = elems[0] as string
         const tresS = resolveSchemaPath(schema, jp)
         if (tresS.kind === 'missing') return { ok: false, error: stripError([jp], getByPath(clone, parentPathOf(jp))), writeBacks: [], notices }
-        const finalStr = curStr
-        if (tresS.kind !== 'open') {
+        const strAnchor = cap?.anchorIdx !== undefined ? strAnchors?.[cap.anchorIdx] : undefined
+        // 锚已失效(叶子随后被本批删除)→ 没有终值可校验;写回照常,其后的 remove 会把它带走
+        const finalStr: unknown = strAnchor ? (strAnchor.dead ? undefined : anchorValue(strAnchor)) : curStr
+        if (tresS.kind !== 'open' && typeof finalStr === 'string') {
           const bad = tresS.schemas.map((sc) => sc.safeParse(finalStr)).find((r) => !r.success)
           if (bad) return { ok: false, error: mkError(jp, bad.error?.issues ?? []), writeBacks: [], notices }
         }
-        writeBacks.push({ op: 'appendStr', jp, str: chunk })
+        writeBacks.push({ op: 'appendStr', jp, str: chunk, covered: cover?.[pi]?.covered })
         continue
       }
-      if (!elems.length) { writeBacks.push({ op: 'appendElems', jp, elems: [] }); continue }
+      if (!elems.length) { writeBacks.push({ op: 'appendElems', jp, elems: [], covered: cover?.[pi]?.covered }); continue }
       const tres = resolveSchemaPath(schema, jp)
       if (tres.kind === 'missing') {
         return { ok: false, error: stripError([jp || '(根)'], jp ? getByPath(clone, parentPathOf(jp)) : clone), writeBacks: [], notices }
       }
       if (tres.kind === 'open') {
         notices.push(`${jp || '(根)'}=开放节点放行`)
-        writeBacks.push({ op: 'appendElems', jp, elems })
+        writeBacks.push({ op: 'appendElems', jp, elems, covered: cover?.[pi]?.covered })
         continue
       }
       const elemSchemas = elementSchemaCandidates(tres.schemas)
       if (!elemSchemas.length) {
         // 目标 schema 声明非数组但运行时是数组(schema 与数据形态脱节)→ 无法校验,放行留痕(宁漏勿错杀)
         notices.push(`${jp || '(根)'}:目标非 schema 声明数组,元素未校验放行`)
-        writeBacks.push({ op: 'appendElems', jp, elems })
+        writeBacks.push({ op: 'appendElems', jp, elems, covered: cover?.[pi]?.covered })
         continue
       }
       const parsedElems: unknown[] = []
@@ -485,7 +661,7 @@ export function validateWriteLocally(args: {
         if (stripped.length) return { ok: false, error: stripError(stripped, wrapPathValue(jp, elems)), writeBacks: [], notices }
         parsedElems.push(parsed)
       }
-      writeBacks.push({ op: 'appendElems', jp, elems: parsedElems })
+      writeBacks.push({ op: 'appendElems', jp, elems: parsedElems, covered: cover?.[pi]?.covered })
       continue
     }
     if (op === 'merge') {
@@ -500,11 +676,15 @@ export function validateWriteLocally(args: {
         return { ok: false, error: toolError({ code: 'PATCH_FAILED', message: `merge 的 value 需为对象`, hint: 'merge 合并对象键;整体替换用 set' }), writeBacks: [], notices }
       }
       const entries: [string, unknown][] = []
+      const mergeAnchor = anchors ? anchors[anchorIdx++] : undefined
+      if (mergeAnchor?.dead || cover?.[pi]?.covered) continue  // 目标被删,或改动已含在更早的整体写入的终值里  // 目标(或其所在元素)在批内被删 → 本条 merge 跳过
+      // 批内有位移:读 merge 实际落到的那个对象(目标自身 / 祖先被 move 之后的位置);无位移时按键的原路径直读
+      const mergedTarget = mergeAnchor ? anchorValue(mergeAnchor) : undefined
       for (const k of Object.keys(mVal as Record<string, unknown>)) {
         if (k.startsWith('__pg')) continue
         if (UNSAFE_KEYS.has(k)) continue  // __proto__/constructor/prototype 键:跳过写回(防原型污染;旧 safeMerge 同款跳过)
         const keyPath = jp ? `${jp}.${k}` : k
-        const finalVal = valueAt(keyPath)
+        const finalVal = mergedTarget && typeof mergedTarget === 'object' ? (mergedTarget as Record<string, unknown>)[k] : valueAt(keyPath)
         const vr = validateAtPath(schema, keyPath, finalVal)
         if (!vr.ok) {
           if (vr.resolution === 'missing') {
@@ -525,7 +705,13 @@ export function validateWriteLocally(args: {
       continue
     }
     // set:校验目标路径的最终值(全量 agent 供給 → 深校验)+ 父数组稀疏空洞防御
-    const afterVal = valueAt(jp)
+    // 取值(fix-silent-data-loss ① + followups D1):批内有位移时按元素身份锚读「目标元素」的终值,锚已失效 → 跳过该条;
+    // 无位移时按原路径直读终态 clone(行为不变)。schema 解析、报错文案、strip 对照仍用原路径
+    // (写回在原路径重放,由后续 remove/move 携带到终态位置)
+    const setAnchor = anchors ? anchors[anchorIdx++] : undefined
+    if (setAnchor?.dead || cover?.[pi]?.covered) continue  // 目标被删,或改动已含在更早的整体写入的终值里
+    const anchored = setAnchor ? anchorValue(setAnchor) : undefined
+    const afterVal = anchored === undefined ? valueAt(jp) : anchored
     // 稀疏空洞防御(sec-23 语义保持):set 越界数组索引经 setByPath 产生空洞,整对象校验原可拦截;
     // 局部化后由「父数组完整性」显式检查承接(数字末段 → 父数组不得含空洞)
     const dot = jp.lastIndexOf('.')
@@ -659,17 +845,56 @@ export function applyPatchesToBind(args: {
   /** B __pgId 补齐回调(code-as-data-asset):成功写入后调,before = 写前深快照(按位置回填原 __pgId 用);与 commitSetToBind 同模式。
    *  ⚠️ before 为只读契约:codeAsset 模式下 applyPatchesToBind 将同一对象复用为快照栈条目(别名共享),mutate before 会污染快照 */
   internalAfterWrite?: (bind: any, before: any) => void
+  /**
+   * 整体替换前回调(fix-silent-data-loss-followups D3):每条整体 set 写回之前调,jp = 被替换的路径,
+   * liveOld = live 上即将被替换的旧值,newValue = 即将写入的新值 —— 让新值就地继承旧值里的框架身份字段
+   * (`__pgId`),之后由同批其后的 remove / move 写回带着走。
+   */
+  internalOnReplace?: (jp: string, liveOld: unknown, newValue: unknown) => void
   /** 受保护资源强制层;undefined 或空 → no-op。在 patch 应用后、schema 校验前调用 */
   protectedCtx?: ProtectedCtx
-}): { ok: true; applied: { op: EditOp; jp: string; value: unknown }[]; clone: unknown; notices: string[] } | { ok: false; error: string } {
+}): { ok: true; applied: { op: EditOp; jp: string; value: unknown }[]; clone: unknown; notices: string[]; appendLanded?: { jp: string; index: number; pgId?: string }[] } | { ok: false; error: string } {
   const { bindRef, patches, schema, allowKeys, snapshots, maxSnapshots, markDataDirty, schemaErrorMode = 'zod', snapshotLabel, dryRun, protectedCtx } = args
   const beforeBind = args.internalAfterWrite ? deepClone(rawRead(bindRef)) : null  // B __pgId 写前快照(C1:raw 解包)
   const clone = deepClone(rawRead(bindRef))
   const applied: { op: EditOp; jp: string; value: unknown }[] = []
   // path-scoped-validation:append 追加元素 / move 移动元素的引用捕获(校验「新增/移动内容」用;
   // 引用在 clone 内,后续 patch 若继续改这些对象,校验时取到的即最终态)
-  const appendCaptures: { jp: string; elems: unknown[] }[] = []
+  const appendCaptures: { jp: string; elems: unknown[]; str?: boolean; anchorIdx?: number }[] = []
   const moveCaptures: { jp: string; toPath: string; elem: unknown }[] = []
+  // 元素身份锚(fix-silent-data-loss-followups D1):set / merge 应用后逐条记下;校验与写回按锚取值(见 WriteAnchor)。
+  // 锚在所有批次里都维护、都传给校验(fix-covered-patch-replay):此前只在批内有 remove / move 时才传,纯「整体替换」
+  // 的批次仍按原路径从终态上读 —— set / merge 的目标被同批后面的整体替换覆盖掉时(如 merge sections.1 之后
+  // set sections=[…])会取空,合法批次被误判 SCHEMA_INVALID
+  const anchors: WriteAnchor[] = []
+  // 字符串追加目标的锚(fix-covered-patch-replay):每个字符串追加一条,下标记在 appendCaptures 的 anchorIdx 上;
+  // 维护方式与 set / merge 的锚相同,只是单独成列(anchors 与 set / merge 逐条对齐,不能混放)
+  const strAnchors: WriteAnchor[] = []
+  // merge 各键的槽位锚(与 set 的锚一起构成「槽位级的终值」,见 coveredSlot);同样随位移维护
+  const mergeKeySlots: WriteAnchor[] = []
+  // 终值登记(fix-covered-patch-replay D1,见 PatchCover):批内以全批终值写回的数据,按登记(= patch)顺序;
+  // finalizedObjs 是这些数据子树里全部对象的集合,用于常数时间的快速否定(没登记过 = 一定没被覆盖)
+  const finalizers: object[] = []
+  const finalizedObjs = new WeakSet<object>()
+  const registerFinalizer = (v: unknown): void => {
+    if (!v || typeof v !== 'object') return
+    finalizers.push(v as object)
+    walkObjects(v, (o) => { finalizedObjs.add(o) })
+  }
+  const coveredObj = (o: unknown): boolean => {
+    if (!o || typeof o !== 'object' || !finalizedObjs.has(o as object)) return false
+    // 登记过还要精确确认:对象可能进过某个终值子树、后来又随 move 离开了
+    return finalizers.some((f) => f === o || holdsObject(f, o as object))
+  }
+  // 槽位级的终值:叶子上的 set(原始值)与 merge 的键,写回值同样是终值 —— 之后对同一个槽位的字符串追加也在终值里
+  // (「set 叶子首段 + append 次块」是分块写的既有流程,此前靠 setCoveredJps 按路径相等单独挡着;merge 的键此前漏着)。
+  // 字符串追加自己不带终值(只有片段),所以它的锚(strAnchors)不算 —— 同一个叶子上连续两次追加各算各的
+  const coveredSlot = (h: unknown, k: string): boolean => {
+    if (!h || typeof h !== 'object') return false
+    const hit = (a: WriteAnchor) => !a.dead && a.holder === h && a.key === k
+    return anchors.some(hit) || mergeKeySlots.some(hit)
+  }
+  const cover: PatchCover[] = []
   // 逐 patch 应用后目标路径快照(set/merge 校验取值兜底:同批后续 remove/位移使旧 jsonPath 在最终 clone 上
   // 取不到值时回退用;浅捕获按需 —— 仅记录路径与该刻值,校验只读不 mutate)
   const patchSnapshots: { jp: string; val: unknown }[] = []
@@ -700,10 +925,77 @@ export function applyPatchesToBind(args: {
         return { ok: false, error: toolError({ code: 'PATH_DENIED', message: `patches[${i}] move 目标 "${pVal}" 不在 schema 声明字段内`, hint: `move 的 value(目标路径)也须在 schema 声明字段内${keysHintSuffix(declaredKeysAt(schema, parentPathOf(String(pVal))))}` }) }
       }
     }
-    if (op === 'append') appendCaptures.push({ jp, elems: Array.isArray(pVal) ? [...(pVal as unknown[])] : [pVal] })
-    if (op === 'move') moveCaptures.push({ jp, toPath: String(pVal), elem: getByPath(clone, jp) })
-    const patchErr = applyPatchToClone(clone, op, jp, pVal)
+    // 终值覆盖判定(D1):本条 patch 改动的东西此刻是否落在更早的终值子树里 —— remove / set 看目标的父容器,
+    // merge 看被合并的对象,append 看被追加的数组(字符串目标看叶子所在的父容器与这个槽位),move 看源数组
+    // (目标数组在应用之后才能确定)。批内没有终值写入时这些都是常数时间的否定
+    const cov: PatchCover = {}
+    cover.push(cov)
+    if (op === 'remove' || op === 'set') {
+      cov.covered = coveredObj(holderOf(clone, splitTail(jp).parent))
+    } else if (op === 'merge') {
+      cov.covered = coveredObj(jp ? getByPath(clone, jp) : undefined)
+    } else if (op === 'append') {
+      const tgt = jp ? getByPath(clone, jp) : undefined
+      if (typeof tgt === 'string') {
+        const { parent, last } = splitTail(jp)
+        const h = holderOf(clone, parent)
+        cov.covered = coveredObj(h) || coveredSlot(h, last)
+      } else {
+        cov.covered = coveredObj(tgt)
+      }
+    } else if (op === 'move') {
+      cov.srcCovered = coveredObj(holderOf(clone, splitTail(jp).parent))
+    }
+    if (op === 'append') {
+      // 目标是字符串还是数组,以**应用之前**的类型为准(修前在校验时按终态 clone 的原路径现判,被位移后会误判)
+      const cap: (typeof appendCaptures)[number] = { jp, elems: Array.isArray(pVal) ? [...(pVal as unknown[])] : [pVal] }
+      if (typeof getByPath(clone, jp) === 'string') { cap.str = true; cap.anchorIdx = strAnchors.length }
+      appendCaptures.push(cap)
+    }
+    const movedElem = op === 'move' ? getByPath(clone, jp) : undefined
+    if (op === 'move') moveCaptures.push({ jp, toPath: String(pVal), elem: movedElem })
+    // 锚维护要的写前信息(有锚才取:纯 remove / move 批次零成本)
+    let pre: { holder: any; key: string; isIdx: boolean; oldVal: unknown } | undefined
+    if ((anchors.length || strAnchors.length || mergeKeySlots.length) && (op === 'remove' || op === 'move' || op === 'set')) {
+      const { parent, last } = splitTail(jp)
+      const holder = holderOf(clone, parent)
+      pre = { holder, key: last, isIdx: Array.isArray(holder) && INDEX_SEG_RE.test(last), oldVal: op === 'move' ? movedElem : holder?.[last] }
+    }
+    // move 直接走 moveByPath 以拿到落点出参(其余 op 经 applyPatchToClone,与 move 分支同源)
+    const landing = { index: -1 }
+    const patchErr = op === 'move' ? moveByPath(clone, jp, pVal, landing) : applyPatchToClone(clone, op, jp, pVal)
     if (patchErr) return { ok: false, error: toolError({ code: 'PATCH_FAILED', message: `patches[${i}]: ${patchErr}`, hint: '检查 op 与目标类型:merge 需对象,append 需数组或字符串' }) }
+    if (pre) {
+      maintainAnchors(anchors, op, pre, clone, op === 'move' ? String(pVal) : '', landing.index)
+      if (strAnchors.length) maintainAnchors(strAnchors, op, pre, clone, op === 'move' ? String(pVal) : '', landing.index)
+      if (mergeKeySlots.length) maintainAnchors(mergeKeySlots, op, pre, clone, op === 'move' ? String(pVal) : '', landing.index)
+    }
+    if (op === 'set' || op === 'merge') anchors.push(anchorOf(clone, jp))
+    // 终值登记(D1):set 的目标值 / merge 各键的值 / append 的新增元素 —— 它们的写回值是终值,登记其子树里的全部对象。
+    // 改动落在已覆盖子树里的 set / merge / append 同样登记:它们的数据本就在那次整体写入的终值里
+    if (op === 'set') {
+      registerFinalizer(getByPath(clone, jp))
+    } else if (op === 'merge') {
+      const merged = getByPath(clone, jp) as Record<string, unknown> | null | undefined
+      if (merged && typeof merged === 'object') {
+        for (const k of Object.keys(pVal as Record<string, unknown>)) {
+          if (UNSAFE_KEYS.has(k)) continue
+          registerFinalizer(merged[k])
+          mergeKeySlots.push({ holder: merged, key: k })  // 这个键的写回值是终值(原始值键没有对象可登记,靠槽位)
+        }
+      }
+    } else if (op === 'append') {
+      for (const el of appendCaptures[appendCaptures.length - 1].elems) registerFinalizer(el)
+      // 字符串追加的锚在应用之后记(目标此刻就是那个叶子;单条追加不改叶子所在的容器)
+      if (appendCaptures[appendCaptures.length - 1].str) strAnchors.push(anchorOf(clone, jp))
+    } else if (op === 'move') {
+      // 目标容器与 placeMovedElement 的落点分支同序判定:目标路径指向数组 → 就是它;否则是其父
+      const to = String(pVal)
+      const viaTo = getByPath(clone, to)
+      cov.dstCovered = coveredObj(Array.isArray(viaTo) ? viaTo : holderOf(clone, splitTail(to).parent))
+      if (cov.dstCovered) walkObjects(movedElem, (o) => { finalizedObjs.add(o) })  // 进了已覆盖的子树:之后改它内部的 patch 同样被覆盖
+      if (cov.srcCovered) { cov.elem = deepClone(movedElem); cov.landing = landing.index }  // 「只插不删」要用 move 这一刻的元素
+    }
     snapshotAfter(op, jp)
     applied.push({ op, jp, value: pVal })
   }
@@ -720,7 +1012,7 @@ export function applyPatchesToBind(args: {
   const protectedFieldNames = protectedCtx
     ? new Set([...protectedCtx.resourcesByPath.keys()].map((k) => k.split('.').pop()!).filter(Boolean))
     : undefined
-  const plan = validateWriteLocally({ schema, bindRef, clone, patches, schemaErrorMode, appendCaptures, moveCaptures, valueAt: (jp) => patchSnapshots.find((s) => s.jp === jp)?.val, ...(protectedFieldNames ? { protectedFieldNames } : {}) })
+  const plan = validateWriteLocally({ schema, bindRef, clone, patches, schemaErrorMode, appendCaptures, moveCaptures, valueAt: (jp) => patchSnapshots.find((s) => s.jp === jp)?.val, anchors, strAnchors, cover, ...(protectedFieldNames ? { protectedFieldNames } : {}) })
   if (!plan.ok) return { ok: false, error: plan.error! }
   if (dryRun) return { ok: true, applied, clone, notices: plan.notices }
   // pushSnapshot(内联,与 commitSetToBind 一致:记录改前 bindRef)+ 写回 bind + markDataDirty
@@ -732,18 +1024,24 @@ export function applyPatchesToBind(args: {
   // 外科手术式写回(path-scoped-validation):按 patch 原序把「局部 parse 后的值」重放到 live bind ——
   // 只动写目标路径,未触达子树原样保留(旧实现整对象 res.data 整体 merge 会把全树 strip 一遍,未触达组件的
   // 未声明字段如 __pgNotes 会被剥;per-path 写回天然保住)。remove 显式 deleteByPath(merge 不删 key 语义)。
-  // 同批 set+append 同路径(deferred 修):set 写回值取 valueAt = apply 后 clone 的**全批终值**(已含该 append
-  // 的效果),append 再重放会双重追写(实测 [set A,append B] → AABB / 数组 [a,b,c,c])→ 被 set 覆盖的同路径
-  // append 跳过;顺序无关(set 先后都带终值)。
-  const setCoveredJps = new Set(plan.writeBacks.filter((w) => w.op === 'set').map((w) => w.jp))
+  // 被更早的终值覆盖的 patch 不重放(fix-covered-patch-replay D2):它的效果已经在那次整体写入(set / merge / append)
+  // 写回的终值里,再放一次就是第二次应用(修前「删一个变删两个 / move 落空或重复 / 追加变两份」;同路径的 set+append
+  // 曾靠 setCoveredJps 单独打补丁,是本规则的最小形态,已并入)。跨边界的 move 只重放未被覆盖的那一半(D3)。
+  // append 推入 live 的对象元素引用(回执给实际下标;写回全部结束后按引用重算 —— 同批其后的 remove / move 会挪走它们)
+  const appendLandings: { jp: string; elems: object[] }[] = []
   for (const wb of plan.writeBacks) {
-    if ((wb.op === 'appendElems' || wb.op === 'appendStr') && setCoveredJps.has(wb.jp)) continue  // set 终值已含
+    if (wb.covered) continue
     if (wb.op === 'remove') {
       deleteByPath(bindRef, wb.jp)
     } else if (wb.op === 'set') {
+      // 整体替换之前通知(fix-silent-data-loss-followups D3):新值就地继承被替换掉的旧值里的 __pgId。
+      // 必须在重放发生的那一刻做 —— 此刻的位置对应就是元素身份,其后 remove / move 写回带着同一个对象走
+      args.internalOnReplace?.(wb.jp, wb.jp ? getByPath(bindRef, wb.jp) : bindRef, wb.value)
       setByPath(bindRef, wb.jp, wb.value)
     } else if (wb.op === 'move') {
-      moveByPath(bindRef, wb.jp, wb.toPath)  // live 兜底:clone 路径已校验过,失败静默(与 applyPatchToLive 同语义)
+      if (wb.partial === 'insert-only') placeMovedElement(bindRef, wb.toPath as string, wb.elem)  // 源在终值子树里:移除已在终值中 → 只插不删(落点 = move 那一刻的下标)
+      else if (wb.partial === 'remove-only') deleteByPath(bindRef, wb.jp)                          // 目标在终值子树里:插入已在终值中 → 只删不插
+      else moveByPath(bindRef, wb.jp, wb.toPath)  // live 兜底:clone 路径已校验过,失败静默(与 applyPatchToLive 同语义)
     } else if (wb.op === 'mergeKeys') {
       const target = wb.jp ? getByPath(bindRef, wb.jp) : bindRef
       if (target && typeof target === 'object' && !Array.isArray(target)) {
@@ -751,7 +1049,11 @@ export function applyPatchesToBind(args: {
       }
     } else if (wb.op === 'appendElems') {
       const arr = wb.jp ? getByPath(bindRef, wb.jp) : bindRef
-      if (Array.isArray(arr) && wb.elems?.length) arr.push(...(wb.elems as unknown[]))
+      if (Array.isArray(arr) && wb.elems?.length) {
+        const objs = (wb.elems as unknown[]).filter((e): e is object => !!e && typeof e === 'object')
+        if (objs.length) appendLandings.push({ jp: wb.jp || '', elems: objs })
+        arr.push(...(wb.elems as unknown[]))
+      }
     } else if (wb.op === 'appendStr') {
       // chunked-code-write:字符串片段尾接到 live(目标类型已在校验计划确认 string)
       const cur = wb.jp ? getByPath(bindRef, wb.jp) : bindRef
@@ -761,7 +1063,23 @@ export function applyPatchesToBind(args: {
   args.internalAfterWrite?.(bindRef, beforeBind)  // B __pgId 补齐(成功路径,before 用于按位置回填原 id)
   commitReanchors(protectedCtx)  // freeze-move:调序重锚定落地(注册表跟随元素迁移,防后续写误报)
   markDataDirty?.()
-  return { ok: true, applied, clone, notices: plan.notices }
+  // append 落点锚(fix-silent-data-loss ④,#40):新建组件改追加语义后,回执给出实际下标与 __pgId,
+  // 模型无需预知数组长度。下标按元素引用在写回结束后重算(fix-silent-data-loss-followups):同批多次追加各得一个、
+  // 不重复不遗漏;批内其后的 remove / move 挪过位置的,给此刻的位置。pgId 由 internalAfterWrite 注入后回读
+  const appendLanded = appendLandings.flatMap(({ jp, elems }) => {
+    const rawRoot = rawRead(bindRef)
+    const arr = jp ? getByPath(rawRoot, jp) : rawRoot
+    if (!Array.isArray(arr)) return []
+    const out: { jp: string; index: number; pgId?: string }[] = []
+    for (const el of elems) {
+      const index = (arr as unknown[]).indexOf(el)  // raw 数组里按引用找(reactive 包装不改变元素身份)
+      if (index < 0) continue
+      const pgId = (el as { __pgId?: unknown }).__pgId
+      out.push({ jp, index, ...(typeof pgId === 'string' && pgId ? { pgId } : {}) })
+    }
+    return out
+  })
+  return { ok: true, applied, clone, notices: plan.notices, ...(appendLanded.length ? { appendLanded } : {}) }
 }
 
 /**
@@ -956,53 +1274,93 @@ export function createDataOps(config: DataConfig, opts: DataOpsOptions = {}): St
   const pgIdPaths = opts.pgIdPaths ?? []
   // 沙箱执行器(P1#3 测试缝:缺省 Worker 实现,自测可注入 in-process 执行器)
   const runScript = opts.sandboxRunner ?? runSandboxedScript
+  /**
+   * 数组元素的 __pgId 两段式回填(rv-code 复审:纯按位置在 move/重排后会错配到不同组件):先按内容深度相等匹配
+   * (剥 __pgId 比较,未改元素无论挪到哪都找回自己的 id),未匹配项再按位置兜底(改动元素改了内容但大概率还在原位)。
+   * 只对「同一个数组的新旧两份」有意义:位置对应的前提是这两份之间没有别的操作发生。
+   */
+  const backfillPgIdArray = (newArr: unknown[], oldArr: unknown[]): void => {
+    // 剥 __pgId 的比较副本(元素顶层的 __pgId 不参与内容相等判定)
+    const strip = (o: unknown) => {
+      if (!o || typeof o !== 'object') return o
+      const c = { ...(o as Record<string, unknown>) }
+      delete c.__pgId
+      return c
+    }
+    const used = new Set<number>()
+    // 第一段:内容相等匹配(重排安全;同内容多元素按首个未用命中,与 findStrippedKeys 同策略)
+    for (let j = 0; j < newArr.length; j++) {
+      const ne = newArr[j]
+      if (!ne || typeof ne !== 'object' || '__pgId' in (ne as object)) continue
+      for (let i = 0; i < oldArr.length; i++) {
+        if (used.has(i)) continue
+        const oe = oldArr[i] as any
+        if (!oe || typeof oe !== 'object' || !oe.__pgId) continue
+        if (deepEqual(strip(oe), strip(ne))) {
+          ;(ne as any).__pgId = oe.__pgId
+          used.add(i)
+          break
+        }
+      }
+    }
+    // 第二段:位置兜底(内容已改但未挪位的元素)
+    for (let i = 0; i < oldArr.length && i < newArr.length; i++) {
+      if (used.has(i)) continue
+      const oldId = (oldArr[i] as any)?.__pgId
+      const ne = newArr[i]
+      if (oldId && ne && typeof ne === 'object' && !('__pgId' in (ne as object))) {
+        ;(ne as any).__pgId = oldId
+        used.add(i)
+      }
+    }
+  }
+  /** 整体替换的对象继承被替换对象的 __pgId(新对象自己带了就不动) */
+  const inheritPgId = (oldEl: unknown, newEl: unknown): void => {
+    const id = (oldEl as { __pgId?: unknown } | null | undefined)?.__pgId
+    if (typeof id === 'string' && id && newEl && typeof newEl === 'object' && !Array.isArray(newEl) && !('__pgId' in newEl)) {
+      ;(newEl as any).__pgId = id
+    }
+  }
   // B __pgId 补齐(全写路径收敛点):① 写前快照回填原 __pgId(read 投影隐藏 → agent 整体替换的 value 不含,
-  // 不回填则映射键重生成,checkout/commit 按 __pgId 定位断链)。回填两段式(rv-code 复审:纯按位置在 move/重排
-  // 后会错配到不同组件):先按内容深度相等匹配(剥 __pgId 比较,未改元素无论挪到哪都找回自己的 id),未匹配项
-  // 再按位置兜底(改动元素改了内容但大概率还在原位)② supplementPgId 补全新增
+  // 不回填则映射键重生成,checkout/commit 按 __pgId 定位断链)② supplementPgId 补全新增。
+  // 整体替换类写路径(whole set / draft_commit / eval 整体替换 / 删除):写完后对每个数组做一次两段式回填
   const internalAfterWrite = pgIdPaths.length ? (b: any, before: any) => {
     if (before && typeof before === 'object') {
       for (const wp of pgIdPaths) {
         const oldArr = getByPath(before, wp)
         const newArr = getByPath(b, wp)
         if (!Array.isArray(oldArr) || !Array.isArray(newArr)) continue
-        // 剥 __pgId 的比较副本(元素顶层的 __pgId 不参与内容相等判定)
-        const strip = (o: unknown) => {
-          if (!o || typeof o !== 'object') return o
-          const c = { ...(o as Record<string, unknown>) }
-          delete c.__pgId
-          return c
-        }
-        const used = new Set<number>()
-        // 第一段:内容相等匹配(重排安全;同内容多元素按首个未用命中,与 findStrippedKeys 同策略)
-        for (let j = 0; j < newArr.length; j++) {
-          const ne = newArr[j]
-          if (!ne || typeof ne !== 'object' || '__pgId' in (ne as object)) continue
-          for (let i = 0; i < oldArr.length; i++) {
-            if (used.has(i)) continue
-            const oe = oldArr[i] as any
-            if (!oe || typeof oe !== 'object' || !oe.__pgId) continue
-            if (deepEqual(strip(oe), strip(ne))) {
-              ;(ne as any).__pgId = oe.__pgId
-              used.add(i)
-              break
-            }
-          }
-        }
-        // 第二段:位置兜底(内容已改但未挪位的元素)
-        for (let i = 0; i < oldArr.length && i < newArr.length; i++) {
-          if (used.has(i)) continue
-          const oldId = (oldArr[i] as any)?.__pgId
-          const ne = newArr[i]
-          if (oldId && ne && typeof ne === 'object' && !('__pgId' in (ne as object))) {
-            ;(ne as any).__pgId = oldId
-            used.add(i)
-          }
-        }
+        backfillPgIdArray(newArr, oldArr)
       }
     }
     supplementPgId(b, pgIdPaths)
   } : undefined
+  /**
+   * patch 写回路径的回填(fix-silent-data-loss-followups D3):写回按 patch 原序在 live 上重放,回填要发生在
+   * **整体替换发生的那一刻** —— 此刻的位置对应就是元素身份(更早的写回已重放完,其后的还没发生),回填后 id
+   * 跟着同一个对象被其后的 remove / move 写回带走。全部写回之后再按位置兜底是错的:批内一有位移就错位
+   * (整体替换的元素拿到被删元素的 id、追加的新元素拿到被删元素的 id、与现存元素重复;评审探针 probes/main/p-pgid.ts)。
+   * applyPatchesToBind 在每个整体 set 写回之前调用,jp = 被替换的路径。
+   */
+  const internalOnReplace = pgIdPaths.length ? (jp: string, liveOld: unknown, newValue: unknown): void => {
+    if (!liveOld || typeof liveOld !== 'object' || !newValue || typeof newValue !== 'object') return
+    for (const wp of pgIdPaths) {
+      if (jp === wp) {
+        if (Array.isArray(newValue) && Array.isArray(liveOld)) backfillPgIdArray(newValue, liveOld)
+      } else if (wp.startsWith(jp + '.')) {
+        // 替换的是受跟踪数组的祖先:按相对路径找到新旧两份数组
+        const rel = wp.slice(jp.length + 1)
+        const oa = getByPath(liveOld, rel)
+        const na = getByPath(newValue, rel)
+        if (Array.isArray(oa) && Array.isArray(na)) backfillPgIdArray(na, oa)
+      } else if (jp.startsWith(wp + '.')) {
+        // 替换的是受跟踪数组的元素本身 → 继承被替换元素的 id(元素内部的替换不涉及 id)
+        if (!jp.slice(wp.length + 1).includes('.')) inheritPgId(liveOld, newValue)
+      }
+    }
+  } : undefined
+  /** patch 写回之后:替换过的元素在替换那一刻已回填,剩下的(追加 / 新建)在这里补新 id */
+  const internalAfterPatches = pgIdPaths.length ? (b: any) => supplementPgId(b, pgIdPaths) : undefined
   let schema: ZodType = pgIdPaths.length ? extendSchemaWithPgId(config.schema, pgIdPaths).schema : config.schema
   let bindRef: any = config.bind
   /** C1 读侧单点解包:全树值语义读(hash/clone/stringify/projection/查询)一律走 raw 目标;写仍经 bindRef proxy 保响应式触发。
@@ -1536,7 +1894,7 @@ export function createDataOps(config: DataConfig, opts: DataOpsOptions = {}): St
             const effHash = lockOn ? getBaseline(scope) : undefined
             const conflict = await handleConflict('edit', effHash, undefined, evalLock, scope)
             if (conflict !== null) return conflict
-            const r = applyPatchesToBind({ bindRef, patches: [{ op: 'set', jsonPath: jp, value: result }], schema, allowKeys, snapshots, maxSnapshots, markDataDirty, schemaErrorMode: 'schema_invalid', snapshotLabel: 'eval_transform_subtree', internalAfterWrite, protectedCtx })
+            const r = applyPatchesToBind({ bindRef, patches: [{ op: 'set', jsonPath: jp, value: result }], schema, allowKeys, snapshots, maxSnapshots, markDataDirty, schemaErrorMode: 'schema_invalid', snapshotLabel: 'eval_transform_subtree', internalAfterWrite: internalAfterPatches, internalOnReplace, protectedCtx })
             if (!r.ok) return r.error
             audit({ op: 'edit', detail: `eval_transform_subtree @ ${jp}`, timestamp: Date.now() })
             setBaseline(hashBind(), scope)
@@ -1558,7 +1916,7 @@ export function createDataOps(config: DataConfig, opts: DataOpsOptions = {}): St
             const effHash = lockOn ? getBaseline(scope) : undefined
             const conflict = await handleConflict('edit', effHash, undefined, evalLock, scope)
             if (conflict !== null) return conflict
-            const r = applyPatchesToBind({ bindRef, patches: (result as any).patches, schema, allowKeys, snapshots, maxSnapshots, markDataDirty, schemaErrorMode: 'schema_invalid', snapshotLabel: 'eval_transform', internalAfterWrite, protectedCtx })
+            const r = applyPatchesToBind({ bindRef, patches: (result as any).patches, schema, allowKeys, snapshots, maxSnapshots, markDataDirty, schemaErrorMode: 'schema_invalid', snapshotLabel: 'eval_transform', internalAfterWrite: internalAfterPatches, internalOnReplace, protectedCtx })
             if (!r.ok) return r.error
             audit({ op: 'edit', detail: `eval_transform(${r.applied.length} patches)`, timestamp: Date.now() })
             setBaseline(hashBind(), scope)
@@ -1790,6 +2148,7 @@ export function createDataOps(config: DataConfig, opts: DataOpsOptions = {}): St
           if (conflict !== null) return conflict
           if (dryRun) {
             const dClone = deepClone(rawB())
+            redactPgInPlace(dClone)  // dryRun 预览与成功回执同源脱敏:内部字段不回显给 agent(fix-covered-patch-replay)
             const dOk = deleteByPath(dClone, patch.jsonPath)
             return dOk ? `dryRun(delete): 将删除 @ ${patch.jsonPath}。预览剩余:${safeStringify(dClone, 600)}。未实际写入、未入快照。` : `dryRun(delete): @ ${patch.jsonPath} 不存在(无需删除)。未实际写入。`
           }
@@ -1809,14 +2168,18 @@ export function createDataOps(config: DataConfig, opts: DataOpsOptions = {}): St
           // 统一为 patch 列表:批量用 patches;单个用 [patch + 顶层 value]
           const list: { op?: EditOp; jsonPath?: string; value?: unknown }[] = (patches && patches.length) ? patches
             : [{ op: patch!.op ?? 'set', jsonPath: patch!.jsonPath || '', value: payload }]
-          const r = applyPatchesToBind({ bindRef, patches: list, schema, allowKeys, snapshots, maxSnapshots, markDataDirty, schemaErrorMode: 'zod', dryRun, internalAfterWrite, protectedCtx })
+          const r = applyPatchesToBind({ bindRef, patches: list, schema, allowKeys, snapshots, maxSnapshots, markDataDirty, schemaErrorMode: 'zod', dryRun, internalAfterWrite: internalAfterPatches, internalOnReplace, protectedCtx })
           if (!r.ok) return r.error
-          if (dryRun) return `dryRun(edit): ${r.applied.length} 个 patch 预检通过(schema 校验 OK)。预览结果:${safeStringify(r.clone, 600)}。未实际写入、未入快照。`
+          if (dryRun) {
+            redactPgInPlace(r.clone)  // 预览与成功回执同源脱敏(修前这一分支在脱敏之前就返回,__pgId / __pgNotes 随预览回显给 agent)
+            return `dryRun(edit): ${r.applied.length} 个 patch 预检通过(schema 校验 OK)。预览结果:${safeStringify(r.clone, 600)}。未实际写入、未入快照。`
+          }
           audit({ op: 'edit', detail: `${r.applied.length} 个 patch${r.applied.length > 1 ? '(批量)' : ''}`, value: r.applied.map((a) => `${a.op}@${a.jp}`), timestamp: Date.now() })
           // B __pgId 补齐已由 internalAfterWrite 在 applyPatchesToBind 成功路径处理
           const h = commitBaseline(scope)
           redactPgInPlace(r.clone)
-          return `已 write(edit) 主数据(${r.applied.length} 个 patch)。当前值:${safeStringify(r.clone, 600)} (新 hash=${h})`
+          const landedLine = r.appendLanded ? `\n新增元素:${r.appendLanded.map((l) => `${l.jp}[${l.index}]${l.pgId ? `(pgId ${l.pgId})` : ''}`).join('; ')}` : ''
+          return `已 write(edit) 主数据(${r.applied.length} 个 patch)。当前值:${safeStringify(r.clone, 600)} (新 hash=${h})${landedLine}`
         }
 
         // set 整体(commitSetToBind 纯函数:校验+快照+merge+audit,与 draft_commit 共用)
@@ -1826,7 +2189,10 @@ export function createDataOps(config: DataConfig, opts: DataOpsOptions = {}): St
         if (conflict !== null) return conflict
         const r = commitSetToBind({ bindRef, value: pr.parsed, schema, allowKeys, snapshots, maxSnapshots, audit, dryRun, onWrite: markDataDirty, internalAfterWrite, protectedCtx, hashFn: hashBind })
         if (!r.ok) return r.error
-        if (dryRun) return `dryRun(set): schema 校验通过。预览新值:${safeStringify(r.data, 600)}。未实际写入、未入快照。`
+        if (dryRun) {
+          redactPgInPlace(r.data)
+          return `dryRun(set): schema 校验通过。预览新值:${safeStringify(r.data, 600)}。未实际写入、未入快照。`
+        }
         // B __pgId 补齐已由 internalAfterWrite 在 commitSetToBind 成功路径处理
         // hash 复用 commitSetToBind 返回值(写路径成本收敛契约:同调用禁二次全量 hash;团队审查 P2-1)
         const __postHash = (r as { hash?: string }).hash ?? hashBind()

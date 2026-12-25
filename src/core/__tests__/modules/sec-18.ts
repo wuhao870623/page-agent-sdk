@@ -30,7 +30,7 @@ export async function run(ctx: TestCtx): Promise<void> {
     check = createWriteBackCheck({ window: bind, schemas })
     r = await check({ messages: [mkAi([{ name: 'write', args: { patch: { op: 'set', jsonPath: 'theme' } } }])], state: createState() })
     const fb3 = r.feedback
-    assert(r.ok === false && !!fb3 && /读回为空/.test(fb3), 'edit 后读回为空 → feedback(未生效)')
+    assert(r.ok === false && !!fb3 && /读回与预期不符/.test(fb3), 'edit 后读回为空 → feedback(未生效)')
 
     // 4. edit 后读回不符合 schema → feedback(theme='red' 不在 enum,整体 schema 校验失败)
     bind = { theme: 'red', count: 0 }
@@ -50,7 +50,7 @@ export async function run(ctx: TestCtx): Promise<void> {
     check = createWriteBackCheck({ window: bind, schemas })
     r = await check({ messages: [mkAi([{ name: 'write', args: { patch: { jsonPath: 'theme' }, del: true } }])], state: createState() })
     const fb6 = r.feedback
-    assert(r.ok === false && !!fb6 && /删除后读回仍有值/.test(fb6), 'delete 后读回仍有值 → feedback(未删干净)')
+    assert(r.ok === false && !!fb6 && /读回与预期不符/.test(fb6), 'delete 后读回仍有值 → feedback(未删干净)')
 
     // 7. write 整体写(set)后读回符合 schema → ok
     bind = { theme: 'dark', count: 0 }
@@ -108,7 +108,7 @@ export async function run(ctx: TestCtx): Promise<void> {
       state: createState(),
     })
     const fb9 = r.feedback
-    assert(r.ok === false && !!fb9 && /读回为空/.test(fb9), 'edit 在更早轮、最近是 read → 仍验证该 edit')
+    assert(r.ok === false && !!fb9 && /读回与预期不符/.test(fb9), 'edit 在更早轮、最近是 read → 仍验证该 edit')
 
     // 10. root 选项优先于 window:单对象 data 模式 bind 不挂 window,经 root 读回
     let bind2: any = { theme: 'dark', count: 0 }
@@ -125,7 +125,7 @@ export async function run(ctx: TestCtx): Promise<void> {
     liveBind = { theme: undefined, count: 0 }
     r = await check({ messages: [mkAi([{ name: 'write', args: { patch: { op: 'set', jsonPath: 'theme' } } }])], state: createState() })
     const fb11 = r.feedback
-    assert(r.ok === false && !!fb11 && /读回为空/.test(fb11), 'root getter 替换 bind 后:旧写在新 bind 上读回为空 → feedback')
+    assert(r.ok === false && !!fb11 && /读回与预期不符/.test(fb11), 'root getter 替换 bind 后:旧写在新 bind 上读回为空 → feedback')
 
     // 12. root 省略 → 回退 window(旧 windowProps 模式向后兼容)
     const w: any = { theme: 'dark', count: 0 }
@@ -140,14 +140,14 @@ export async function run(ctx: TestCtx): Promise<void> {
     check = createWriteBackCheck({ window: bind, schemas })
     r = await check({ messages: [mkAi([{ name: 'write', args: { patch: { op: 'set', jsonPath: 'theme' } } }])], state: createState() })
     const fbH2a = r.feedback
-    assert(r.ok === false && !!fbH2a && /读回为空/.test(fbH2a), 'H2: write patch → 提取 patch.jsonPath 读回(原 bug:路径丢 → 漏校验)')
+    assert(r.ok === false && !!fbH2a && /读回与预期不符/.test(fbH2a), 'H2: write patch → 提取 patch.jsonPath 读回(原 bug:路径丢 → 漏校验)')
 
     // write patches 批量:每条 patch 路径独立提取(theme 读回空 → feedback;原 bug:N 条只提取 path="" )
     bind = { theme: undefined, count: 0 }
     check = createWriteBackCheck({ window: bind, schemas })
     r = await check({ messages: [mkAi([{ name: 'write', args: { patches: [{ op: 'set', jsonPath: 'theme' }, { op: 'set', jsonPath: 'count' }] } }])], state: createState() })
     const fbH2b = r.feedback
-    assert(r.ok === false && !!fbH2b && /读回为空/.test(fbH2b), 'H2: write patches 批量 → 每条路径独立校验(原 bug:N 条只在 root 校验 1 次)')
+    assert(r.ok === false && !!fbH2b && /读回与预期不符/.test(fbH2b), 'H2: write patches 批量 → 每条路径独立校验(原 bug:N 条只在 root 校验 1 次)')
 
     // write del:op 归一化为 delete_data → 删后读回空 = ok
     bind = { theme: undefined, count: 0 }
@@ -160,7 +160,7 @@ export async function run(ctx: TestCtx): Promise<void> {
     check = createWriteBackCheck({ window: bind, schemas })
     r = await check({ messages: [mkAi([{ name: 'write', args: { patch: { jsonPath: 'theme' }, del: true } }])], state: createState() })
     const fbH2c = r.feedback
-    assert(r.ok === false && !!fbH2c && /删除后读回仍有值/.test(fbH2c), 'H2: write del 后读回仍有值 → feedback(op=delete_data 判断生效)')
+    assert(r.ok === false && !!fbH2c && /读回与预期不符/.test(fbH2c), 'H2: write del 后读回仍有值 → feedback(op=delete_data 判断生效)')
 
     // write 整体 set(无 patch/patches)→ path="" op=set_data,读回 root 校验
     bind = { theme: 'dark', count: 0 }

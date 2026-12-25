@@ -103,9 +103,11 @@ export async function run(ctx: TestCtx): Promise<void> {
     '✓ 子 agent 结论首行落地声明(主 agent 据此判定已完成不重复写)')
   assert((hcfg.systemPrompt as string | undefined)?.includes('不要贴代码全文'), '✓ 子 agent 结论不贴代码全文(防诱发主 agent 再写一遍)')
 
-  // middleware 含 todos(getPlanPhase 是 createTodosMiddleware 特有)
+  // middleware 含 todos(getPlanPhase 是 createTodosMiddleware 特有);条目是工厂(fix-silent-data-loss-followups D4:每次委派各建一个实例)
   assert(!!hcfg.middleware && hcfg.middleware.length > 0, '✓ middleware 默认装(planning:true)')
-  assert(typeof (hcfg.middleware![0] as any).getPlanPhase === 'function', '✓ middleware[0] 是 todos 中间件(getPlanPhase)')
+  const todosEntry: any = hcfg.middleware![0]
+  assert(typeof todosEntry === 'function' && typeof todosEntry().getPlanPhase === 'function' && todosEntry() !== todosEntry(),
+    '✓ middleware[0] 是 todos 中间件的工厂条目(每次调用得到新实例;getPlanPhase 可用)')
 
   // planning:false + formatCheck:false → middleware 不装(formatCheck 默认开会装校验链,见 sec-72)
   const hcfg2 = createHtmlSubagent({ writablePaths: ['components'], planning: false, formatCheck: false })

@@ -431,5 +431,261 @@ export async function run() {
     ns.unmount()
   }
 
+  console.log('[e2e:storage] 恢复失败不覆盖原会话(fix-silent-data-loss ③,#35)')
+  {
+    // 后端 get 可被切到「瞬时故障」:mount 期 load 抛错 → 降级;关掉后 switchSession 能切回原会话
+    const mem = new Map()
+    let getThrows = false
+    const backend = {
+      get: async (k) => { if (getThrows) throw new Error('transient 500'); return mem.has(k) ? mem.get(k) : null },
+      set: async (k, v) => { mem.set(k, v) },
+      del: async (k) => { mem.delete(k) },
+      scan: async (prefix, cb) => { for (const [k, v] of mem) if (k.startsWith(prefix)) cb(k, v) },
+      clearPrefix: async (prefix) => { for (const k of Array.from(mem.keys())) if (k.startsWith(prefix)) mem.delete(k) },
+    }
+    const seedKeys = () => { const out = {}; for (const [k, v] of mem) if (k.includes('S1')) out[k] = v; return out }
+
+    // 阶段1:真实会话 S1 落盘(两条消息)
+    const s1 = createChatSdk({
+      ui: false, id: 'e2e-restore-safety', storage: { backend }, llm: stubModel({ text: '旧回答' }), autoTitle: false,
+      session: { id: 'S1' }, capabilities: MIN_CAPS,
+    })
+    await s1.mount()
+    await s1.send('原始问题')
+    await s1.unmount()
+    const before = seedKeys()
+    assert(Object.keys(before).length >= 2, '前置:S1 的 meta + 快照已落 backend')
+
+    // 阶段2:显式 session.id + 读取抛错 → 降级新会话;发消息后 S1 原样、新消息落在降级会话
+    getThrows = true
+    const restoreEvents = []
+    const sdk = createChatSdk({
+      ui: false, id: 'e2e-restore-safety', storage: { backend }, llm: stubModel({ text: '新回答' }), autoTitle: false,
+      session: { id: 'S1' }, capabilities: MIN_CAPS,
+      onEvent: (e) => { if (e.type === 'error' && e.code === 'SESSION_RESTORE_FAILED') restoreEvents.push(e) },
+    })
+    await sdk.mount()
+    assert(sdk.sessionId !== 'S1', `✓ 读失败不沿用原 id(实际:${sdk.sessionId.slice(0, 8)}…;修前同 id 重建空会话)`)
+    const ev = restoreEvents[0]
+    assert(!!ev && ev.context?.requestedSessionId === 'S1' && ev.context?.sessionId === sdk.sessionId,
+      '✓ SESSION_RESTORE_FAILED 事件 context 带请求 id + 实际 id', JSON.stringify(ev?.context))
+    // 读抛错而降级的这一次:debugLogs 里也要有留痕(fix-silent-data-loss-followups:修前只有事件,不挂 onEvent 就零可观察)
+    const logsDegraded = sdk.debugLogs?.value ?? sdk.debugLogs ?? []
+    assert(JSON.stringify(logsDegraded).includes('SESSION_RESTORE_FAILED'), '✓ 读失败降级:debugLogs 有 SESSION_RESTORE_FAILED 留痕')
+    getThrows = false
+    await sdk.send('跟进消息')
+    const after = seedKeys()
+    assert(JSON.stringify(after) === JSON.stringify(before), '✓ 原会话 S1 的所有键值原样保留(修前被新消息覆盖)')
+    let newSessionPersisted = false
+    for (const [k, v] of mem) if (k.includes(sdk.sessionId) && JSON.stringify(v).includes('跟进消息')) newSessionPersisted = true
+    assert(newSessionPersisted, '✓ 新消息落在降级会话(不丢,只是换 id 落盘)')
+
+    // 阶段3:存储恢复后 switchSession('S1') 切回,原对话完整
+    await sdk.switchSession('S1')
+    assert(sdk.sessionId === 'S1', '✓ 故障恢复后可切回原会话')
+    assert(sdk.messages.some((m) => m.role === 'user' && m.content === '原始问题') && sdk.messages.some((m) => m.content === '旧回答'),
+      '✓ 切回后原对话完整(2 条)', JSON.stringify(sdk.messages.map((m) => m.content)))
+    sdk.unmount()
+
+    // 阶段4:autoResume 命中的首条会话读失败 → 降级新会话,不采纳该 id
+    const mem2 = new Map()
+    const backend2 = {
+      get: async (k) => { if (getThrows) throw new Error('transient 500'); return mem2.has(k) ? mem2.get(k) : null },
+      set: async (k, v) => { mem2.set(k, v) },
+      del: async (k) => { mem2.delete(k) },
+      scan: async (prefix, cb) => { for (const [k, v] of mem2) if (k.startsWith(prefix)) cb(k, v) },
+      clearPrefix: async (prefix) => { for (const k of Array.from(mem2.keys())) if (k.startsWith(prefix)) mem2.delete(k) },
+    }
+    const t1 = createChatSdk({
+      ui: false, id: 'e2e-restore-safety-auto', storage: { backend: backend2 }, llm: stubModel({ text: 'T1 回答' }), autoTitle: false,
+      session: { id: 'T1' }, capabilities: MIN_CAPS,
+    })
+    await t1.mount()
+    await t1.send('T1 问题')
+    await t1.unmount()
+    const beforeT1 = {}; for (const [k, v] of mem2) if (k.includes('T1')) beforeT1[k] = v
+    getThrows = true
+    const sdk2 = createChatSdk({
+      ui: false, id: 'e2e-restore-safety-auto', storage: { backend: backend2 }, llm: stubModel({ text: 'x' }), autoTitle: false,
+      capabilities: MIN_CAPS,  // autoResume 默认开 → 命中 T1 → load 抛错
+    })
+    await sdk2.mount()
+    assert(sdk2.sessionId !== 'T1', '✓ autoResume 命中读失败 → 降级新会话,不采纳首条 id')
+    const afterT1 = {}; for (const [k, v] of mem2) if (k.includes('T1')) afterT1[k] = v
+    assert(JSON.stringify(afterT1) === JSON.stringify(beforeT1), '✓ autoResume:T1 原样保留')
+    getThrows = false
+    sdk2.unmount()
+
+    // 阶段5:读正常但无快照(meta 空会话)→ 显式 id 沿用(现状锁定)
+    const backend3 = {
+      get: async (k) => (mem.has(k) ? mem.get(k) : null),
+      set: async (k, v) => { mem.set(k, v) },
+      del: async (k) => { mem.delete(k) },
+      scan: async (prefix, cb) => { for (const [k, v] of mem) if (k.startsWith(prefix)) cb(k, v) },
+      clearPrefix: async (prefix) => { for (const k of Array.from(mem.keys())) if (k.startsWith(prefix)) mem.delete(k) },
+    }
+    const sdk3 = createChatSdk({
+      ui: false, id: 'e2e-restore-safety-empty', storage: { backend: backend3 }, llm: stubModel({ text: 'x' }), autoTitle: false,
+      session: { id: 'S-empty' }, capabilities: MIN_CAPS,
+    })
+    await sdk3.mount()
+    assert(sdk3.sessionId === 'S-empty', '✓ 读正常但无快照:显式 id 沿用(现状不变)')
+    sdk3.unmount()
+  }
+
+  console.log('[e2e:storage] fix-silent-data-loss-followups:存储未就绪窗口 —— 读不算「无快照」')
+  {
+    // 极简 IndexedDB 伪造:open 可以挂起、稍后释放(模拟被其他标签页的版本锁卡住);kv 用 Map
+    class FakeRequest {
+      constructor() { this.result = undefined; this.error = null; this.onsuccess = null; this.onerror = null; this.onupgradeneeded = null; this.onblocked = null }
+    }
+    const makeDb = (store) => ({
+      objectStoreNames: { contains: (n) => n === 'kv' }, createObjectStore() {}, close() {}, onversionchange: null,
+      transaction: () => {
+        const t = { oncomplete: null, onerror: null, onabort: null }
+        t.objectStore = () => ({
+          get(key) { const r = new FakeRequest(); queueMicrotask(() => { r.result = store.get(key); r.onsuccess?.() }); return r },
+          put(value, key) { store.set(key, value); queueMicrotask(() => t.oncomplete?.()); return new FakeRequest() },
+          delete(key) { store.delete(key); queueMicrotask(() => t.oncomplete?.()); return new FakeRequest() },
+          openCursor(range) {
+            const cur = new FakeRequest()
+            const keys = [...store.keys()].filter((k) => k >= range.lower && k <= range.upper).sort()
+            let i = -1
+            const step = () => {
+              i++
+              queueMicrotask(() => {
+                if (i < keys.length) {
+                  const k = keys[i]
+                  cur.result = { key: k, value: store.get(k), continue: step, delete() { store.delete(k) } }
+                  cur.onsuccess?.()
+                } else {
+                  cur.result = undefined
+                  cur.onsuccess?.()
+                  t.oncomplete?.()
+                }
+              })
+            }
+            step()
+            return cur
+          },
+        })
+        return t
+      },
+    })
+    // 挂起期间可能有多个 store 打开同一个库(会话存储、skill 存储…):挂起的请求全部记下,释放时一起放行
+    let hanging = false
+    const pendingReqs = []
+    const installIdb = (store) => {
+      globalThis.IDBKeyRange = { bound: (lower, upper) => ({ lower, upper }) }
+      globalThis.indexedDB = {
+        open() {
+          const req = new FakeRequest()
+          const settle = () => { req.result = makeDb(store); req.onupgradeneeded?.(); req.onsuccess?.() }
+          if (hanging) pendingReqs.push(req)
+          else queueMicrotask(settle)
+          return req
+        },
+      }
+      return {
+        hang: () => { hanging = true },
+        release: () => { hanging = false; for (const req of pendingReqs.splice(0)) { req.result = makeDb(store); req.onupgradeneeded?.(); req.onsuccess?.() } },
+      }
+    }
+    const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
+    const dump = (store, sid) => { const out = {}; for (const [k, v] of store) if (k.includes(`::${sid}::`)) out[k.split('::').pop()] = v; return out }
+    const idbCfg = { backend: 'indexed', dbName: 'e2e-not-ready' }
+    const hadIdb = typeof globalThis.indexedDB !== 'undefined'
+    try {
+      // 阶段 1:存储就绪 → S1 落盘
+      const store = new Map()
+      const idb = installIdb(store)
+      const s1 = createChatSdk({ ui: false, id: 'e2e-not-ready', storage: idbCfg, llm: stubModel({ text: '旧回答' }), autoTitle: false, session: { id: 'S1' }, capabilities: MIN_CAPS })
+      await s1.mount()
+      await s1.send('原始问题')
+      await s1.unmount()
+      await sleep(100)
+      const before = dump(store, 'S1')
+      assert(!!before.messages && before.messages.length >= 2, '前置:S1 的对话已落到持久后端')
+
+      // 阶段 2:IDB open 挂起 → 就绪超时被放行 → 以显式 id S1 启动
+      idb.hang()
+      const events = []
+      const sdk = createChatSdk({
+        ui: false, id: 'e2e-not-ready', storage: idbCfg, llm: stubModel({ text: '新回答' }), autoTitle: false,
+        session: { id: 'S1' }, capabilities: MIN_CAPS,
+        onEvent: (e) => { if (e.type === 'error' && e.code === 'SESSION_RESTORE_FAILED') events.push(e) },
+      })
+      await sdk.mount()
+      assert(sdk.sessionId !== 'S1', `✓ 存储未就绪时以显式 id 启动:不沿用该 id(实际 ${String(sdk.sessionId).slice(0, 8)}…;修前读走临时内存后端,空快照被当成「无快照」)`)
+      const ev = events[0]
+      assert(!!ev && ev.context?.requestedSessionId === 'S1' && ev.context?.sessionId === sdk.sessionId, '✓ 存储未就绪降级:事件 context 带请求 id + 实际 id', JSON.stringify(ev?.context))
+      const logs = sdk.debugLogs?.value ?? sdk.debugLogs ?? []
+      assert(JSON.stringify(logs).includes('SESSION_RESTORE_FAILED'), '✓ 存储未就绪降级:debugLogs 有留痕')
+      // 窗口内 switchSession('S1'):读不到已存内容 → 拒绝,当前会话不变(修前以 S1 建空会话)
+      const sidDegraded = sdk.sessionId
+      let switchedEarly = false
+      try { await sdk.switchSession('S1'); switchedEarly = true } catch { /* 预期失败 */ }
+      assert(!switchedEarly && sdk.sessionId === sidDegraded, '✓ 存储未就绪期间 switchSession:调用失败、当前会话不变')
+      // 存储就绪:新消息落在降级会话,S1 原样;切回可加载
+      idb.release()
+      await sleep(150)
+      await sdk.send('跟进消息')
+      assert(JSON.stringify(dump(store, 'S1')) === JSON.stringify(before), '✓ 存储就绪后新消息不覆盖 S1(修前第一条新消息就把原对话覆盖)')
+      const back = await sdk.switchSession('S1')
+      assert(back === 'S1' && sdk.messages.some((m) => m.content === '原始问题') && sdk.messages.some((m) => m.content === '旧回答'),
+        '✓ 存储就绪后 switchSession:正常加载 S1 的原对话', JSON.stringify(sdk.messages.map((m) => m.content)))
+      sdk.unmount()
+    } finally {
+      if (!hadIdb) { delete globalThis.indexedDB; delete globalThis.IDBKeyRange }
+    }
+  }
+
+  console.log('[e2e:storage] fix-silent-data-loss-followups:已存记录损坏 —— 读失败,不当成「无快照」')
+  {
+    const hadLs = typeof globalThis.localStorage !== 'undefined'
+    if (!hadLs) globalThis.localStorage = makeStore()
+    const ls = globalThis.localStorage
+    try {
+      const a = createChatSdk({ ui: false, id: 'e2e-corrupt-meta', storage: 'local', llm: stubModel({ text: '旧回答' }), autoTitle: false, session: { id: 'S1' }, capabilities: MIN_CAPS })
+      await a.mount()
+      await a.send('原始问题')
+      await a.unmount()
+      await new Promise((r) => setTimeout(r, 50))
+      const keysOf = () => { const out = {}; for (let i = 0; i < ls.length; i++) { const k = ls.key(i); if (k.includes('::S1::')) out[k] = ls.getItem(k) } return out }
+      const before = keysOf()
+      const metaKey = Object.keys(before).find((k) => k.endsWith('__meta__'))
+      const msgKey = Object.keys(before).find((k) => k.includes('messages'))
+      assert(!!metaKey && !!msgKey, `前置:S1 的 meta + 对话已落 localStorage(${Object.keys(before).length} 键)`)
+      ls.setItem(metaKey, '{bad json')
+      const events = []
+      const b = createChatSdk({
+        ui: false, id: 'e2e-corrupt-meta', storage: 'local', llm: stubModel({ text: '新回答' }), autoTitle: false,
+        session: { id: 'S1' }, capabilities: MIN_CAPS,
+        onEvent: (e) => { if (e.type === 'error' && e.code === 'SESSION_RESTORE_FAILED') events.push(e) },
+      })
+      await b.mount()
+      assert(b.sessionId !== 'S1', `✓ meta 记录损坏:以显式 id 启动不沿用该 id(实际 ${String(b.sessionId).slice(0, 8)}…;修前解析失败被降级成「不存在」→ 沿用 S1)`)
+      assert(events.length === 1 && events[0].context?.requestedSessionId === 'S1' && events[0].context?.sessionId === b.sessionId, '✓ meta 记录损坏降级:事件 context 带请求 id + 实际 id')
+      await b.send('跟进消息')
+      assert(ls.getItem(msgKey) === before[msgKey], '✓ 新消息不覆盖 S1 的对话记录(修前整体替换)')
+      // 切换到记录损坏的会话:拒绝,当前会话不变
+      const sidB = b.sessionId
+      let switched = false
+      try { await b.switchSession('S1'); switched = true } catch { /* 预期失败 */ }
+      assert(!switched && b.sessionId === sidB, '✓ 记录损坏时 switchSession:调用失败、当前会话不变(修前以 S1 建空会话)')
+      assert(ls.getItem(msgKey) === before[msgKey], '✓ 切换被拒后 S1 的对话记录原样保留')
+      b.unmount()
+      // 坏记录不拖垮列表(既有 P1-12 承诺不变):再加一条别的会话的坏 meta,同一 agent 下列表照常返回
+      ls.setItem(metaKey.replace('::S1::', '::S9::'), 'not json')
+      const c = createChatSdk({ ui: false, id: 'e2e-corrupt-meta', storage: 'local', llm: stubModel({ text: 'x' }), autoTitle: false, session: { autoResume: false }, capabilities: MIN_CAPS })
+      await c.mount()
+      const list = await c.listSessions()
+      assert(Array.isArray(list) && !list.some((s) => s.sessionId === 'S1' || s.sessionId === 'S9'), '✓ 坏记录不拖垮列表:listSessions 正常返回、坏记录被跳过(既有承诺不变)')
+      c.unmount()
+    } finally {
+      if (!hadLs) delete globalThis.localStorage
+    }
+  }
+
   return { pass: ctx.pass, fail: ctx.fail }
 }

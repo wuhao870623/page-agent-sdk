@@ -18,6 +18,7 @@ import type { Middleware } from './middleware'
 import type { HarnessState } from './state'
 import type { SubagentLlmConfig } from './subagent'
 import { createAgent } from './createAgent'
+import { expandWriteOps, type WriteOpPair } from './readInvalidation'
 
 /** verify check 上下文:与 beforeReturn 底层一致(BaseMessage[],含 system 头 + agent 最新回复 + 历史 tool_result) */
 export interface VerifyCheckContext {
@@ -98,41 +99,49 @@ const WRITE_DATA_TOOLS = new Set(['write'])
  * verify 不应把它们当「疑似未生效」回灌(否则与守卫 hint 的自救指引互相打架)。 */
 const WRITE_REJECTED_RE = /校验失败|SCHEMA_INVALID|未注册|不存在|仅支持|必须是|NOT_OBJECT|PATH_UNSAFE|VERSION_CONFLICT|WRITE_INTERCEPT|NEED_NARROW_READ|PLACEHOLDER_LEAK|CUSTOM_CODE_DELEGATION|COMPONENT_LOCKED/
 
+/** 会话里的一次 write 调用(order = 按出现顺序的序号;pairs = 展开后的 (path, op),由 expandWriteOps 统一解析) */
+interface WriteCall {
+  order: number
+  callId?: string
+  pairs: WriteOpPair[] | null
+}
+
 /**
- * 扫描整个会话的写操作(非仅最近一轮):所有 AIMessage 中 write 的 tool_call。
- * 按 path 去重,保留每个 path 的最后一次操作(后写覆盖先写,如 set 后 delete 以 delete 为准)。
- * 保留 callId 供 createWriteBackCheck 关联 ToolMessage 判断写是否被合法拒绝。
+ * 扫描整个会话的写操作(非仅最近一轮):所有 AIMessage 中 write 的 tool_call,按出现顺序编号。
+ * 参数展开走 readInvalidation 的 expandWriteOps —— 与 stale-read 失效同一份解析(fix-silent-data-loss-followups D5:
+ * 此前 verify 自己解析一遍,不认 patch / patches 里的 remove,旗舰批次「先改后删」照样被误报)。
  */
-function extractWrites(messages: BaseMessage[]): Array<{ path: string; op: string; callId?: string }> {
-  const byPath = new Map<string, { path: string; op: string; callId?: string }>()
+function extractWriteCalls(messages: BaseMessage[]): WriteCall[] {
+  const out: WriteCall[] = []
   for (const m of messages) {
     const tcs = (m as any)?.tool_calls
     if (!Array.isArray(tcs)) continue
     for (const tc of tcs) {
       if (!WRITE_DATA_TOOLS.has(tc.name)) continue
-      const callId = tc.id
-      const args = (tc?.args ?? {}) as Record<string, any>
-      {
-        // write(唯一数据写入口):jsonPath 嵌在 patch/patches,展开逐条;op 归一化为 set_data/edit_data/delete_data 内部语义标签,
-        // 复用 createWriteBackCheck 现有判断(op==='delete_data' → 删后读回应空;否则读回应有值 + schema 校验)
-        if (args.del && args.patch?.jsonPath) {
-          byPath.set(args.patch.jsonPath, { path: args.patch.jsonPath, op: 'delete_data', callId })
-        } else if (Array.isArray(args.patches) && args.patches.length) {
-          for (const p of args.patches) {
-            const pp = typeof p?.jsonPath === 'string' ? p.jsonPath : ''
-            byPath.set(pp, { path: pp, op: p?.op === 'remove' ? 'delete_data' : 'edit_data', callId })
-          }
-        } else if (args.patch) {
-          const pp = typeof args.patch.jsonPath === 'string' ? args.patch.jsonPath : ''
-          byPath.set(pp, { path: pp, op: args.patch.op === 'remove' ? 'delete_data' : 'edit_data', callId })
-        } else {
-          // write({value}) 整体 set → path ''
-          byPath.set('', { path: '', op: 'set_data', callId })
-        }
-      }
+      out.push({ order: out.length, callId: tc.id, pairs: expandWriteOps({ name: tc.name, args: (tc?.args ?? {}) as Record<string, unknown> }) })
     }
   }
-  return [...byPath.values()]
+  return out
+}
+
+/**
+ * 路径里是否有「数组下标」段:该段的父容器在 root 里是数组,或父容器此刻已不存在(无法排除它是数组,保守按数组算)。
+ * 对象的类数字键(父容器在、且不是数组)不算 —— 删 record 的 "0" 键不会让任何路径位移。
+ */
+function underArrayIndex(path: string, root: unknown): boolean {
+  if (!path) return false
+  const segs = path.split('.')
+  for (let i = 0; i < segs.length; i++) {
+    if (!/^\d+$/.test(segs[i])) continue
+    const parent = i === 0 ? root : readByPath(root, segs.slice(0, i).join('.'))
+    if (parent === undefined || parent === null || Array.isArray(parent)) return true
+  }
+  return false
+}
+
+/** 一次成功的写是否使数组位移:含 move,或删的是数组元素 */
+function isShiftCall(c: WriteCall, root: unknown): boolean {
+  return !!c.pairs?.some((p) => p.op === 'move' || (p.op === 'remove' && underArrayIndex(p.path, root)))
 }
 
 /** 收集所有 ToolMessage 的 callId → content(供判断写是否被 dataOps 合法拒绝) */
@@ -179,6 +188,9 @@ export interface WriteBackCheckOptions {
  * - set/edit 后读回为空 → 未生效
  * - set/edit 后读回不符合 schema → 校验失败
  * - delete 后读回仍有值 → 未删干净(读回空 = 删除成功,放行)
+ * - 位移豁免是逐条的(fix-silent-data-loss ② + followups D5):一条写之后(含同一调用内)存在成功的、使数组位移的写
+ *   (删数组元素 / move),且这条写自己的路径含数组下标 → 它的逐路径判定跳过(splice 之后同下标指向别的元素,
+ *   误报会诱导模型把前移过来的无辜元素再删一次)。位移之后的写、路径不含下标的写照常判定;整体 schema 校验照常。
  *
  * 注:dataOps 写入(setByPath)同步更新值,readByPath 读底层值即可见新值,无需 nextTick。
  * @example createChatSdk({ capabilities:{verify:true}, verify:{ maxAttempts:1 } })  // check 省略 → 默认用本函数
@@ -193,29 +205,58 @@ export function createWriteBackCheck(opts: WriteBackCheckOptions = {}): VerifyCh
   const schemasRef: () => Record<string, ZodType> =
     typeof opts.schemas === 'function' ? (opts.schemas as () => Record<string, ZodType>) : () => (opts.schemas ?? {}) as Record<string, ZodType>
   return async ({ messages }) => {
-    const writes = extractWrites(messages)
-    if (!writes.length) return { ok: true }
+    const calls = extractWriteCalls(messages)
+    if (!calls.length) return { ok: true }
     const toolResults = collectToolResults(messages)
     const schemas = schemasRef()
     const rootSchema = schemas['']  // 单对象整体 schema(键 '')
     const root = rootRef()  // 每次 check 取最新 root(适配 sdk.setData 动态替换 bind)
     const issues: string[] = []
-    for (const { path, op, callId } of writes) {
+    const rejected = (callId?: string) => {
       // 写被 dataOps 合法拒绝 → 读回无值是预期,跳过(避免误报"未生效"误导 agent 去修一个本就该失败的写)
-      const resultContent = callId ? toolResults.get(callId) : undefined
-      if (resultContent && WRITE_REJECTED_RE.test(resultContent)) continue
-      const current = readByPath(root, path)
-      if (op === 'delete_data') {
-        if (current !== undefined) issues.push(`${path} 删除后读回仍有值,疑似未生效`)
-      } else {
-        // set/edit/write:读回应有值 + 整体 schema 校验整个 root(单对象:任一字段非法都会致整体校验失败)
-        if (current === undefined || current === null) {
-          issues.push(`写入 ${path} 后读回为空,疑似未生效`)
-        } else if (rootSchema) {
+      const content = callId ? toolResults.get(callId) : undefined
+      return !!content && WRITE_REJECTED_RE.test(content)
+    }
+    const shiftOrders = calls.filter((c) => !rejected(c.callId) && isShiftCall(c, root)).map((c) => c.order)
+    // 按 path 去重:保留每个 path 的最后一次操作(后写覆盖先写,如 set 后 delete 以 delete 为准);order 记最后一次写的序号
+    const byPath = new Map<string, { path: string; op: string; callId?: string; order: number }>()
+    for (const c of calls) {
+      for (const p of c.pairs ?? []) {
+        byPath.set(p.path, { path: p.path, op: p.op === 'remove' ? 'delete_data' : p.path ? 'edit_data' : 'set_data', callId: c.callId, order: c.order })
+      }
+    }
+    // 整体 schema 校验每次 check 只算一次(位移不影响它,照常)
+    let schemaRes: { ok: true } | { ok: false; message: string } | undefined
+    const schemaCheck = () => {
+      if (schemaRes === undefined) {
+        if (!rootSchema) schemaRes = { ok: true }
+        else {
           const res = rootSchema.safeParse(root)
-          if (!res.success) issues.push(`${path} 读回值不符合 schema:${res.error.issues?.[0]?.message ?? '校验失败'}`)
+          schemaRes = res.success ? { ok: true } : { ok: false, message: res.error.issues?.[0]?.message ?? '校验失败' }
         }
       }
+      return schemaRes
+    }
+    let sawSkipped = false
+    for (const w of byPath.values()) {
+      if (rejected(w.callId)) continue
+      if (shiftOrders.some((o) => o >= w.order) && underArrayIndex(w.path, root)) { sawSkipped = true; continue }
+      const current = readByPath(root, w.path)
+      if (w.op === 'delete_data') {
+        if (current !== undefined) issues.push(`${w.path} 删除后读回仍有值 —— 读回与预期不符(可能因数组位移或写入被拒),请先 read 核实后再决定是否重做`)
+      } else if (current === undefined || current === null) {
+        // set/edit/write:读回应有值
+        issues.push(`写入 ${w.path} 后读回为空 —— 读回与预期不符(可能因数组位移或写入被拒),请先 read 核实后再决定是否重做`)
+      } else {
+        // 整体 schema 校验整个 root(单对象:任一字段非法都会致整体校验失败)
+        const sc = schemaCheck()
+        if (!sc.ok) issues.push(`${w.path} 读回值不符合 schema:${sc.message}`)
+      }
+    }
+    // 逐路径判定被跳过的写:循环里没机会做的整体 schema 校验在这里补一次(维持「有未拒绝的写才校验」的既有口径)
+    if (sawSkipped) {
+      const sc = schemaCheck()
+      if (!sc.ok && !issues.some((s) => s.includes('读回值不符合 schema'))) issues.push(`读回值不符合 schema:${sc.message}`)
     }
     return issues.length ? { ok: false, feedback: issues.join(';\n') } : { ok: true }
   }

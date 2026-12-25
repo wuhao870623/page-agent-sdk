@@ -1440,13 +1440,21 @@ export declare function defineTool(opts: {
 export declare function createDataOps(config: DataConfig, opts?: DataOpsOptions): any[];
 /** 整体 set 写入纯函数:schema 校验 + 快照 + merge/替换 + audit。write(set) / draft_commit 共用。返回 {ok,hash,data} 或 {ok:false,error} */
 export declare function commitSetToBind(args: { bindRef: unknown; value: unknown; schema: any; allowKeys: string[] | null; snapshots: any[]; maxSnapshots: number; audit: (e: any) => void; dryRun?: boolean; op?: 'set' | 'draft_commit'; snapshotLabel?: string }): { ok: true; hash: string; data: unknown; notices: string[] } | { ok: false; error: string };
+/** 写回计划里的一条(按 patch 原序重放到 live bind;值 = 局部 parse 结果)。`covered` 为真表示效果已在更早的整体写入的终值里、不重放;
+ *  `partial` 是跨边界 move 的半程重放(insert-only 只插不删 / remove-only 只删不插) */
 export interface LocalWriteBack {
-  op: 'set' | 'remove' | 'move' | 'mergeKeys' | 'appendElems';
+  op: 'set' | 'remove' | 'move' | 'mergeKeys' | 'appendElems' | 'appendStr';
   jp: string;
   value?: unknown;
   toPath?: string;
   entries?: [string, unknown][];
   elems?: unknown[];
+  /** appendStr:字符串拼接的追加片段(chunked-code-write) */
+  str?: string;
+  covered?: boolean;
+  partial?: 'insert-only' | 'remove-only';
+  /** insert-only 用的元素快照(move 发生那一刻) */
+  elem?: unknown;
 }
 export interface LocalValidationPlan {
   ok: boolean;
@@ -1455,10 +1463,13 @@ export interface LocalValidationPlan {
   notices: string[];
 }
 export declare function validateRootValueLocally(args: { schema: any; allowKeys: string[] | null; value: unknown; bindRef: unknown }): { ok: true; assembly: unknown; wholeParsed: Record<string, unknown> | null; notices: string[] } | { ok: false; error: string; notices: string[] };
-export declare function validateWriteLocally(args: { schema: any; bindRef: unknown; clone: unknown; patches: { op?: string; jsonPath?: string; value?: unknown }[]; schemaErrorMode?: 'zod' | 'schema_invalid'; appendCaptures: { jp: string; elems: unknown[] }[]; moveCaptures: { jp: string; toPath: string; elem: unknown }[]; valueAt?: (jp: string) => unknown }): LocalValidationPlan;
-export declare function applyPatchesToBind(args: { bindRef: unknown; patches: { op?: string; jsonPath?: string; value?: unknown }[]; schema: any; allowKeys: string[] | null; snapshots: any[]; maxSnapshots: number; markDataDirty?: () => void; schemaErrorMode?: 'zod' | 'schema_invalid'; snapshotLabel?: string; dryRun?: boolean; internalAfterWrite?: (bind: any, before: any) => void; protectedCtx?: unknown }): { ok: true; applied: { op: string; jp: string; value: unknown }[]; clone: unknown; notices: string[] } | { ok: false; error: string };
+export declare function validateWriteLocally(args: { schema: any; bindRef: unknown; clone: unknown; patches: { op?: string; jsonPath?: string; value?: unknown }[]; schemaErrorMode?: 'zod' | 'schema_invalid'; appendCaptures: { jp: string; elems: unknown[] }[]; moveCaptures: { jp: string; toPath: string; elem: unknown }[]; valueAt?: (jp: string) => unknown; anchors?: { holder: any; key: string; dead?: boolean }[] }): LocalValidationPlan;
+/** 增量 patch 写入纯函数(clone + 局部校验 + 快照 + 外科手术式写回);write(edit) / eval 共用。
+ *  同批 patches 里目标元素被其后的 remove / move 位移时,校验与写回按元素身份锚定取值(不按原路径读终态);
+ *  internalOnReplace 在每条整体 set 写回之前调用(新值就地继承被替换值里的 __pgId) */
+export declare function applyPatchesToBind(args: { bindRef: unknown; patches: { op?: string; jsonPath?: string; value?: unknown }[]; schema: any; allowKeys: string[] | null; snapshots: any[]; maxSnapshots: number; markDataDirty?: () => void; schemaErrorMode?: 'zod' | 'schema_invalid'; snapshotLabel?: string; dryRun?: boolean; internalAfterWrite?: (bind: any, before: any) => void; internalOnReplace?: (jp: string, liveOld: unknown, newValue: unknown) => void; protectedCtx?: unknown }): { ok: true; applied: { op: string; jp: string; value: unknown }[]; clone: unknown; notices: string[]; appendLanded?: { jp: string; index: number; pgId?: string }[] } | { ok: false; error: string };
 // ============ 通用 JSON 操作纯函数(jsonUtils,refactor-module-extraction 从 dataOps 抽离;零依赖,经 ./query subpath 按需引入)============
-export type EditOp = 'set' | 'remove' | 'merge' | 'append';
+export type EditOp = 'set' | 'remove' | 'merge' | 'append' | 'move';
 export declare const UNSAFE_KEYS: Set<string>;
 export declare function isUnsafePath(path: string): boolean;
 export declare function safeMerge(target: Record<string, any>, src: unknown): void;
@@ -1478,8 +1489,8 @@ export declare function restoreLive(bind: any, snapshotVal: unknown): void;
 export declare function restoreInPlace(live: Record<string, unknown> | unknown[], snapshotVal: unknown): void;
 /** 深度差异对比(对象/数组递归,叶子差异),返回 {path, from, to}[];供 diff_data / verify 自纠 / 审计复用 */
 export declare function diffObjects(a: unknown, b: unknown, prefix?: string): { path: string; from: unknown; to: unknown }[];
-/** 数组元素移动(同数组重排/跨数组移动,一步原子;write patch op 'move' 的内核纯函数) */
-export declare function moveByPath(root: any, jsonPath: string, toPath: unknown): string | null;
+/** 数组元素移动(同数组重排/跨数组移动,一步原子;write patch op 'move' 的内核纯函数)。返回错误信息或 null;landing 传入时回写元素实际落地的下标 */
+export declare function moveByPath(root: any, jsonPath: string, toPath: unknown, landing?: { index: number }): string | null;
 /** 收集「本次新增却被 schema strip 静默剥离」的键路径(before 已有/宿主自管键不标;数组原样元素整体跳过防 move/remove 位移误判) */
 export declare function findStrippedKeys(before: unknown, after: unknown, parsed: unknown, prefix?: string): string[];
 // ============ schema 白名单投影纯函数(schemaUtils,refactor-module-extraction 从 dataOps 抽离)============
@@ -1833,7 +1844,7 @@ export interface SubagentOptions {
   /** 取主数据 bind getter(focus 尾部追加分判:读数组实际长度;透传主 liveData bind) */
   getBind?: () => unknown;
   /** 子 agent 自定义中间件(如给规划能力);装在 skills/递归/focus 之后,对齐主「内置→用户」序 */
-  middleware?: Middleware[];
+  middleware?: Array<Middleware | (() => Middleware)>;
   /** 跨轮上下文压缩;true=默认索引摘要(零 LLM),或 SummarizationOptions 自配(含 llmInvoke 升级 LLM 摘要)。不传=不装 */
   summarization?: boolean | SummarizationOptions;
   /** 观察层 tracker(createChatSdk 注入共享实例;记录委派 active/history)。不传=不记录 */
