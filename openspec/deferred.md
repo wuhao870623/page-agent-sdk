@@ -815,7 +815,7 @@ A3 曾写「116 个模块」,实测 sec-*.ts = **115**(runner import 同数)—�
 
 ## 2026-12-25(fix-silent-data-loss 评审跟进:提升空间里不进本 change 的结构性项)
 
-> 输入 = 2026-12-24/25 对已提交未发布的 `fix-silent-data-loss` 的三方独立评审(报告在 `local/review-2026-12-24/reports/{A,B,C}.md`,探针在同目录 `probes/`,主评审已逐条复跑核实)。缺陷与「声明没有代码」的部分已立项 [`fix-silent-data-loss-followups`](./changes/fix-silent-data-loss-followups/);本段登记评审同时提出的结构性改进里,本 change 不做、值得留住的几项。每项格式:结论 / 核心理由(已核实)/ 重启触发条件。
+> 输入 = 2026-12-24/25 对已提交未发布的 `fix-silent-data-loss` 的三方独立评审(报告在 `local/review-2026-12-24/reports/{A,B,C}.md`,探针在同目录 `probes/`,主评审已逐条复跑核实)。缺陷与「声明没有代码」的部分已立项 [`fix-silent-data-loss-followups`](./changes/archive/2026-12-25-fix-silent-data-loss-followups/)(已随 4.30.0 发布并归档);本段登记评审同时提出的结构性改进里,本 change 不做、值得留住的几项。每项格式:结论 / 核心理由(已核实)/ 重启触发条件。
 
 - **「本委派作用集」的单一来源**:⏸ 暂缓。结构校验读 `__pgTouched`、提交读 `__pgTouched ∪ pendingRetry`、渲染检查读 `__pgTouched ∪ bind 中 vfs 未检出的组件` —— 三处各自拼装,评审已经抓到三处口径漂移(空触达集回退全量、`__pgBindNew` 懒创建、`eval_script` 新建不计入)。本 change 只做逐点补齐;抽成「本次委派该检查哪些文件、该提交哪些文件」的单一函数要跨 `htmlSubagent` / `codeAssetMiddleware`,`pendingRetry` 还得经 state 传到 verify 侧。重启触发条件:下一次改提交或校验口径时,或与 `structure-tool-outcomes` 同批做。
 - **`__pgBindNew` 按 write 回执归属**:⏸ 暂缓。现在的「写前后 pgId 差集」不是原子的:兄弟委派的新建落在本委派「写前快照 → 写后差集」的窗口里,会被记成本委派的新建(评审构造性复现;真实并行下的概率是推定)。精确做法是按本次 write 自己的 `appendLanded` 归属,但工具结果只有 `content` 与 `status`,没有结构化通道。重启触发条件:`structure-tool-outcomes` 落地(工具结果带结构化元数据)之后。
@@ -823,16 +823,16 @@ A3 曾写「116 个模块」,实测 sec-*.ts = **115**(runner import 同数)—�
 - **半成品跳过的文本回流**:⏸ 暂缓。提交因内容未通过结构校验被跳过时,本 change 补 debugLogs;不回流文本 —— 这条路径多来自中止或超时,子 agent 可能根本没有收口文本,回流文案要分情况。重启触发条件:真实场景出现「子 agent 报成功但代码没进 data」的报告。
 - **路径小工具收敛到 `jsonUtils`**:⏸ 暂缓。`dataOps.ts` 里有三处内联的 `/^\d+$/` 尾段判断、`verify.ts` 又有一份,`splitPathLast` 与既有的 `parentPathOf` / `resolveParent` 重复。本 change 删掉静态重基的辅助函数后,剩余的内联判断零行为变化,不值得单独动。重启触发条件:下次动 `dataOps` 的路径解析时顺手合并导出。
 
-### 实施期新发现(2026-12-25,实施 `fix-silent-data-loss-followups` 时撞见;均为既有缺陷 —— ✅ 两条已随 `fix-covered-patch-replay` 实施完成(2026-12-26,未提交))
+### 实施期新发现(2026-12-25,实施 `fix-silent-data-loss-followups` 时撞见;均为既有缺陷 —— ✅ 两条已随 `fix-covered-patch-replay` 实施完成并随 4.30.0 发布归档(2026-12-25))
 
-- **「整体 set 一个容器」之后,同批又对容器内部做结构性 patch —— 写回重复应用**(✅ 已随 [`fix-covered-patch-replay`](./changes/fix-covered-patch-replay/) 实施完成;立项与实施两轮把范围核实大了:append 进来的新元素同样是终值来源;实施期又并入字符串追加位移丢片段、merge 的键之后追加写两遍、目标被整体替换时误拒三处)。
+- **「整体 set 一个容器」之后,同批又对容器内部做结构性 patch —— 写回重复应用**(✅ 已随 [`fix-covered-patch-replay`](./changes/archive/2026-12-25-fix-covered-patch-replay/) 实施完成并发布;立项与实施两轮把范围核实大了:append 进来的新元素同样是终值来源;实施期又并入字符串追加位移丢片段、merge 的键之后追加写两遍、目标被整体替换时误拒三处)。
   - **实施期再登记一条(未修)**:审批预览(`previewWrite`,给审批条看的 old→new 摘要)直接读原始 bind,摘要里可能带 `__pg*`。面向的是人不是模型,危害小;本 change 只修了回给 agent 的三个 dryRun 分支。重启触发条件:下一次动审批预览。set 的写回值是它的**全批终值**(已包含其后 remove / move / 嵌套 set 的效果),而其后的 patch 写回照常再重放一次 → 删一个变删两个、move 落空或重复、嵌套 set 凭空造出一个元素。`local/review-2026-12-24/probes/main/p-container-set.ts` 七个形态里五个「预览 ≠ 落盘」,在 HEAD `3f41bc6` 上即如此(与本 change 的身份锚定无关,锚定实现前后结果逐项相同);「set + append」早已被 `setCoveredJps` 跳过,是同一个问题已经修过的唯一特例。成因在写回模型的一处口径:「后续写回是否已被更早的整体 set 覆盖」只对同路径的 append 判断,没有对 remove / move / 嵌套 set 判断。
   - **建议修法**:把 `setCoveredJps` 一般化为「被更早的整体 set 覆盖的后续写回不再重放」—— 目标容器落在该 set 终值子树内的 remove / append / merge / 嵌套 set 直接跳过;move 分三种(两端都在 → 跳过;源在内、目标在外 → 只插不删;目标在内、源在外 → 只删不插),跨边界的两种需要 move 时刻的元素快照。随机批差分的生成器要加进「容器级 set」才会变红(现在的生成器只有元素级操作,所以门禁是绿的)。
   - **为什么没并进 `fix-silent-data-loss-followups`**:超出它的规格面与任务(评审核实的五类都在元素级),改的是写回模型的既有口径,风险另算;按 apply 流程,超出规格的工作要先问。
-  - 重启触发条件:用户定归属 —— 并进当前发布单元(建议:与身份锚定在同一处代码,一起验)、单立 change、或并入 `single-write-commit-pipeline`。
+  - 归属与结果:并进该发布单元,与身份锚定一起验证并同版发布(4.30.0)。
 - **write 的 dryRun 预览没有脱敏 `__pg*`**(✅ 已随 `fix-covered-patch-replay` 第 3 组实施完成):成功回执在拼串前走 `redactPgInPlace(r.clone)`,dryRun 分支在它之前就 return 了 → 预览里带着 `__pgId` 与 `__pgNotes`(探针 `probes/main/p-dryrun-redact.ts`);主 scope 的 read 投影是隐藏这些字段的,这里漏了一处。
 
-- **真 LLM 基线陈旧(`tests/runtime/real-llm-baseline.json`,2026-09-29 录制)**:`parallel` 套件本次 7/7 通过,对比基线 prompt +20% ▲(135847 → 163228)、completion −39% ▼、toolCount 31 → 34、耗时 183s → 176s;相对上一个提交上的实测(+24% / +13%)没有劣化,▲ 来自多个 minor 的累积。没有在本次 `--baseline-update`:基线是入库文件,采集时机由发布流程决定。重启触发条件:发布 4.30 时连同其余套件一起重录。
+- **✅ 已办(2026-12-25):真 LLM 基线陈旧(`tests/runtime/real-llm-baseline.json`,2026-09-29 录制)** —— 随 4.30.0 发布重录(uispec 10 / rag 仅 A·B〔C·D 需 `VITE_RAG_MCP_URL`,本机未配,沿用旧值〕/ parallel / docs-qa / proposals);以下为原登记:`parallel` 套件本次 7/7 通过,对比基线 prompt +20% ▲(135847 → 163228)、completion −39% ▼、toolCount 31 → 34、耗时 183s → 176s;相对上一个提交上的实测(+24% / +13%)没有劣化,▲ 来自多个 minor 的累积。没有在本次 `--baseline-update`:基线是入库文件,采集时机由发布流程决定。重启触发条件:发布 4.30 时连同其余套件一起重录。
 
 ### 对既有条目的更正(2026-12-25)
 
