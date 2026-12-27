@@ -40,6 +40,8 @@ export type SummarizationMiddleware = Middleware & {
   setContextWindow(cw: number): void
   /** 会话切换/重置:清 LLM 摘要前缀缓存 + epoch 翻转(team-audit P1#2 跨会话泄漏;createChatSdk switchSession/resetSession 调) */
   reset(): void
+  /** 内存历史头部裁掉 removedRounds 轮后下调摘要缓存覆盖计数(fix-common-path-failures 2.2;createChatSdk trimMemoryMessages 调) */
+  notifyHistoryTrimmed(removedRounds: number): void
 }
 
 export function createSummarizationMiddleware(
@@ -90,6 +92,10 @@ export function createSummarizationMiddleware(
     // team-audit P1#2:切/重置会话清 LLM 摘要缓存(单例闭包,不 reset 则旧会话摘要前缀命中泄进新会话)
     reset() {
       ctxManager.reset()
+    },
+    // fix-common-path-failures 2.2:内存历史被裁时缓存跟随(否则 trim 后轮数重排,旧摘要被当全覆盖 → 整轮丢)
+    notifyHistoryTrimmed(removedRounds: number) {
+      ctxManager.notifyHistoryTrimmed(removedRounds)
     },
   })
 }

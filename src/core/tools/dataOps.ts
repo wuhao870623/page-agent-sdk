@@ -1763,6 +1763,8 @@ export function createDataOps(config: DataConfig, opts: DataOpsOptions = {}): St
         if (isUnsafePath(jp)) return toolError({ code: 'PATH_UNSAFE', message: `jsonPath "${jp}" 含非法段`, hint: '使用正常属性路径' })
         if (!isPathAllowed(jp, schema, allowKeys)) return toolError({ code: 'PATH_DENIED', message: `history_data @ "${jp}" 不在 schema 声明字段内`, hint: '仅 schema 声明的 key 可读' })
         val = getByPath(val, jp)
+        // 快照里没有该路径(或值为空):给明确提示而不是把 undefined 丢给序列化(fix-common-path-failures 2.1)
+        if (val === undefined) return `快照里没有这个路径:${jp}(快照 #${entry.id}[${entry.op}])。可去掉 jsonPath 查看整条快照,或用 history_data({ list: true }) 查看可用快照。`
         const subSchema = getSchemaAtPath(schema, jp)
         if (subSchema) val = projectBySchemaDeep(val, subSchema)
       } else if (allowKeys) {
@@ -1800,7 +1802,9 @@ export function createDataOps(config: DataConfig, opts: DataOpsOptions = {}): St
         // 大文本摘要(rv-core F2 + subtree-summary 泛化):query_data(simple 默认可用)原样回灌命中 value → codeAsset 场景大 code
         // 绕过 read 的 <code Nkb> 机制直灌主上下文;与 read 同 isMain 语义。命中值**不做结果根豁免**(占位+path 正是检索形态:
         // LLM 钉 path 窄读);聚焦态命中值按焦点前缀全文(focus __pgFullTextPaths)
-        const parts = sliced.map((n) => `{"path":${JSON.stringify(n.path)},"index":${n.index === undefined ? 'null' : n.index},"value":${safeStringify(summarizeLargeText(n.value, qScope === MAIN_SCOPE, largeTextSpecs, largeTextThreshold, { rootExempt: false, rootPath: String(n.path ?? ''), fullTextPrefixes: qFullText, onSummarized: noteSummarized }))}}`)
+        // 命中值为 undefined(宿主 bind 里该键存在但值未定义)→ 按 null 输出,保持外层是合法 JSON(fix-common-path-failures 2.1;
+        // 修前 safeStringify(undefined) 抛 TypeError)
+        const parts = sliced.map((n) => `{"path":${JSON.stringify(n.path)},"index":${n.index === undefined ? 'null' : n.index},"value":${n.value === undefined ? 'null' : safeStringify(summarizeLargeText(n.value, qScope === MAIN_SCOPE, largeTextSpecs, largeTextThreshold, { rootExempt: false, rootPath: String(n.path ?? ''), fullTextPrefixes: qFullText, onSummarized: noteSummarized }))}}`)
         return `{"matched":${nodes.length},"returned":${sliced.length},"truncated":${nodes.length > cap},"results":[${parts.join(',')}]}`
       }
       // W1 批量模式(tool-surface-economy):多条件一次取回;逐条独立求值,单条失败该项标 error 不整批(容错口径同 read jsonPaths);
@@ -2262,9 +2266,12 @@ export function createDataOps(config: DataConfig, opts: DataOpsOptions = {}): St
         base = entry.value
         label = `快照 #${entry.id}`
       }
+      // 快照侧也过读取投影(fix-common-path-failures 2.1):快照存的是 bind 真值(含 __pgId / __pgNotes 等
+      // 框架字段),修前只投影当前值 → 差异输出把内部字段真值泄露给模型。against 是调用方给的 JSON,不投影。
+      const baseView = useAgainst ? base : (allowKeys ? projectBySchemaDeep(deepClone(base), schema) : base)
       // 当前主数据按白名单深投影(与快照/against 对比口径一致,递归隐藏未声明字段;P1-19)
       const cur = allowKeys ? projectBySchemaDeep(bindRef, schema) : bindRef
-      const diffs = diffObjects(base, deepClone(cur))
+      const diffs = diffObjects(deepClone(baseView), deepClone(cur))
       if (!diffs.length) return `无差异:当前主数据与 ${label} 完全相同。`
       return `差异(当前 vs ${label},共 ${diffs.length} 处):\n${diffs.map((d) => `  ${d.path}: ${safeStringify(d.from)} → ${safeStringify(d.to)}`).join('\n')}`
     },

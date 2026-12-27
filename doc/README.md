@@ -2,56 +2,63 @@
 
 > **[English](./README.en.md)** · **[中文](./README.md)**
 
-> **给 AI agent**:先读仓库根 [`../README.md`](../README.md) 的「Agent 接入速查」小节(导出/选项表/扩展点/内置工具/文件结构),再按需查下表;架构与约定坑见 [`../CLAUDE.md`](../CLAUDE.md)。
+给网页装一个会改页面的 AI 助手:声明页面数据结构,AI 通过受控工具安全地读写它。
+
+## 从哪开始
+
+| 你是… | 建议顺序 |
+|---|---|
+| 第一次接触 | [README](../README.zh-CN.md)(5 分钟看全貌)→ [使用手册](./usage-guide.md)第 1–5 章 |
+| 要接进自己的项目 | [使用手册](./usage-guide.md)对应场景的章节 + 仓库 `examples/` 里的可运行示例 |
+| 用 AI 编码工具接入 | 仓库自带的集成 skill:`skills/page-agent-sdk-integrate/`(含 API、配置项、端到端场景参考) |
+| 想了解内部实现 | [功能架构](./architecture.md)→ [上下文与压缩](./context-management.md)→ [系统提示词构成](./system-prompt.md) |
+| 维护本仓库 | [CLAUDE.md](../CLAUDE.md)(契约、约定与坑) |
+
+## 文档一览
 
 | 文档 | 内容 |
 |---|---|
-| [**使用手册**](./usage-guide.md) / [EN](./usage-guide.en.md) | **入门首选** · 安装 / 快速开始 / 配置项 / 能力详解 / **UI 定制与国际化(6.15:图标/主题 + 顶层 `i18n` 配置组切语言/键级覆盖文案,富文本位支持 HTML)** / **图片输入(6.17:多模态直发 / 纯文本模型识图转述旁路 `images.describe`)** / **快捷指令与会话转移(6.18:`dialog.quickActions` 一键高频操作 / 会话导出导入 / 元素拖入聚焦 + `approval.preview` 审批 diff)** / **划词引用与页面问答(6.20:`dialog.autoQuote`/`selectionMenu` 划词提问 + `read_page` 分页读正文 + `pageContext` 页面锚点)** / **截图查看与页面分析(6.21:`take_screenshot` 三模式 + 分层图通道 + `page-analysis` skill,`?shot=1` 演示)** / **诊断报告导出(6.13c:`exportDiagnostics` 一键完整日志交排查)** / 自定义中间件 / FAQ |
-| [功能架构](./architecture.md) | ①-⑮ 全景:分层结构 / 组装挂载 / ReAct 主循环(格式自纠+verify自纠) / 数据操作与乐观锁 / 冲突人工介入(状态机+abort联动) / 上下文压缩持久化 / 事件流 / 会话恢复 / 子 agent 编排 / MCP / Approval / 模块抽离 / 体验平面 / **数据槽深潜(白名单/读写链/受保护资源/vfs)** / **能力全景与鲁棒性契约**(多张 mermaid 图) |
-| [上下文组成与压缩策略](./context-management.md) / [EN](./context-management.en.md) | 上下文 3 部分组成 / 外存 + 3 层压缩(每层原理/流程/参数/边界)/ 压缩后结构 / 3 张流程图 / 预设档位 / 与 Deep Agents 差异 |
-| [真 LLM 回归方法论](./real-llm-regression.md) | 统一入口套件用法 / idle 双条件判定 / 超时 dump 与 reload 诊断 / 基线对比(--baseline-diff/--baseline-update)/ 环境性失败即停原则 |
-| [系统提示词构成](./system-prompt.md) | 两层拼接(base 身份+规则 / augmentPrompt 动态段)/ 数据段注入 / 各中间件段次序 / `augmentSystem` 钩子 |
-| [page-agent 架构对比](./page-agent-architecture-comparison.md) | 与阿里 `alibaba/page-agent` 逐行源码对比:定位差异 / 结构性差距(DOM 交互层 / MCP server 形态 / 模型兼容)/ 我方优势 / 可借鉴落地建议(MCP server → 薄客户端 → 强制反射) |
-| [占位符替换读写设计](./placeholder-protected-rw.md) | **待实施功能设计**:精确值保护(freeze 冻结 / verbatim 原样保留 / 资源池生命周期 / 跨压缩 pin)原理 + 6 张流程/时序/状态图 + 实施前审查结论(A1-A3 架构缺口 / B1-B4 语义锁死) |
-| [宿主升级采用包](./editor-upgrade-4.11.md) | 已集成宿主升级 4.11.0 一页 checklist:npm 环境坑 / 断点速查(4.0/4.1/4.9 移除项)/ 透明修复对号 / 新功能采用点(quickActions / approval.preview / sessionTransfer / onDropElement / eval-toolkit 升级前回归) |
+| [使用手册](./usage-guide.md) · [EN](./usage-guide.en.md) | **入门首选**。按任务组织的 21 章:安装、入门、数据操作、扩展能力、接模型、子 agent、页面问答、人工介入、长对话、持久化、批处理、图片、界面定制、API 速查、事件与调试、Node、MCP、配置全表、FAQ、完整示例 |
+| [功能架构](./architecture.md) | 内部实现全景:分层、ReAct 主循环、数据操作与乐观锁、冲突处理、上下文压缩、事件流、会话恢复、子 agent、MCP(多张流程图) |
+| [上下文与压缩](./context-management.md) · [EN](./context-management.en.md) | 上下文由什么组成、外存与分层压缩的原理和参数、预设档位 |
+| [系统提示词构成](./system-prompt.md) | 系统提示词怎么拼出来、各段顺序、`augmentSystem` 钩子的约定 |
+| [持久化结构](./persistence-schema.md) · [上下文持久化](./context-persistence.md) | 会话快照的字段、落盘时机与恢复流程 |
+| [真 LLM 回归方法论](./real-llm-regression.md) | 维护者用:如何跑真模型回归、判定空闲、对比基线 |
+| [宿主升级采用包](./editor-upgrade-4.11.md) | 已集成方升级 4.11 的一页清单(破坏性变更速查、新功能采用点) |
+| [与 page-agent 的架构对比](./page-agent-architecture-comparison.md) | 与阿里 `page-agent` 的源码级对比与借鉴 |
+| [占位符读写设计](./placeholder-protected-rw.md) | 字段保护(freeze / verbatim)的设计文档 |
 
-## 已归档(历史参考)
+## 其他信息源
 
-> 一次性自测 / 审计 / 实测报告与已完成的演进设想,移入 [`./archive/`](./archive/) 保留溯源。
+- **可运行示例**:[`../examples/`](../examples/),索引与建议阅读顺序见 [`../examples/README.md`](../examples/README.md);框架无关最小集成见 [`../demo/plain.html`](../demo/plain.html)
+- **变更记录**:[`../CHANGELOG.md`](../CHANGELOG.md)
+- **行为规格(需求真相源)**:[`../openspec/specs/`](../openspec/specs/);变更提案与设计在 [`../openspec/changes/archive/`](../openspec/changes/archive/)
+- **历史文档**:一次性报告与已完成的演进设想归档在 [`./archive/`](./archive/)
 
-| 文档 | 内容 |
-|---|---|
-| [能力边界报告](./archive/capability-boundaries.md) | SDK 能做/做不到的复杂任务边界 + 升级路径(历史参考,多数边界 2.18-2.20 已实现) |
-| [复杂场景+自动化设计报告](./archive/complex-agent-roadmap.md) | 定位升级蓝图(胜任复杂 + 浏览器内后台自动化)+ 6 层能力全景 + 分期路线图(Phase 1-4 已全部落地) |
-| [演进设想与建议](./archive/roadmap.md) | 待办项 #3-#21 的逐条设计设想(版本目标 2.11-3.0,已过时,仅作决策溯源) |
-| 自测/修复/审计报告 | [`refactor-selftest.md`](./archive/refactor-selftest.md) · [`testing-fix-report.md`](./archive/testing-fix-report.md) · [`tool-design-audit-report.md`](./archive/tool-design-audit-report.md)(一次性记录) |
+## 常用命令
 
-## 其他信息源(仓库内)
-- **规范真相源**(Requirements):[`../openspec/specs/page-agent-core.md`](../openspec/specs/page-agent-core.md)
-- **变更记录**(proposal / design / tasks):[`../openspec/changes/archive/`](../openspec/changes/archive/)
-- **项目指引 / 约定与坑**:[`../CLAUDE.md`](../CLAUDE.md)
-- **框架无关集成示例**:[`../demo/plain.html`](../demo/plain.html)
-- **自测**:`npm test`(`../src/core/__tests__/selftest.ts`,3473 项断言)+ `npm run test:e2e`(集成层 e2e,1106 项)+ `npm run test:browser`(浏览器 E2E,153 项)
-
-## 快速开始
 ```bash
-npm run dev    # 双栏 demo:左 JSON 响应式页面 + 右对话框(@3000,被占则 3001)
-npm run build  # 库模式构建
-npm test       # 核心逻辑自测
+npm run dev      # 本地开发服务器,访问各示例
+npm run build    # 构建 dist/
+npm test         # 单元 / 集成自测(4241 断言,不依赖模型)
+npm run test:e2e     # 集成层 e2e(1436 项)
+npm run test:browser # 浏览器 e2e(198 项)
 ```
+
+## 最小示例
 
 ```ts
 import { createChatSdk } from 'page-agent-sdk'
 import { z } from 'zod'
 
+const page = { title: '新品专区', theme: 'light' }
+
 createChatSdk({
-  container: '#root',
-  llm: { apiKey, baseUrl, model },
-  systemPrompt: '你是JSON 操作助手…',
+  container: '#chat',
+  llm: { apiKey, baseUrl, model: 'deepseek-v4-flash' },
   data: {
-    schema: z.object({ theme: z.enum(['light','dark']).describe('主题') }),
-    bind: app,
+    schema: z.object({ title: z.string().describe('页面标题'), theme: z.enum(['light', 'dark']).describe('主题') }),
+    bind: page,
   },
-  tools: [], skills: [], memory: '',
 }).mount()
 ```

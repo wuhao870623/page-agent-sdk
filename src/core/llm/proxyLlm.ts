@@ -29,6 +29,7 @@
  */
 import { ChatOpenAI } from '@langchain/openai'
 import type { BaseChatModel } from '@langchain/core/language_models/chat_models'
+import { normalizeBaseUrl } from './constructLlm'
 
 export type ProxyLlmMode = 'proxy' | 'direct'
 
@@ -79,7 +80,10 @@ export function createProxyLlm(opts: ProxyLlmOptions): BaseChatModel {
   const model = opts.model || 'deepseek-v4-flash'
   const temperature = opts.temperature
   const maxTokens = opts.maxTokens
-  const baseURL = opts.baseUrl
+  // 相对地址(文档示例 '/api/llm'、'/llm/v1')补 location.origin:OpenAI client 的 buildURL 直接
+  // new URL(baseURL + path),相对路径抛 Invalid URL —— 与 constructLlm 的 LLMConfig 路径同款归一
+  // (fix-common-path-failures 3.1;proxy / direct 两种模式都走这里)
+  const baseURL = normalizeBaseUrl(opts.baseUrl)
 
   if (opts.mode === 'direct') {
     // 直连模式:浏览器持真实 key,仅开发环境安全
@@ -174,7 +178,8 @@ export function createProxyLlm(opts: ProxyLlmOptions): BaseChatModel {
     maxTokens,
     maxRetries: 0,  // retry-visibility:内层重试关闭,SDK withRetry 独占重试且留痕(见 constructLlm 同款注释);401 刷新重试由 customFetch 自理
     configuration: {
-      baseURL: baseURL || '/',
+      // 兜底 '/' 同样是相对路径,补 origin 后才是 warn 里说的「打到页面 origin」(无 location 的 SSR 环境原样 '/')
+      baseURL: normalizeBaseUrl(baseURL || '/'),
       fetch: customFetch as unknown as typeof fetch,
     },
   })

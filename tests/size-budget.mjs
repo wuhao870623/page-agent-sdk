@@ -53,7 +53,6 @@ export const DOC_SITES = [
   // source 为普通字符串(不是 String.raw):转义需双反斜杠;`(num)` 占位 = 「~? 数字 + 单位」捕获,
   // 按序对应 targets。source 镜像真实行(含反引号与标点),改动文档文案时必须同步更新注册表。
   // ---- README.md(en) ----
-  { file: 'README.md', source: '\\| Bundle \\| (num) ESM / (num) IIFE \\| React dep', targets: [{ id: 'esm' }, { id: 'iife' }] },
   { file: 'README.md', source: '\\| ESM \\(bundled, peer external\\) \\| `dist/page-agent-sdk\\.js` \\| `import` via npm or esm\\.sh — recommended for module hosts \\| (num) \\|', targets: [{ id: 'esm' }] },
   { file: 'README.md', source: '\\| UMD \\| `dist/page-agent-sdk\\.umd\\.cjs` \\| `require\\(\\)` in Node/legacy bundlers \\| (num) \\|', targets: [{ id: 'umd' }] },
   { file: 'README.md', source: '\\| IIFE \\(all-inlined, single file\\) \\| `dist/page-agent-sdk\\.iife\\.js` \\| `<script src>` CDN direct include, zero config \\| (num) \\|', targets: [{ id: 'iife' }] },
@@ -61,7 +60,6 @@ export const DOC_SITES = [
   { file: 'README.md', source: '\\| \\*\\*legacy ESM\\*\\* \\(es2017, all-inlined\\) \\| `dist/page-agent-sdk\\.legacy\\.js` \\| [^|]*\\| \\*\\*(num)\\*\\* \\|', targets: [{ id: 'legacy' }] },
   { file: 'README.md', source: '\\((num) ESM vs (num) main; drops marked/highlight\\.js/dompurify/ChatDialog', targets: [{ id: 'headless' }, { id: 'esm' }] },
   // ---- README.zh-CN.md ----
-  { file: 'README.zh-CN.md', source: '\\| 体积 \\| (num) ESM / (num) IIFE \\| 依赖 React', targets: [{ id: 'esm' }, { id: 'iife' }] },
   { file: 'README.zh-CN.md', source: '\\| ESM\\(peer 外置\\) \\| `dist/page-agent-sdk\\.js` \\| npm 或 esm\\.sh `import`,模块化宿主推荐 \\| (num) \\|', targets: [{ id: 'esm' }] },
   { file: 'README.zh-CN.md', source: '\\| UMD \\| `dist/page-agent-sdk\\.umd\\.cjs` \\| Node/老 bundler `require` \\| (num) \\|', targets: [{ id: 'umd' }] },
   { file: 'README.zh-CN.md', source: '\\| IIFE\\(全量单文件\\) \\| `dist/page-agent-sdk\\.iife\\.js` \\| CDN `<script>` 直引,零配置 \\| (num) \\|', targets: [{ id: 'iife' }] },

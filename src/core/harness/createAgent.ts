@@ -9,7 +9,7 @@
  */
 import { shallowRef, triggerRef } from 'vue'
 import { ChatOpenAI } from '@langchain/openai'
-import { stripStainlessFetch, normalizeBaseUrl } from '../llm/constructLlm'  // 兜底构造(散字段,子 agent 路径)同样剥 x-stainless-* 头 + 相对 baseUrl 归一
+import { stripStainlessFetch, normalizeBaseUrl, ensureAnthropicShaping } from '../llm/constructLlm'  // 兜底构造(散字段,子 agent 路径)同样剥 x-stainless-* 头 + 相对 baseUrl 归一
 import {
   HumanMessage,
   AIMessage,
@@ -21,13 +21,13 @@ import {
 import type { StructuredToolInterface } from '@langchain/core/tools'
 import type { BaseChatModel } from '@langchain/core/language_models/chat_models'
 import type { AgentMessage, StreamHandler } from '../types'
-import { asAgentError } from '../tools/toolError'
+import { asAgentError, toolError } from '../tools/toolError'
 import { buildImageContentParts, appendImageDescriptions } from '../tools/imageInput'
 import { appendQuoteContext } from '../tools/quoteInput'
 import { offloadLargeResult } from '../utils/offload'
 import { runPool } from '../utils/pool'
 import { DEFAULT_TOOL_TIMEOUT_MS, ToolTimeoutError, isWatchdogTool, withToolWatchdog } from './toolWatchdog'
-import { resolveModelCaps, estimateTokens, offloadThresholdChars, offloadPassThroughChars, type ModelCaps } from '../utils/modelCaps'
+import { resolveModelCaps, estimateTokens, estimateContentTokens, offloadThresholdChars, offloadPassThroughChars, type ModelCaps } from '../utils/modelCaps'
 import { extractTextDelta, extractReasoningDelta, normalizeUsage } from '../utils/contentParts'
 import { createInitialState, type HarnessState, type LoopProgress } from './state'
 import { withRetry, isAbort, isRetryable, type RetryOptions } from './retry'
@@ -57,6 +57,18 @@ export interface DebugLog {
   data: any
   /** 日志来源(主 agent 省;子 agent 转发时为 '子:label',便于区分) */
   source?: string
+}
+
+/** 清洗后的说明性 AIMessage 文案:原消息的工具调用参数不是合法 JSON(含被截断),未被系统执行 */
+const INVALID_TOOL_CALL_NOTICE = '（上一轮我发起了一次工具调用,但参数不完整或不是合法 JSON,未被系统执行。）'
+
+/**
+ * SDK 自己的格式自纠回灌消息(标 `additional_kwargs.__pgSdkFeedback`,不进请求体)。
+ * 收口门禁链定位「用户最新指令」时跳过它:回灌文案不是用户指令 —— 修前被当成最新指令,问句场景里
+ * 自纠成功后仍被零工具门禁误判(多烧 2 次模型调用 + 假 ZERO_TOOL_GATE_EXHAUSTED;fix-common-path-failures 评审 P2-2)。
+ */
+function sdkFeedback(text: string): HumanMessage {
+  return new HumanMessage({ content: text, additional_kwargs: { __pgSdkFeedback: true } })
 }
 
 /** 检测模型把工具调用写成文本(伪 XML/标签/DeepSeek 内部标记)而非走标准 tool_calls 通道的异常格式。导出供测试。
@@ -296,7 +308,7 @@ export function sanitizeDebugData(data: unknown): unknown {
 export function trimContextIfNeededImpl(messages: BaseMessage[], maxTokens: number): BaseMessage[] {
   // H1(harden-context-resilience):token 口径(原字符数,中文 1 字符≈1.5token 致 CJK+小窗口 trim 完仍超窗口)
   const msgTokens = (m: BaseMessage) =>
-    estimateTokens(typeof m.content === 'string' ? m.content : JSON.stringify((m as any).content))
+    estimateContentTokens((m as any).content) // 图片段按视觉成本(1.3),不再把 base64 当文本
   const total = messages.reduce((s, m) => s + msgTokens(m), 0)
   if (total <= maxTokens) return messages
   let trimmed = 0
@@ -452,6 +464,9 @@ export function createAgent(options: CreateAgentOptions) {
   const zeroGate = () => ({ retries: 0, exhausted: 0 })
   const gateStats: Record<string, { retries: number; exhausted: number }> = {
     transitional_retry: zeroGate(),
+    // 格式自纠(模型输出格式不对 → 回灌重发):DSML/伪标签文本与非法 JSON 工具参数共用此计数
+    // (fix-common-path-failures 1.1:inspect().gates.format_retry 可见)
+    format_retry: zeroGate(),
     completion_gate: zeroGate(),
     evidence_audit_gate: zeroGate(),
     zero_tool_gate: zeroGate(),
@@ -504,7 +519,10 @@ export function createAgent(options: CreateAgentOptions) {
 
   // provider 抽离:优先用预构造实例(任意 provider);否则按 apiKey/model 配置构造 ChatOpenAI(向后兼容)
   // let:支持运行时 setLlm 切换模型(配额耗尽切便宜模型 / 复杂任务切强模型 / 切 provider)
-  let llm = options.llm ?? new ChatOpenAI({
+  // Anthropic 实例路径的消息整形统一在入口做(fix-common-path-failures 评审 P2-1):主模型、预声明子 agent
+  // (subagents[i].llm / createHtmlSubagent({ llm }))、spawn 出去的子 agent 都经 createAgent —— 一处覆盖全部路径
+  // (幂等:补丁带 __pgAnthropicShaped 标记,已在 sdk 层打过的实例为 no-op)
+  let llm = (options.llm ? ensureAnthropicShaping(options.llm) : undefined) ?? new ChatOpenAI({
     apiKey,
     model,
     temperature,
@@ -687,7 +705,7 @@ export function createAgent(options: CreateAgentOptions) {
       // P2(harden-context-resilience):启动阶段超限(BaseChatModel.stream/_streamIterator 同步抛,未 emit)→ 激进 trim 重试一次
       if (isContextLengthError(err) && !(req as any)._ctxRetry) {
         ;(req as any)._ctxRetry = true // 单次防死循环
-        const tokOf = (m: BaseMessage) => estimateTokens(typeof m.content === 'string' ? m.content : JSON.stringify((m as any).content))
+        const tokOf = (m: BaseMessage) => estimateContentTokens((m as any).content)
         const beforeTokens = req.messages.reduce((s, m) => s + tokOf(m), 0)
         const trimmed = trimContextIfNeeded(req.messages, Math.round(caps.contextWindow * 0.3))
         const afterTokens = trimmed.reduce((s, m) => s + tokOf(m), 0)
@@ -743,7 +761,7 @@ export function createAgent(options: CreateAgentOptions) {
       // 红队核实:ContextOverflowError 落在此迭代 catch(非 withRetry 启动处);首个 chunk 时 aggregated===null && content==='' 未 emit,重试安全(不重复 emit)
       if (isContextLengthError(err) && aggregated === null && content === '' && !(req as any)._ctxRetry) {
         ;(req as any)._ctxRetry = true // 单次防死循环
-        const tokOf = (m: BaseMessage) => estimateTokens(typeof m.content === 'string' ? m.content : JSON.stringify((m as any).content))
+        const tokOf = (m: BaseMessage) => estimateContentTokens((m as any).content)
         const beforeTokens = req.messages.reduce((s, m) => s + tokOf(m), 0)
         const trimmed = trimContextIfNeeded(req.messages, Math.round(caps.contextWindow * 0.3)) // 更激进(0.3 vs 默认 0.6)
         const afterTokens = trimmed.reduce((s, m) => s + tokOf(m), 0)
@@ -1060,6 +1078,16 @@ export function createAgent(options: CreateAgentOptions) {
         }
 
         if (!response.toolCalls.length) {
+          // fix-common-path-failures 1.1(#44):工具调用参数不是合法 JSON —— LangChain 把解析失败的调用放进
+          // message.invalid_tool_calls(修前 SDK 只读 tool_calls、全仓库没有这个分支 → 用户得到空气泡:无报错、
+          // 无日志、无自纠)。这里先清洗刚 push 的那条 AIMessage:OpenAI 转换器在 tool_calls 为空时会回放
+          // additional_kwargs.tool_calls(原始非法调用)→ 悬空 tool_calls(400),Anthropic 侧是空 text 块。
+          // 必须排在截断 / reasoning 耗尽两个兄弟分支之前 —— 被截断的参数同样落在 invalid_tool_calls,
+          // 它们随后 `continue` 时留下的原始调用也会被回放(评审 P3-3)。无合法调用时的回灌与耗尽收口在下方。
+          const invalidCalls = (((response.message as any)?.invalid_tool_calls ?? []) as Array<{ id?: string; name?: string; args?: unknown; error?: string }>)
+          if (invalidCalls.length && currentMessages[currentMessages.length - 1] === (response.message as unknown as BaseMessage)) {
+            currentMessages[currentMessages.length - 1] = new AIMessage({ content: INVALID_TOOL_CALL_NOTICE })
+          }
           // 截断检测(completion-truncated,2026-08-25 实测事故驱动):模型把完整大段内容(如整页 HTML)
           // 塞进一次工具调用参数,生成途中撞 max_tokens 上限 → content 空 + 零 tool_calls,静默空收口
           // (子 agent 变空结果 → 主 agent 无限重委派,每次从头再生成再撞墙)。信号:stop_reason 'length'
@@ -1074,7 +1102,7 @@ export function createAgent(options: CreateAgentOptions) {
               truncRetried = true // 单次防死循环(同 formatRetries 模式)
               pendingFormatRetry = true // 绕过 rounds 预算给 LLM 重发机会(同 garbled 重试;maxIterations 兜底)
               log('error', { stage: 'completion_truncated_retry', completionTokens: nuTrunc?.completion_tokens, stopReason: stopReason ?? null, maxTokens: (llm as any)?.maxTokens ?? null, hint: '空输出且 completion 达上限,疑似 max_tokens 截断;回灌分步写入指引' })
-              currentMessages.push(new HumanMessage('⚠️ 你上一轮输出为空(疑似被 max_tokens 截断:单次输出过长,常见于把完整大段代码塞进一次工具调用参数)。必须改用分块输出,不要一次性输出完整大段内容:① 先写小体积骨架 —— 大 code 场景先 write 组件、code 字段只含开头一小段(≤800 字符);② 用增量追加逐块补全 —— write({ patch:{ op:"append", jsonPath:"<该组件 code 的路径>", value:"<后续代码块,每段 ≤1500 字符>" } })(append 对字符串是尾接,可连续多次直至完整);③ 已写入部分勿在后续调用重传全文。其他大内容同理:先骨架后增量。'))
+              currentMessages.push(sdkFeedback('⚠️ 你上一轮输出为空(疑似被 max_tokens 截断:单次输出过长,常见于把完整大段代码塞进一次工具调用参数)。必须改用分块输出,不要一次性输出完整大段内容:① 先写小体积骨架 —— 大 code 场景先 write 组件、code 字段只含开头一小段(≤800 字符);② 用增量追加逐块补全 —— write({ patch:{ op:"append", jsonPath:"<该组件 code 的路径>", value:"<后续代码块,每段 ≤1500 字符>" } })(append 对字符串是尾接,可连续多次直至完整);③ 已写入部分勿在后续调用重传全文。其他大内容同理:先骨架后增量。'))
               continue
             }
 
@@ -1087,9 +1115,33 @@ export function createAgent(options: CreateAgentOptions) {
               reasonExhaustedRetried = true // 单次防死循环(与截断独立计数)
               pendingFormatRetry = true // 绕过 rounds 预算给 LLM 重发机会(同上;maxIterations 兜底)
               log('error', { stage: 'reasoning_exhausted_retry', completionTokens: nuTrunc?.completion_tokens ?? null, reasoningTokens: nuTrunc?.reasoning_tokens ?? null, hint: '空输出且 completion 全为 reasoning,疑似思考耗尽未答;回灌直接作答' })
-              currentMessages.push(new HumanMessage('⚠️ 你上一轮把全部输出都花在了思考(reasoning)上,没有产出任何正文,用户看到的是空回复。请直接输出对用户问题的回答正文;可以有少量必要思考,但本轮必须给出正文。'))
+              currentMessages.push(sdkFeedback('⚠️ 你上一轮把全部输出都花在了思考(reasoning)上,没有产出任何正文,用户看到的是空回复。请直接输出对用户问题的回答正文;可以有少量必要思考,但本轮必须给出正文。'))
               continue
             }
+          }
+          // 无合法调用(且不是截断 / reasoning 耗尽):按格式自纠回灌(复用 formatRetries 预算),耗尽如实报错收口
+          if (invalidCalls.length) {
+            const brief = invalidCalls.map((c) => `${c.name ?? '(未知工具)'}${c.id ? `(id ${c.id})` : ''}: ${typeof c.args === 'string' ? c.args.slice(0, 120) : String(c.args ?? '')}`).join('; ')
+            if (formatRetries < maxFormatRetries) {
+              formatRetries += 1
+              pendingFormatRetry = true
+              gateStats.format_retry.retries += 1
+              log('middleware', {
+                stage: 'format_retry', attempt: formatRetries, reason: 'invalid_tool_args',
+                invalid: invalidCalls.map((c) => ({ name: c.name, id: c.id, error: c.error, args: typeof c.args === 'string' ? c.args.slice(0, 200) : c.args })),
+                content: response.content.slice(0, 200),
+              })
+              currentMessages.push(sdkFeedback(`⚠️ 你刚才的工具调用参数不是合法 JSON,未被解析,因此没有执行(页面/数据无变化)。出错的调用:${brief}。请重新发起该工具调用,确保参数是合法的 JSON 对象:键名和字符串值都要用双引号,不要尾随逗号或注释。`))
+              continue
+            }
+            // 预算耗尽:不无限重试,以明确的错误收口并留痕(observable error + debugLogs)
+            const msg = `模型连续 ${maxFormatRetries} 次输出的工具调用参数不是合法 JSON,无法执行,任务未完成。请重试或换模型。`
+            gateStats.format_retry.exhausted += 1
+            log('error', { stage: 'invalid_tool_args_exhausted', retries: formatRetries, invalid: invalidCalls.map((c) => ({ name: c.name, id: c.id, error: c.error })) })
+            onEvent({ type: 'error', message: msg, severity: 'observable', code: 'INVALID_TOOL_ARGS_EXHAUSTED', context: { invalid: invalidCalls.map((c) => ({ name: c.name, id: c.id })) } } as any)
+            pendingFormatRetry = false
+            onEvent({ type: 'done', content: msg })
+            return msg
           }
           const garbled = detectGarbledToolCall(response.content)
           // 升级(#95):garbled 时先尝试解析 DSML/伪 XML → 标准 tool_calls(免重试,直接执行)
@@ -1110,8 +1162,9 @@ export function createAgent(options: CreateAgentOptions) {
             if (garbled && formatRetries < maxFormatRetries) {
               formatRetries += 1
               pendingFormatRetry = true
+              gateStats.format_retry.retries += 1
               log('middleware', { stage: 'format_retry', attempt: formatRetries, content: response.content.slice(0, 200) })
-              currentMessages.push(new HumanMessage('⚠️ 你刚才把工具调用写成了文本(伪 XML/标签/DSML 标记,如 <｜tool_calls｜>、<｜｜DSML｜｜>、<invoke name=...>),未被系统识别为工具调用,因此未执行,页面无变化。请直接用标准 function calling(工具调用)格式重新发起工具调用,不要在回复正文里输出这些标签或 JSON 文本。'))
+              currentMessages.push(sdkFeedback('⚠️ 你刚才把工具调用写成了文本(伪 XML/标签/DSML 标记,如 <｜tool_calls｜>、<｜｜DSML｜｜>、<invoke name=...>),未被系统识别为工具调用,因此未执行,页面无变化。请直接用标准 function calling(工具调用)格式重新发起工具调用,不要在回复正文里输出这些标签或 JSON 文本。'))
               continue
             }
             // 重试耗尽仍 garbled:不静默 final——emit observable error 让用户/集成方知晓任务可能未完成。
@@ -1119,6 +1172,7 @@ export function createAgent(options: CreateAgentOptions) {
             // UI 以为 agent "答完了"但其实没干活。此处 emit error(observable 不中断,仍 return content 让 UI 显示原文)。
             if (garbled) {
               const msg = `模型连续 ${maxFormatRetries} 次输出无法解析的工具调用格式(DSML/伪标签),任务可能未完成。请重试或换模型。`
+              gateStats.format_retry.exhausted += 1
               log('error', { stage: 'garbled_exhausted', retries: formatRetries, content: response.content.slice(0, 200) })
               onEvent({ type: 'error', message: msg, severity: 'observable', code: 'GARBLED_TOOL_CALL_EXHAUSTED', context: { content: response.content.slice(0, 200) } } as any)
             }
@@ -1184,6 +1238,30 @@ export function createAgent(options: CreateAgentOptions) {
         }
         pendingFormatRetry = false // 走到这里 = 本轮有标准 tool_call(重试成功或正常),清 flag
 
+        // fix-common-path-failures 1.1(#44)混合形态:合法与非法工具调用并存 —— 合法的照常执行;非法的以该调用的
+        // id 回一条结构化错误结果,模型下一轮自纠。LangChain 只把合法调用放进 message.tool_calls,OpenAI 转换器
+        // 在有 tool_calls 时只回放合法的 → 必须把非法调用补成同 id 的合成 tool_call,否则 ToolMessage 悬空
+        // (两种协议都 400)。args 用空对象(原始非法串只进错误结果,不污染回放的 arguments);执行处见 invalidCallInfo
+        // 直接回错、不真调工具。
+        const invalidCallInfo = new Map<string, { raw: string; error: string }>()
+        {
+          const inv = (((response.message as any)?.invalid_tool_calls ?? []) as Array<{ id?: string; name?: string; args?: unknown; error?: string }>)
+          if (inv.length) {
+            const msgAny = response.message as any
+            if (!Array.isArray(msgAny?.tool_calls)) msgAny.tool_calls = response.toolCalls
+            for (const ic of inv) {
+              const nid = ic.id || `call_invalid_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`
+              const name = ic.name || '(unknown)'
+              const raw = typeof ic.args === 'string' ? ic.args : JSON.stringify(ic.args ?? null)
+              invalidCallInfo.set(nid, { raw, error: ic.error ?? 'invalid JSON' })
+              const call = { id: nid, name, args: {} as Record<string, unknown> }
+              response.toolCalls.push(call)
+              if (msgAny?.tool_calls && !(msgAny.tool_calls as unknown[]).includes(call)) (msgAny.tool_calls as unknown[]).push({ id: nid, name, args: {}, type: 'tool_call' })
+            }
+            gateStats.format_retry.retries += 1
+            log('middleware', { stage: 'invalid_tool_args_result', attempt: formatRetries, count: inv.length, calls: inv.map((c) => ({ id: c.id, name: c.name, error: c.error })) })
+          }
+        }
         // 执行工具(经 wrapToolCall 洋葱;按 maxParallelTools 并发,默认 1 串行保持原语义)
         const calls = response.toolCalls
         const ctxs = calls.map((call) => {
@@ -1207,6 +1285,22 @@ export function createAgent(options: CreateAgentOptions) {
           async (c) => {
             if (signal?.aborted) return undefined // 双保险:abort 不启动新工具
             const t0 = Date.now()   // 独立计时(durationMs 供 tool_result 事件,不依赖 tracing)
+            const badArgs = invalidCallInfo.get(c.id)
+            if (badArgs) {
+              // 参数不是合法 JSON 的调用:不执行工具,以该调用 id 回结构化错误结果(模型下一轮自纠)
+              const content = toolError({
+                code: 'INVALID_TOOL_ARGS',
+                message: `工具调用 ${c.call.name} 的参数不是合法 JSON,未执行(${badArgs.error}):${badArgs.raw.slice(0, 200)}`,
+                hint: '重新发起该工具调用,确保参数是合法的 JSON 对象(键名与字符串值都要双引号,无尾随逗号/注释)',
+              })
+              // 先发 tool_call 事件(评审 P3-2):否则 UI 看不到这次被拒的调用,并行时 error 结果还会按
+              // 「同名 + running」退回匹配到合法调用的步骤上,瞬态标红
+              onEvent({ type: 'tool_call', name: c.call.name, args: { invalidArgs: badArgs.raw.slice(0, 200) }, id: c.id })
+              log('tool_call', { round: rounds + 1, name: c.call.name, args: { invalidArgs: badArgs.raw.slice(0, 200) }, id: c.id })
+              log('tool_result', { round: rounds + 1, name: c.call.name, result: content, status: 'error', durationMs: 0 })
+              onEvent({ type: 'tool_result', name: c.call.name, result: content, status: 'error', durationMs: 0, id: c.id })
+              return { content, status: 'error' as const }
+            }
             onEvent({ type: 'tool_call', name: c.call.name, args: c.call.args, id: c.id })
             log('tool_call', { round: rounds + 1, name: c.call.name, args: c.call.args, id: c.id })
             let result: { content: string; status: 'done' | 'error' }
@@ -1436,7 +1530,7 @@ export function createAgent(options: CreateAgentOptions) {
    * 新模型若不支持 tool calling(bindTools 缺失),rebindTools 退回裸 llm —— 工具调用会失效但 agent 不崩。
    */
   function setLlm(newLlm: BaseChatModel): void {
-    llm = newLlm
+    llm = ensureAnthropicShaping(newLlm) as BaseChatModel // 入参非空 → 原样返回同一实例(类型上剔除 null)
     rebindTools()
     onLlmChange?.(newLlm)
   }

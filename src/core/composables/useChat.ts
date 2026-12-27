@@ -86,6 +86,11 @@ export function useChat(opts: UseChatOptions = {}) {
   /** 排队待发的任务内容(生成中用户又发消息 → 入队显示在排队区,生成完依次自动 addMessage+执行;
    * 不先进 messages 避免多条排队时打乱"最后 user"定位;可撤销/修改;stop 清空) */
   const queuedTasks = ref<string[]>([])
+  /** 排队项随行的附件(与 queuedTasks 按索引平行;fix-common-path-failures 4.1 / D8)。queuedTasks 对外仍是
+   *  string[](公共类型不变),附件单独存在这里:生成中再发消息时图片与划词引用随队保留,轮到它时完整发出
+   *  (修前 loading 分支只 push 文本 → 图片与引用被 chatContext.send 清掉,静默丢弃)。纯图入队文本取
+   *  IMAGE_ONLY_PLACEHOLDER(同非排队路径) */
+  const queuedPayloads: Array<{ images?: AgentImage[]; quote?: MessageQuote }> = []
 
   /** 待确认的工具调用(人工确认挂起中);一次只挂一个,确认完清空 */
   const pendingApproval = ref<PendingApproval | null>(null)
@@ -150,6 +155,12 @@ export function useChat(opts: UseChatOptions = {}) {
           switch (event.type) {
             case 'round_start':
               if (event.round > 1 && (assistantMsg.content || assistantMsg.reasoning)) pendingSep = true
+              break
+            case 'done':
+              // 流里没有出现任何文字增量时(模型只发了工具调用,最后由 SDK 的说明文案收口 —— 如非法工具
+              // 参数重试耗尽、乱码工具调用的诚实兜底),把收口文案写进占位:否则空 assistant 气泡不渲染、
+              // 空消息落盘,用户看到的仍是「提问后什么都没发生」(fix-common-path-failures 评审 P2-4)
+              if (!assistantMsg.content && event.content) assistantMsg.content = event.content
               break
             case 'reasoning':
               if (pendingSep) { assistantMsg.reasoning += '\n'; pendingSep = false }
@@ -300,7 +311,8 @@ export function useChat(opts: UseChatOptions = {}) {
     // 与 invoke-freeze 口径一致:排队 invoke 的实际作用域 = 启动那一刻的实时焦点,展示与真实作用域对齐)
     const nextContent = queuedTasks.value.shift()
     if (nextContent !== undefined) {
-      addMessage('user', nextContent, opts.getFocuses?.())
+      const nextPayload = queuedPayloads.shift()
+      addMessage('user', nextContent, opts.getFocuses?.(), nextPayload?.images, nextPayload?.quote)
       state.loading = true
       state.error = null
       currentController = new AbortController()
@@ -311,6 +323,7 @@ export function useChat(opts: UseChatOptions = {}) {
   /** 撤销排队中的任务(未执行,从排队区移除;已执行的在 messages 里,不在此) */
   function removeQueuedTask(idx: number) {
     queuedTasks.value.splice(idx, 1)
+    queuedPayloads.splice(idx, 1)
   }
 
   /**
@@ -318,14 +331,17 @@ export function useChat(opts: UseChatOptions = {}) {
    * 每次新建 AbortController;stop() 可中止,abort 不计入 error。
    * images(image-input-vision):user 消息附带图片(压缩后 AgentImage);多模态校验/vfs 入库在 core.stream 收口。
    * quote(page-quote 划词引用):user 消息附带引用(消息侧字段,持久化 + toLC 前缀注入)。
-   * 排队路径(loading 中再发)不携图/引用:排队任务是纯文本队列,带图带引用消息等生成完再发(引用 chip 不消费)。
+   * 排队路径(loading 中再发):图片与引用随队保留(fix-common-path-failures 4.1),轮到它时完整发出;
+   * 修改排队项只回填文本(QueuedBar 的 editQueued),附件仍随原排队项保留。
    */
   async function sendMessage(content: string, focuses?: Focus[], images?: AgentImage[], quote?: MessageQuote) {
     if (!content.trim() && !images?.length) return
     // 生成中(loading):入排队区(不先进 messages,避免多条排队时打乱"最后 user"定位);生成完 finishRound 依次自动执行。
     // 修 bug:旧版 loading 时直接 return 不发,但 ChatDialog 已清空 inputText → 输入内容丢失 + 无反馈。排队区可撤销/修改
     if (state.loading) {
-      queuedTasks.value.push(content.trim())
+      // 纯图(无文字)入队取纯图占位文本(同非排队路径的 addMessage),不入队空串 → 不会发出空 user 消息
+      queuedTasks.value.push(content.trim() || (images?.length ? IMAGE_ONLY_PLACEHOLDER : ''))
+      queuedPayloads.push({ ...(images?.length ? { images: [...images] } : {}), ...(quote ? { quote } : {}) })
       return
     }
     addMessage('user', content.trim() || IMAGE_ONLY_PLACEHOLDER, focuses, images, quote)
@@ -403,6 +419,7 @@ export function useChat(opts: UseChatOptions = {}) {
   function stop() {
     if (queuedTasks.value.length) onQueuedCleared?.([...queuedTasks.value])
     queuedTasks.value = []
+    queuedPayloads.length = 0
     currentController?.abort()
   }
 
@@ -411,6 +428,7 @@ export function useChat(opts: UseChatOptions = {}) {
    *  不清 messages(switchSession 由 snapshot 恢复新会话;onClear 由 clearMessages 清)。 */
   function reset() {
     queuedTasks.value = []
+    queuedPayloads.length = 0
     currentController?.abort()
     currentController = null
     state.loading = false
@@ -447,7 +465,11 @@ export function useChat(opts: UseChatOptions = {}) {
     await sendMessage(content, focuses, images, quote)
   }
 
-  return { state, scrollContainer, pendingApproval, queuedTasks, sendMessage, removeQueuedTask, clearMessages, stop, reset, retry, regenerate, editAndResend, resolveApproval, onScroll, onWheel }
+  const api = { state, scrollContainer, pendingApproval, queuedTasks, sendMessage, removeQueuedTask, clearMessages, stop, reset, retry, regenerate, editAndResend, resolveApproval, onScroll, onWheel }
+  // 内部通道(不进公共类型;chatContext 的「编辑排队项」用它取回附件,fix-common-path-failures 评审 P3-1):
+  // 第 idx 个排队项随行的图片 / 引用。只读,移除仍走 removeQueuedTask(两者同步维护)
+  ;(api as unknown as Record<string, unknown>).__pgQueuedPayload = (idx: number) => queuedPayloads[idx]
+  return api
 }
 
 /** useChat 返回类型别名(E1 API 面收口:供 types/ 对齐导出;结构 = 上述 return 对象) */

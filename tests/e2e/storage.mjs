@@ -635,6 +635,85 @@ export async function run() {
       assert(back === 'S1' && sdk.messages.some((m) => m.content === '原始问题') && sdk.messages.some((m) => m.content === '旧回答'),
         '✓ 存储就绪后 switchSession:正常加载 S1 的原对话', JSON.stringify(sdk.messages.map((m) => m.content)))
       sdk.unmount()
+
+      // ===== fix-common-path-failures 3.2:用户 skill 存储等就绪(默认 indexed 后端异步 open) =====
+      {
+        const skillMem = new Map()
+        const idbSk = installIdb(skillMem)
+        idbSk.hang()
+        const { createSkillStore } = await import('../../dist/page-agent-sdk.js')
+        const sk = createSkillStore({ id: 'e2e-skill-ns' })
+        let listed = null
+        let listErr = null
+        const listP = sk.list().then((l) => { listed = l }, (e) => { listErr = e })
+        const putP = sk.put({ name: 'k1', description: 'd1', content: 'CONTENT-1' }) // 就绪前写:等就绪,不抛
+        await sleep(15)
+        assert(listed === null && listErr === null, '✓ 3.2 就绪前后端调用挂起等就绪(修前 backend undefined → list() 抛 TypeError,被上层吞掉)')
+        idbSk.release()
+        await listP
+        await putP
+        assert(Array.isArray(listed), '✓ 3.2 就绪后 list() 正常返回')
+        const all = await sk.list()
+        assert(all.length === 1 && all[0].content === 'CONTENT-1', `✓ 3.2 就绪前排队的 put() 就绪后落盘(实际 ${JSON.stringify(all)})`)
+        // 应用层:挂载时存储未就绪 → mount 等就绪后恢复上一会话创建的用户 skill
+        const skillCaps = { ...MIN_CAPS, skills: true }
+        const sdkA = createChatSdk({ ui: false, id: 'e2e-skill-persist', storage: false, llm: stubModel({ text: 'x' }), autoTitle: false, capabilities: skillCaps, skillStorage: { id: 'e2e-skill-app' } })
+        await sdkA.mount()
+        sdkA.addSkill({ name: 'persist-skill', description: '持久化', getContent: () => 'PERSIST' })
+        await sleep(100)
+        sdkA.unmount()
+        idbSk.hang()
+        const sdkB = createChatSdk({ ui: false, id: 'e2e-skill-persist', storage: false, llm: stubModel({ text: 'x' }), autoTitle: false, capabilities: skillCaps, skillStorage: { id: 'e2e-skill-app' } })
+        const mountP = sdkB.mount()
+        await sleep(20)
+        assert(sdkB.listUserSkills().length === 0, '✓ 3.2 前置:就绪前尚未恢复 skill 列表(mount 在等就绪)')
+        idbSk.release()
+        await mountP
+        assert(sdkB.listUserSkills().includes('persist-skill'), `✓ 3.2 刷新后(新实例)用户 skill 恢复(修前 list() 抛错被吞 → 空;实际 ${JSON.stringify(sdkB.listUserSkills())})`)
+        sdkB.unmount()
+
+        // ===== fix-common-path-failures 评审 P2-5:挂载尚未完成(恢复进行中)时 addSkill,恢复后不得被持久化列表整体覆盖 =====
+        {
+          // 慢速假 IDB:游标每步 8ms(宏任务),让 addSkill 能插在 scan 进行中
+          const slowStore = new Map()
+          const skillKey = (id, name) => `v:1::skill-store::chat-sdk::${id}::${name}`
+          slowStore.set(skillKey('agent::e2e-skill-race', 'old-skill'), { name: 'old-skill', description: 'd', content: 'OLD' })
+          const makeDb = (store) => ({
+            objectStoreNames: { contains: (n) => n === 'kv' }, createObjectStore() {}, close() {}, onversionchange: null,
+            transaction: () => {
+              const t = { oncomplete: null, onerror: null, onabort: null }
+              t.objectStore = () => ({
+                get(key) { const r = new FakeRequest(); queueMicrotask(() => { r.result = store.get(key); r.onsuccess?.() }); return r },
+                put(value, key) { store.set(key, value); queueMicrotask(() => t.oncomplete?.()); return new FakeRequest() },
+                delete(key) { store.delete(key); queueMicrotask(() => t.oncomplete?.()); return new FakeRequest() },
+                openCursor(range) {
+                  const cur = new FakeRequest()
+                  const keys = [...store.keys()].filter((k) => k >= range.lower && k <= range.upper).sort()
+                  let i = -1
+                  const step = () => { i++; setTimeout(() => { if (i < keys.length) { const k = keys[i]; cur.result = { key: k, value: store.get(k), continue: step }; cur.onsuccess?.() } else { cur.result = undefined; cur.onsuccess?.(); t.oncomplete?.() } }, 8) }
+                  step()
+                  return cur
+                },
+              })
+              return t
+            },
+          })
+          const savedIdb = globalThis.indexedDB
+          globalThis.indexedDB = { open() { const req = new FakeRequest(); queueMicrotask(() => { req.result = makeDb(slowStore); req.onupgradeneeded?.(); req.onsuccess?.() }); return req } }
+          const sdkC = createChatSdk({ ui: false, id: 'e2e-skill-race', storage: false, llm: stubModel({ text: 'x' }), autoTitle: false, capabilities: skillCaps })
+          const mountC = sdkC.mount()
+          await sleep(12)   // 恢复用的 scan 进行中
+          sdkC.addSkill({ name: 'fresh-skill', description: 'd', getContent: () => 'FRESH' })
+          await mountC
+          await sleep(60)
+          const namesC = sdkC.listUserSkills()
+          assert(namesC.includes('old-skill') && namesC.includes('fresh-skill'), `✓ P2-5 挂载期间 addSkill 的 skill 在恢复后仍在(合并而非整体替换;实际 ${JSON.stringify(namesC)})`)
+          assert(sdkC.getUserSkill('fresh-skill')?.content === 'FRESH', '✓ P2-5 挂载期间新增 skill 的内容完整')
+          assert(slowStore.has(skillKey('agent::e2e-skill-race', 'fresh-skill')), '✓ P2-5 新增 skill 已落盘')
+          sdkC.unmount()
+          if (savedIdb === undefined) delete globalThis.indexedDB; else globalThis.indexedDB = savedIdb
+        }
+      }
     } finally {
       if (!hadIdb) { delete globalThis.indexedDB; delete globalThis.IDBKeyRange }
     }

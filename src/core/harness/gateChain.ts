@@ -128,11 +128,18 @@ export function runFinishGates(i: RunFinishGatesInput): GateOutcome {
   const content = i.finalContent
   if (garbled) return null  // 乱码文本:门禁全跳(原文都不可信,回灌无意义)
 
-  // 最近一条 user 消息(问句豁免判定对象;后层 zero_tool/status_query 复用 —— 回灌也是 human,天然取最新指令)
+  // 最近一条 user 消息(问句豁免判定对象;后层 zero_tool/status_query 复用)。
+  // 门禁自身的回灌也是 human,天然取最新指令;但 SDK 的**格式自纠**回灌(标 additional_kwargs.__pgSdkFeedback:
+  // 「你刚才的工具调用参数不是合法 JSON,请重新发起」之类)不是用户指令 —— 跳过它,回落到真实用户消息
+  // (fix-common-path-failures 评审 P2-2:修前问句场景里自纠成功后,回灌文案被判成操作祈使 → 零工具门禁误触发 ×2
+  //  + 假 ZERO_TOOL_GATE_EXHAUSTED,多烧 2 次模型调用)
   let lastHumanContent = ''
   for (let mi = i.messages.length - 1; mi >= 0; mi--) {
     const m = i.messages[mi]
-    if (m._getType?.() === 'human') { lastHumanContent = String(m.content ?? ''); break }
+    if (m._getType?.() !== 'human') continue
+    if ((m as { additional_kwargs?: { __pgSdkFeedback?: unknown } }).additional_kwargs?.__pgSdkFeedback) continue
+    lastHumanContent = String(m.content ?? '')
+    break
   }
 
   // 1. transitional:过程性收口(rounds>0 短文本过渡表态)/ 第 0 轮行动叙述(长文幻觉叙述)

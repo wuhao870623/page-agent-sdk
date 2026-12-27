@@ -56,10 +56,14 @@ function submit() {
   if (editingName.value === null && userSkills.value.includes(n)) {
     error.value = `${props.messages.skillDupWarnPrefix}${n}${props.messages.skillDupWarnSuffix}`
   }
+  // 提交时取内容快照(fix-common-path-failures 4.2):修前 getContent 是 `() => content.value`(表单草稿 ref
+  // 的活引用),紧接着 resetForm() 清空 content.value → 内存态里该 skill 的 getContent() 恒返 ''(当轮 load_skill
+  // 读到空内容),之后在表单里打的新草稿还会串进已保存的 skill。快照与持久化层(toPersistedSkill 急切读)一致
+  const savedContent = content.value
   props.onAddSkill?.({
     name: n,
     description: description.value.trim(),
-    getContent: () => content.value,
+    getContent: () => savedContent,
   })
   // 清空表单 + 刷新列表 + 退出编辑模式
   resetForm()

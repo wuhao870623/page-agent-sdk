@@ -265,6 +265,44 @@ export async function run(ctx: { assert: (cond: boolean, msg: string) => void })
     assert(r10.startsWith('ERROR') && r10.includes('快照超限') && r10.includes('缩小 selector'), '✓ 快照超 256KB → 拒 + 引导缩小范围')
     big.remove()
 
+    // ---- fix-common-path-failures 3.3(#6):批内第二条失败 → 已应用部分入栈可回滚 + 回执说实话 + onEdit 留痕 ----
+    {
+      const t3 = makeTree()
+      const doc3 = makeDoc(t3.body)
+      const edits: Array<{ ops: string[]; applied: number; dryRun: boolean }> = []
+      const [de3, dr3] = createDomEditTools({ getDocument: () => doc3 as never, onEdit: (i) => edits.push(i) })
+      // 变体 1:第一条 insert 出一个 .target 副本(probe 阶段 .target 唯一,insert 后不唯一)→ 第二条 set_text 在 apply 时失败
+      const r1 = String(await de3.invoke({ patches: [
+        { op: 'insert', anchor: '#intro', position: 'after', tag: 'p', attrs: { class: 'target' }, text: 'dup' } as never,
+        { op: 'set_text', selector: '.target', text: 'x' } as never,
+      ] }, {}))
+      assert(r1.startsWith('ERROR: patches[1] 应用失败') && r1.includes('前 1 条已生效并已入快照') && r1.includes('dom_restore'), '✓ 3.3 批内第二条失败 → 回执如实:前 1 条已生效并已入快照,可回滚')
+      assert(doc3.querySelectorAll('.target').length === 2, '✓ 3.3 前置:第一条 insert 确实生效(.target ×2)')
+      assert(edits.length === 1 && edits[0].applied === 1 && edits[0].dryRun === false, '✓ 3.3 批内失败但有改动落地 → onEdit 留痕(applied=1;修前整段跳过)')
+      const back = String(await dr3.invoke({}, {}))
+      assert(back.includes('已回滚') && doc3.querySelectorAll('.target').length === 1 && (doc3.querySelector('.target') as MiniEl).text === 'Q/K/V 三元组', '✓ 3.3 dom_restore → 回到本批之前(修前:本批未入栈,回滚的是上一批/栈空 → 残留 2 个 .target)')
+      // 变体 2:第二条 remove 的快照根(body,含 300KB 子树)超限 → apply 时失败
+      const big = new MiniEl('p', { class: 'big' })
+      big.text = 'x'.repeat(300 * 1024)
+      t3.body.appendChild(big)
+      const r2 = String(await de3.invoke({ patches: [
+        { op: 'set_text', selector: '#intro', text: 'CHANGED' } as never,
+        { op: 'remove', selector: '.big' } as never,
+      ] }, {}))
+      assert(r2.startsWith('ERROR: patches[1] 应用失败') && r2.includes('前 1 条已生效并已入快照'), '✓ 3.3 第二条快照超限失败 → 回执如实(前 1 条已入快照)')
+      assert((doc3.querySelector('#intro') as MiniEl).text === 'CHANGED', '✓ 3.3 前置:第一条 set_text 生效')
+      const back2 = String(await dr3.invoke({}, {}))
+      assert(back2.includes('已回滚') && (doc3.querySelector('#intro') as MiniEl).text === '注意力机制简介', '✓ 3.3 dom_restore 回到本批之前(#intro 文本还原)')
+      // 第一条就失败 → 明确「页面无改动」,不入栈、不触发 onEdit
+      const editsBefore = edits.length
+      const r3 = String(await de3.invoke({ patches: [
+        { op: 'remove', selector: '.big' } as never,
+        { op: 'set_text', selector: '.target', text: 'y' } as never,
+      ] }, {}))
+      assert(r3.startsWith('ERROR: patches[0] 应用失败') && r3.includes('页面无改动'), '✓ 3.3 第一条就失败 → 回执如实「页面无改动」(不再误称可回滚本批)')
+      assert(edits.length === editsBefore, '✓ 3.3 第一条失败无改动 → 不触发 onEdit')
+    }
+
     // restore 栈耗尽(此前各段遗留批也一并清空,最终必达「无可用快照」)
     let r11 = ''
     for (let i = 0; i < 6; i++) {

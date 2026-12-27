@@ -12,10 +12,22 @@ const emit = defineEmits<{ (e: 'close'): void }>()
 
 /** 打开期间锁定 body 滚动(保存原值,关闭/卸载还原) */
 let prevOverflow = ''
+/** 是否加过锁(fix-common-path-failures 4.3):还原与否看这个标志,不看原值是否为空 —— 修前判断
+ *  `prevOverflow !== ''`:宿主 body 无内联 overflow(绝大多数页面的常态)时 prevOverflow 记成 '' →
+ *  关闭/卸载永远不还原,看过一次大图后宿主页永久 overflow:hidden 不能再滚动 */
+let locked = false
 const lockScroll = (on: boolean): void => {
   if (typeof document === 'undefined') return
-  if (on) { prevOverflow = document.body.style.overflow; document.body.style.overflow = 'hidden' }
-  else if (prevOverflow !== '') { document.body.style.overflow = prevOverflow; prevOverflow = '' }
+  if (on) {
+    // 已加过锁(src 切换等重复置真)不重记原值 —— 否则会把自己设的 'hidden' 当宿主原值存下来
+    if (!locked) { prevOverflow = document.body.style.overflow; locked = true }
+    document.body.style.overflow = 'hidden'
+    return
+  }
+  if (!locked) return
+  document.body.style.overflow = prevOverflow
+  prevOverflow = ''
+  locked = false
 }
 watch(() => props.src, (v) => lockScroll(!!v), { immediate: true })
 onBeforeUnmount(() => lockScroll(false))

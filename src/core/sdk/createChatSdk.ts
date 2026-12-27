@@ -56,7 +56,7 @@ import { createDelegateNudgeMiddleware } from '../harness/delegateNudge'
 import { createBaselineGuardMiddleware } from './baselineGuard'
 import { buildDiagnosticsReport, stringifyDiagnosticsReport, type DiagnosticsDataSummary } from './diagnostics'
 import { createHtmlSubagent } from './htmlSubagent'
-import { isChatModel, resolveLlm, flagInstanceInnerRetries } from './llmResolver'
+import { isChatModel, resolveLlm, flagInstanceInnerRetries, ensureAnthropicShaping } from './llmResolver'
 import { constructLlmFromConfig, constructOpenLlmSync } from '../llm/constructLlm'
 import { createConflictManager } from './conflictManager'
 import { resolveStorage, resolveDialogConfig } from './optionsResolver'
@@ -1352,13 +1352,28 @@ function buildCore(options: ChatSdkOptions, agentId: string, hostWatchState?: { 
     }
     core.infoTick.value++
   }
-  /** 从 SkillStore 加载用户 skill 到内存 + controller(挂载时调) */
+  /** 从 SkillStore 加载用户 skill 到内存 + controller(挂载时调)。
+   *  就绪等待有 5s 上限(与会话存储 ready 的 race 同口径,fix-common-path-failures 3.2):skillStore.list()
+   *  现在会等后端就绪;IDB open 被其他标签页锁住时不能让 initDone/mount 永挂 —— 超时跳过本次恢复并留痕。 */
   const loadUserSkillsFromStore = async () => {
     if (!skillStore) return
+    let timer: ReturnType<typeof setTimeout> | undefined
     try {
-      const persisted = await skillStore.list()
+      const persisted = await Promise.race([
+        skillStore.list(),
+        new Promise<null>((r) => { timer = setTimeout(() => r(null), 5000) }),
+      ])
+      if (persisted === null) {
+        console.warn('[page-agent-sdk][skill] 用户 skill 存储 5s 未就绪(可能被其他标签页锁住),跳过本次恢复;存储就绪后下次挂载会恢复')
+        return
+      }
       if (persisted.length) {
-        userSkills = persisted.map(toSkillSpec)
+        // 合并而非整体替换(fix-common-path-failures 评审 P2-5):list() 现在等就绪,mount 尚未完成时集成方
+        // 调 addSkill 加进来的 skill 已在内存里 —— 整体替换会让它本会话消失(已落盘,刷新才回来)。
+        // 同名以内存为准(刚编辑过的更新),其余从持久化补进来
+        const loaded = persisted.map(toSkillSpec)
+        const notInMemory = loaded.filter((p) => !userSkills.some((u) => u.name === p.name))
+        userSkills = [...notInMemory, ...userSkills]
         const ctrl = skillsMw ? skillsMw.controller : null
         if (ctrl) {
           const initial = (options.skills || []).filter((s) => !userSkills.some((u) => u.name === s.name))
@@ -1368,6 +1383,8 @@ function buildCore(options: ChatSdkOptions, agentId: string, hostWatchState?: { 
       }
     } catch {
       /* skillStore 读取失败静默(降级内存,当前会话仍可用) */
+    } finally {
+      if (timer) clearTimeout(timer)
     }
   }
   // harden-context-resilience:summarization 提取为变量(setLlm 后 onLlmChange 经 setContextWindow 回灌新 contextWindow)
@@ -1931,7 +1948,8 @@ function buildCore(options: ChatSdkOptions, agentId: string, hostWatchState?: { 
     setLlm(llmOpt: BaseChatModel | LLMConfig): void {
       let newLlm: BaseChatModel
       if (isChatModel(llmOpt)) {
-        newLlm = llmOpt as BaseChatModel
+        // fix-common-path-failures 1.2:实例路径同样过 Anthropic 消息整形(修前只有配置构造路径打补丁)
+        newLlm = ensureAnthropicShaping(llmOpt as BaseChatModel) as BaseChatModel
       } else {
         const cfg = llmOpt as LLMConfig
         if ((cfg.provider ?? 'openai') === 'anthropic') {
@@ -2396,6 +2414,9 @@ function buildCore(options: ChatSdkOptions, agentId: string, hostWatchState?: { 
       reason: 'max_memory_rounds',
     })
     messages.splice(r.deleteFrom, r.deleteCount, summary)
+    // fix-common-path-failures 2.2:头部裁掉 older 轮后摘要缓存覆盖计数同步下调(否则 trim 后轮数重排,
+    // 旧 LLM 摘要被当成仍全覆盖 → 新滚入 older 的轮次既不在摘要里也不在近窗里)
+    summarizationMw?.notifyHistoryTrimmed(r.older.length)
     gcVfsOrphans() // 删 older 后扫剩余引用,回收不可达的 large_results(被剩余轮引用的留)
     // recall-and-trim-llm 方向2:trim 异步 LLM 增强 —— 同步模板占位已 splice+落盘,异步用 LLM 重摘要 older 替换(照 titleLlmInvoke fire-and-forget 模式)。
     // 配置门:enableLLMSummary 默认 true(conservative 显式 false 不触发);优雅降级(LLM 失败/无 invoke 保留模板);竞态守卫(summaryMsg 未被新一轮 trim/clearSession 移除才替换)
@@ -2501,7 +2522,8 @@ function buildCore(options: ChatSdkOptions, agentId: string, hostWatchState?: { 
       })
     }
     // 主 LLM:实例直传;LLMConfig 经 constructLlmFromConfig(provider 分支,Anthropic 动态 import)构造实例注入
-    const mainLlm = isChatModel(options.llm) ? options.llm : await constructLlmFromConfig(options.llm as LLMConfig)
+    // 实例路径过 ensureAnthropicShaping(fix-common-path-failures 1.2;配置路径已在 constructLlmFromConfig 内打)
+    const mainLlm = isChatModel(options.llm) ? (ensureAnthropicShaping(options.llm) as BaseChatModel) : await constructLlmFromConfig(options.llm as LLMConfig)
     // B3(retry-visibility 边界,2026-09-09):预构造实例内层重试 >0 → warn + observable(SDK 构造路径内层恒 0 不触发)
     flagInstanceInnerRetries(mainLlm, { emit })
     core.agent = createAgent({

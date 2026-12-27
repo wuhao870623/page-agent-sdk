@@ -111,7 +111,7 @@ test.describe('对话框图标自定义(dialog.icons)', () => {
   })
 
   test('HTML 图标净化:onerror 事件属性剥除,不执行脚本', async ({ page }) => {
-    await page.goto('/examples/minimal-demo/')
+    await page.goto('/examples/minimal-demo/?xss=1')   // 带 onerror 的图标夹具只在 ?xss=1 时装配
     await page.waitForSelector('.chat-dialog')
     // 首轮延迟 1.2s 制造 loading 窗口;loading 中回车发第二条 → 入排队区(queued 图标 = 带 onerror 的 img 净化 fixture)。
     // 注:loading 中发送键已变 stop,二次派发必须用 Enter(queue.spec 同款范式)

@@ -97,22 +97,46 @@ export function useContextManager(opts: Partial<ContextManagerOptions> = {}) {
   // reset 后 llmCache=null,单调守卫恒过,在飞 .then 落缓存复活泄漏);
   // in-flight 防重入按 epoch 隔离(旧代在飞不阻塞新会话 fire —— 伴生缺陷:B 自身后台摘要被 llmInFlight 吞)。
   // llmInFlight 状态不手工清(交 .finally 按 flight 所有权自然回落,手工清会双重 fire)。
-  let llmCache: { coveredCount: number; text: string } | null = null
+  let llmCache: { coveredCount: number; text: string; keys?: string[] } | null = null
   let llmEpoch = 0
+  // 头部裁剪代数(fix-common-path-failures 2.2):后台摘要是异步的 —— 启动于裁剪之前、却在裁剪之后才返回的摘要,
+  // 基于的是裁剪前的轮次布局(coveredCount 按旧编号)。此时 llmCache 还是 null,notifyHistoryTrimmed 无从下调;
+  // 若照常落缓存,下次压缩会把它当成仍全覆盖 → 新滚入的轮次既不在摘要也不在近窗(与 #42 同形态,窗口更窄)。
+  // 摘要请求记下发起时的代数,返回时代数已变 → 丢弃,下次压缩重新发起。
+  let trimGen = 0
   let inFlightEpoch = -1 // 进行中后台摘要所属 epoch(-1 = 无在飞;仅同 epoch 防重入)
   let flightId = 0       // 在飞所有权:.finally 只由最新 flight 回落(旧代孤儿化后不误清新代在飞态)
 
   /** 后台 LLM 摘要:完成时按 epoch + coveredCount 单调守卫更新缓存;失败不更新(下次触发重试) */
-  function fireBackgroundLlmSummary(n: number, idxText: string): void {
+  /** 轮次身份签名(fix-common-path-failures 评审 P2-3):用户消息 + 各条助手回复的开头 120 字符。缓存记下它
+   *  覆盖的每一轮的签名,compress 时与当前 older 逐位比对 —— 历史被重排的路径不止头部裁剪一条(编辑消息重跑、
+   *  宿主直接改 sdk.messages),任何一条让已摘要的轮次变了,旧摘要描述的就是不存在的时间线,复用等于捏造历史 */
+  const roundKey = (r: Round): string =>
+    `${String(r.userMsg?.content ?? '').slice(0, 120)}\u0000${r.assistantMsgs.map((m) => String(m.content ?? '').slice(0, 120)).join('\u0001')}`
+
+  /** 缓存对「仍存在于 older 里的那些被覆盖轮次」逐位吻合才可用;有一位对不上即丢弃缓存(返回 false) */
+  function cacheCovers(older: Round[]): boolean {
+    if (!llmCache) return false
+    const keys = llmCache.keys
+    if (!keys || !keys.length) return true // 无签名的缓存(防御):保持既有计数口径
+    const upto = Math.min(llmCache.coveredCount, keys.length, older.length)
+    for (let i = 0; i < upto; i++) {
+      if (keys[i] !== roundKey(older[i])) { llmCache = null; return false }
+    }
+    return true
+  }
+
+  function fireBackgroundLlmSummary(n: number, idxText: string, older: Round[]): void {
     if (!config.llmInvoke) return
     if (inFlightEpoch === llmEpoch) return // 同 epoch 防重入(重试/双触发);跨 epoch 旧代在飞已被孤儿化,不阻塞新会话 fire
     const epoch = llmEpoch
+    const gen = trimGen
     const id = ++flightId
     inFlightEpoch = epoch
     void config.llmInvoke(idxText)
       .then((t) => {
-        if (epoch === llmEpoch && typeof t === 'string' && t && (!llmCache || llmCache.coveredCount <= n)) {
-          llmCache = { coveredCount: n, text: t }
+        if (epoch === llmEpoch && gen === trimGen && typeof t === 'string' && t && (!llmCache || llmCache.coveredCount <= n)) {
+          llmCache = { coveredCount: n, text: t, keys: older.slice(0, n).map(roundKey) }
         }
       })
       .catch(() => { /* 保留索引模板;下次压缩触发时重试 */ })
@@ -124,6 +148,21 @@ export function useContextManager(opts: Partial<ContextManagerOptions> = {}) {
   function reset(): void {
     llmEpoch++
     llmCache = null
+  }
+
+  /**
+   * 内存历史头部被裁掉 removedRounds 轮(fix-common-path-failures 2.2 / D5):摘要缓存的覆盖计数同步下调。
+   * 修前缓存只记「覆盖了多少轮」:trim 从头部删轮后轮数重排,旧摘要被当成仍全覆盖 → 新滚入 older 的轮次
+   * 既不在摘要里也不在近窗里(整轮内容丢失)。缓存覆盖的恒是前缀,头部删 k 轮后还剩 coveredCount - k 轮
+   * 仍被覆盖;减到 ≤0 即缓存全部作废(丢弃,下次压缩重新走索引模板 + 后台摘要)。由 createChatSdk
+   * trimMemoryMessages 在 splice 成功后调用(summarization 控制面透传)。
+   */
+  function notifyHistoryTrimmed(removedRounds: number): void {
+    if (removedRounds <= 0) return
+    trimGen++ // 在飞的后台摘要作废(见 trimGen 声明)
+    if (!llmCache) return
+    const left = llmCache.coveredCount - removedRounds
+    llmCache = left > 0 ? { coveredCount: left, text: llmCache.text, keys: llmCache.keys?.slice(removedRounds) } : null
   }
 
   /**
@@ -221,6 +260,7 @@ export function useContextManager(opts: Partial<ContextManagerOptions> = {}) {
       // 原实现同步 await llmInvoke(≤summaryTimeoutMs 15s)阻塞首轮模型调用,恰在大 JSON 长流程(>0.5×window)场景触发
       const idxText = indexSummarize(older, preserveArg)
       const n = older.length
+      cacheCovers(older) // 历史被重排且对不上签名 → 缓存已丢弃,按首次触发处理
       if (llmCache && llmCache.coveredCount >= n) {
         // 全覆盖缓存(窗口回缩/同参重压等罕见情形):直接用 LLM 摘要
         summaryText = llmCache.text
@@ -229,12 +269,12 @@ export function useContextManager(opts: Partial<ContextManagerOptions> = {}) {
         // 前缀缓存:LLM 摘要覆盖前 coveredCount 轮 + 新增尾部用索引增量(indexSummarize 用绝对轮号,slice 不错位)
         summaryText = llmCache.text + '\n' + indexSummarize(older.slice(llmCache.coveredCount), preserveArg)
         strategy = strategyPrefix + 'llm_summary(prefix)+index_tail'
-        fireBackgroundLlmSummary(n, idxText)
+        fireBackgroundLlmSummary(n, idxText, older)
       } else {
         // 首次触发:纯索引模板零阻塞,后台 LLM 完成后下次压缩起前缀命中
         summaryText = idxText
         strategy = strategyPrefix + 'index_summary(llm_background)'
-        fireBackgroundLlmSummary(n, idxText)
+        fireBackgroundLlmSummary(n, idxText, older)
       }
     } else {
       summaryText = indexSummarize(older, preserveArg)
@@ -324,7 +364,7 @@ export function useContextManager(opts: Partial<ContextManagerOptions> = {}) {
     }
   }
 
-  return { compress, config, reset }
+  return { compress, config, reset, notifyHistoryTrimmed }
 }
 
 

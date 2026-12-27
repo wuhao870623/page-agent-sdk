@@ -161,6 +161,58 @@ export function estimateTokensMany(texts: string[]): number {
 }
 
 /**
+ * 每张图片的默认视觉 token 成本(fix-common-path-failures 1.3 / D3;无尺寸信息时)。
+ * 量级 = 评审实测的视觉开销(~1~2K):一张 500KB 图片的 base64 若按字符估会算成 ~12.5 万 token,
+ * 128K 视觉模型上每轮都会把较长的工具结果截成预览。只用于上下文预算,不进计费。
+ */
+export const DEFAULT_IMAGE_TOKENS = 1600
+/** 有尺寸时的面积折算档位夹逼(≈ (w*h)/750 = Anthropic 口径;极端尺寸不放大预算破坏) */
+const IMAGE_TOKENS_MIN = 85
+const IMAGE_TOKENS_MAX = 6000
+
+/** LangChain content part 是否图片段(OpenAI image_url / Anthropic image / 标准 input_image) */
+function isImagePart(part: unknown): boolean {
+  if (!part || typeof part !== 'object') return false
+  const t = (part as { type?: unknown }).type
+  return t === 'image_url' || t === 'image' || t === 'input_image'
+}
+
+/** 图片段成本:声明了尺寸按面积档位,否则取默认值(只认数字,不解析 data URI 头) */
+function imagePartTokens(part: unknown): number {
+  const p = part as Record<string, any>
+  const w = Number(p.width ?? p.image_url?.width ?? p.source?.width)
+  const h = Number(p.height ?? p.image_url?.height ?? p.source?.height)
+  if (Number.isFinite(w) && Number.isFinite(h) && w > 0 && h > 0) {
+    return Math.min(IMAGE_TOKENS_MAX, Math.max(IMAGE_TOKENS_MIN, Math.round((w * h) / 750)))
+  }
+  return DEFAULT_IMAGE_TOKENS
+}
+
+/**
+ * 消息内容占用估算(fix-common-path-failures 1.3):字符串按字符算(同 estimateTokens);
+ * 数组型内容(LangChain content parts)里有图片段时 —— 文本段按字符、图片段按固定视觉成本
+ * (DEFAULT_IMAGE_TOKENS / 尺寸档位),不再把 base64 当文本;没有图片段的数组与其它值走旧口径
+ * (JSON 序列化后按字符),纯文本历史的估算与修前逐一相同。
+ */
+export function estimateContentTokens(content: unknown): number {
+  if (typeof content === 'string') return estimateTokens(content)
+  if (!Array.isArray(content)) {
+    if (content == null) return 0
+    return estimateTokens(JSON.stringify(content) ?? '')
+  }
+  if (!content.some(isImagePart)) return estimateTokens(JSON.stringify(content) ?? '')
+  let total = 0
+  for (const part of content) {
+    if (isImagePart(part)) { total += imagePartTokens(part); continue }
+    if (typeof part === 'string') { total += estimateTokens(part); continue }
+    const text = part && typeof part === 'object' ? (part as { text?: unknown }).text : undefined
+    if (typeof text === 'string') { total += estimateTokens(text); continue }
+    total += estimateTokens(JSON.stringify(part) ?? '')
+  }
+  return total
+}
+
+/**
  * 大结果外存阈值(字符数):按上下文 1% 推导(token→字符 ×3.5),clamp [2000, 20000]。
  * - 1M 上下文 → 20000(上限,避免单工具结果占太多)
  * - 128K → ~4480

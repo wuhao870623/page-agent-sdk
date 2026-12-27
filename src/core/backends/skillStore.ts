@@ -114,7 +114,11 @@ export function createSkillStore(config: SkillStoreConfig = {}): SkillStore {
 
   return {
     ready,
+    // 后端的读/写/删都先等就绪(fix-common-path-failures 3.2):默认 indexed 后端异步初始化,修前
+    // `backend` 在 IIFE 落定前是 undefined → 构造后立即调用 list() 抛 TypeError,上层吞掉 → 刷新后
+    // 用户 skill 静默不恢复;挂载后立即 addSkill 同样丢写。就绪后 backend 一定有值(失败已降级内存)。
     async list(): Promise<PersistedSkill[]> {
+      await ready
       const out: PersistedSkill[] = []
       await backend.scan(storePrefix(dbName, storeId), (_k, v) => {
         out.push(v as PersistedSkill)
@@ -122,9 +126,11 @@ export function createSkillStore(config: SkillStoreConfig = {}): SkillStore {
       return out
     },
     async get(name): Promise<PersistedSkill | undefined> {
+      await ready
       return (await backend.get(skillKey(dbName, storeId, name))) as PersistedSkill | undefined
     },
     async put(skill): Promise<void> {
+      await ready
       try {
         await backend.set(skillKey(dbName, storeId, skill.name), skill)
       } catch (err) {
@@ -135,6 +141,7 @@ export function createSkillStore(config: SkillStoreConfig = {}): SkillStore {
       }
     },
     async remove(name): Promise<boolean> {
+      await ready
       const key = skillKey(dbName, storeId, name)
       const existed = (await backend.get(key)) != null
       if (!existed) return false
@@ -142,6 +149,7 @@ export function createSkillStore(config: SkillStoreConfig = {}): SkillStore {
       return true
     },
     async clear(): Promise<void> {
+      await ready
       await backend.clearPrefix(storePrefix(dbName, storeId))
     },
     dispose(): void {

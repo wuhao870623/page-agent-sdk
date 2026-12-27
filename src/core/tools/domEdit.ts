@@ -267,7 +267,23 @@ export function createDomEditTools(deps: { getDocument?: () => Document | null |
       const snips: Array<{ id: string; html: string }> = []
       for (let i = 0; i < patches.length; i++) {
         const err = applyPatch(doc, patches[i], snips)
-        if (err) return `ERROR: patches[${i}] 应用失败:${err}\n本条未应用;此前的操作已生效,可用 dom_restore 回滚到本批之前。`
+        if (err) {
+          // fix-common-path-failures 3.3(D7):批内失败时前序已应用的操作不得丢快照 —— 修前直接 return,
+          // snips 被丢弃、批不入栈、onEdit 也不触发:回执说「可用 dom_restore 回滚到本批之前」,实际撤销的
+          // 是上一批(或栈空)。现在:有改动落地就把已应用部分入栈(dom_restore 才能回到本批之前),回执
+          // 如实说前几条已生效并已入快照;有改动同样过 onEdit(页面读失效 + debugLogs 留痕)。
+          if (i > 0) {
+            if (snips.length) {
+              batches.push({ snips, ops })
+              if (batches.length > MAX_SNAPSHOT_BATCHES) batches.shift()
+            }
+            deps.onEdit?.({ ops, applied: i, dryRun: false })
+            return snips.length
+              ? `ERROR: patches[${i}] 应用失败:${err}\n本条未应用;前 ${i} 条已生效并已入快照,可用 dom_restore 回滚到本批之前。`
+              : `ERROR: patches[${i}] 应用失败:${err}\n本条未应用;前 ${i} 条已生效(无快照可回滚)。`
+          }
+          return `ERROR: patches[${i}] 应用失败:${err}\n本条未应用,页面无改动。`
+        }
       }
       if (snips.length) {
         batches.push({ snips, ops })

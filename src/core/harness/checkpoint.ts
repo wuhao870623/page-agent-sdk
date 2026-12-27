@@ -137,6 +137,32 @@ function trimTrailingEmptyAssistant(msgs: AgentMessage[]): AgentMessage[] {
   return out
 }
 
+/**
+ * 轮次进行中的 manager(fix-common-path-failures 1.4 / D4):createCheckpointMiddleware 在 beforeModel 存快照时
+ * 置入、afterAgent 移除。restore 只对在途轮次保留「最近一条 user 消息起至末尾」的本轮消息(提问 + 界面流式
+ * 占位),不在轮次中(轮次已结束的 UI 一键回退 / 完成后回退)按现状整体替换。
+ */
+const inTurnManagers = new WeakSet<CheckpointManager>()
+
+/**
+ * 轮次中途回退的切片(纯函数):当前消息的「最近一条 user 消息起至末尾」= 本轮提问 + 其后的流式占位等。
+ * 快照以本轮 user 消息结尾(trimTrailingEmptyAssistant 之后)—— 去掉快照尾部那条重复的 user 消息,只保留它之前的历史。
+ */
+function splitRoundTail(
+  msgs: AgentMessage[],
+  snapMsgs: AgentMessage[],
+): { head: AgentMessage[]; tail: AgentMessage[] } | null {
+  let lastUserIdx = -1
+  for (let i = msgs.length - 1; i >= 0; i--) {
+    if (msgs[i].role === 'user') { lastUserIdx = i; break }
+  }
+  if (lastUserIdx < 0) return null
+  const tail = msgs.slice(lastUserIdx)
+  const snapLast = snapMsgs[snapMsgs.length - 1]
+  const head = snapLast && snapLast.role === 'user' ? snapMsgs.slice(0, snapMsgs.length - 1) : snapMsgs
+  return { head, tail }
+}
+
 export function createCheckpointManager(deps: CheckpointDeps): CheckpointManager {
   const stack: Checkpoint[] = []
   const max = deps.maxCheckpoints ?? 5
@@ -148,7 +174,7 @@ export function createCheckpointManager(deps: CheckpointDeps): CheckpointManager
   let lastVfsClone: Record<string, VfsFile> | undefined
   let lastBindClone: unknown
 
-  return {
+  const api: CheckpointManager = {
     save(label) {
       // flow-robustness P1#7:快照整体兜底 —— 环 bind 等克隆失败(reactive→structuredClone 抛→JSON 兜底遇环再抛)
       // 原样上抛会 reject beforeModel 钩子 = 整个 invoke 炸;失败跳过本轮快照 + warn(快照是回滚保障非主路径)
@@ -202,7 +228,13 @@ export function createCheckpointManager(deps: CheckpointDeps): CheckpointManager
       const cp = id != null ? stack.find((c) => c.id === id) : stack[stack.length - 1]
       if (!cp) return false
       // 1. 对话历史:splice 替换内容(保留同一响应式数组引用,UI 自动更新)
-      deps.messages.splice(0, deps.messages.length, ...clone(cp.messages))
+      // 轮次中途(fix-common-path-failures 1.4 / D4):只替换「最近一条 user 消息之前」的历史 —— 界面流式占位
+      // 对象(useChat 持有的 assistantMsg 引用)与本次提问留在数组里(修前整组 splice 出去 → 后续 delta 写的是
+      // 不在数组里的对象,本轮回复从界面与落盘都消失);快照以本轮 user 消息结尾,替换时去掉那条重复的。
+      // 不在轮次中:按现状整体替换。
+      const tail = inTurnManagers.has(api) ? splitRoundTail(deps.messages, cp.messages) : null
+      if (tail) deps.messages.splice(0, deps.messages.length, ...clone(tail.head), ...tail.tail)
+      else deps.messages.splice(0, deps.messages.length, ...clone(cp.messages))
       // 2. 主数据:单对象 data 模式优先用 getData() 拿当前 bind + restoreInPlace 就地还原(保留 reactive 引用);否则回退 window path(旧模式)
       if (deps.getData) {
         const snap = cp.windowVals['']
@@ -248,6 +280,7 @@ export function createCheckpointManager(deps: CheckpointDeps): CheckpointManager
       nextId = stack.reduce((m, c) => Math.max(m, c.id), 0) + 1
     },
   }
+  return api
 }
 
 /**
@@ -266,7 +299,14 @@ export function createCheckpointMiddleware(mgr: CheckpointManager): Middleware {
       if (!savedThisTurn) {
         savedThisTurn = true
         mgr.save('auto')
+        // 轮次进行中标记(fix-common-path-failures 1.4 / D4):restore 见它才保留本轮消息(提问 + 流式占位)
+        inTurnManagers.add(mgr)
       }
+      return undefined
+    },
+    afterAgent: () => {
+      // 轮次结束(含早退路径):不再视为在途 → 之后的回退按现状整体替换
+      inTurnManagers.delete(mgr)
       return undefined
     },
   }

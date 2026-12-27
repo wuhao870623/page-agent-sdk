@@ -169,6 +169,9 @@ export function safeStringify(value: unknown, maxLen = Infinity, ignoreKeys?: Re
   } catch (e) {
     result = `[无法序列化: ${(e as Error)?.message || String(e)}]`
   }
+  // JSON.stringify(undefined) / 顶层函数 / symbol 返回 undefined(不是字符串):修前随后取 .length 抛
+  // TypeError —— diff_data 在新增或删除 key / 数组元素后逐端序列化缺失端必抛(fix-common-path-failures 2.1)
+  if (result === undefined) return '(无)'
   if (result.length > maxLen) {
     result = result.slice(0, maxLen) + `\n…[已截断,原长度 ${result.length}]`
   }

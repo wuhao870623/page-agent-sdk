@@ -15,7 +15,7 @@
  */
 import { SystemMessage, HumanMessage, AIMessage, ToolMessage } from '@langchain/core/messages'
 import type { BaseMessage } from '@langchain/core/messages'
-import { estimateTokens } from './modelCaps'
+import { estimateTokens, estimateContentTokens } from './modelCaps'
 import type { CompressionStats } from '../composables/useContextManager'
 
 /** 单个上下文分类的构成(token + 占比 + 段/消息计数) */
@@ -149,7 +149,7 @@ export function analyzeContext(messages: BaseMessage[], opts: AnalyzeContextOpti
     if (m instanceof SystemMessage) {
       classifySystem(textOf(m), buckets)
     } else if (m instanceof HumanMessage) {
-      addTokens(buckets[i === lastUserIdx ? 'current' : 'history'], estimateTokens(textOf(m)))
+      addTokens(buckets[i === lastUserIdx ? 'current' : 'history'], estimateContentTokens(m.content)) // 图片段按视觉成本(1.3)
     } else if (m instanceof AIMessage) {
       const toolCalls = (m as AIMessage).tool_calls ?? []
       if (toolCalls.length) {
@@ -157,12 +157,12 @@ export function analyzeContext(messages: BaseMessage[], opts: AnalyzeContextOpti
         const argsText = toolCalls.map((tc) => JSON.stringify(tc.args ?? {})).join(' ')
         addTokens(buckets.toolResults, estimateTokens(argsText))
       } else {
-        addTokens(buckets.assistant, estimateTokens(textOf(m)))
+        addTokens(buckets.assistant, estimateContentTokens(m.content))
       }
     } else if (m instanceof ToolMessage) {
-      addTokens(buckets.toolResults, estimateTokens(textOf(m)))
+      addTokens(buckets.toolResults, estimateContentTokens(m.content))
     } else {
-      addTokens(buckets.other, estimateTokens(textOf(m)))
+      addTokens(buckets.other, estimateContentTokens(m.content))
     }
   }
 

@@ -4,6 +4,32 @@
 
 ## [Unreleased]
 
+## [4.30.1] - 2026-12-27
+
+> 定级 **patch**:全部为缺陷修复(OpenSpec change `fix-common-path-failures`,评审 #5 #6 #7 #8 #9 #10 #11 #41 #42 #43 #44 #45)。新增的只有可观测面(见 Added)—— 加法、不影响既有消费者,按 4.11.2 的先例(门禁 observable 在 patch 版加入)随 patch 发布。
+
+### Added
+
+- **格式自纠也报告非法 JSON 的工具参数**(`harness/createAgent.ts`):`inspect().gates` 新增 `format_retry` 计数(`retries` / `exhausted`),与既有的 DSML/伪标签文本自纠共用;新增 observable 错误码 `INVALID_TOOL_ARGS_EXHAUSTED` 与 debugLogs stage `invalid_tool_args_exhausted` / `invalid_tool_args_result`。
+
+### Fixed
+
+- **工具调用的参数是非法 JSON 时被当成空回复**(`harness/createAgent.ts`,评审 #44):LangChain 把解析失败的调用放进 `message.invalid_tool_calls`,SDK 只读 `tool_calls`、没有任何分支 → 用户得到一个空气泡(无 error 事件、无日志、无自纠)。现:无合法调用时按既有格式自纠预算回灌「哪个调用、参数哪里不合法」让模型重发(耗尽 → observable 错误 + 明确失败文案收口,不无限重试);合法与非法并存时合法的照常执行,非法的以该调用 id 回一条 `ERROR: {error:"INVALID_TOOL_ARGS",…}` 结构化结果,模型下一轮自纠。历史里那条 AI 消息会清洗成说明性文本(OpenAI 会把 `additional_kwargs.tool_calls` 原样回放成悬空 tool_calls,Anthropic 会得到空 text 块)。 评审跟进:SDK 的格式自纠回灌(非法参数 / DSML 文本 / 输出被截断 / 思考耗尽四处)统一带内部标记,收口门禁定位「用户最新指令」时跳过它 —— 修前回灌文案被当成指令,问句场景里自纠成功后仍被零工具门禁误判,多烧 2 次模型调用并报出假的 `ZERO_TOOL_GATE_EXHAUSTED`(DSML 路径同病,一并修好);被截断的参数同样会清洗历史里的那条消息;合法与非法并存时,被拒的调用在对话框里有可见步骤;重试耗尽时内置对话框显示说明文案(修前说明只走事件,气泡为空且空消息落盘)。
+- **文档重写为精简版**(`README.md` / `README.zh-CN.md` / `doc/usage-guide.md` / `doc/usage-guide.en.md` / `doc/README*.md`):README 从约 650 行精简到约 280 行 —— 开头先讲「解决什么问题」,再按核心用法逐项给出最小示例,配置项收敛成速查表;使用手册从 2687 行重写为 951 行,改为**任务导向的 21 章**(旧版章节编号重复且乱序,如 `6.10` 出现三次),每节「一句话 + 最小示例 + 要点」,所有选项与 API 以 `types/index.d.ts` 为准重新核对(修正 `createProxyLlm` 示例里的旧字段名 `proxyUrl`〔应为 `baseUrl`〕、文档索引页里过时的测试计数与指向已删除小节的引导语);新增 `examples/README.md`(示例索引 + 阅读顺序)。旧版长文见 git 历史。 文档评审修正 8 处不准确(`domInspect` / `domEdit` 是 `capabilities` 子键而非顶层选项、端到端场景实为 12 例、必需 peer 漏列 `@langchain/core` 等),并把 verify 自检与升级前回归(eval-toolkit)两节补回手册。
+- **示例 `minimal-demo` 整理**:默认页面只保留最小集成与图标定制;浏览器 E2E 夹具(快捷指令 / 元素拖入 / 会话导出 / 带 `onerror` 的图标净化夹具)收拢到文件末尾并按网址参数开启(`?quick=1` / `?drop=1` / `?transfer=1` / `?xss=1`),照抄示例时可以忽略。
+- **Anthropic 实例路径的消息整形是死代码**(`sdk/llmResolver.ts`、`sdk/createChatSdk.ts`,评审 #45):探测比对的是 `'chat-anthropic'`,而 `@langchain/anthropic` 1.5.x 的 `_llmType()` 返回 `'anthropic'` → 补丁永远打不上;且主模型以实例接入(构造与 `setLlm`)根本没走整形。现探测兼容两种返回值,实例直传与 `setLlm(实例)` 两条路径都过整形 —— 压缩/收口注入的中部 system 不再直达 provider(实测三种路径 `mid system messages reaching provider` 1 → 0)。 评审跟进:整形统一在 `createAgent` 入口执行,子 agent 自带的实例(`subagents[i].llm`、`createHtmlSubagent({ llm })`)同样覆盖 —— 修前只有主模型两条路径,子 agent 用另一个 Claude 实例时子栈一旦压缩,该委派此后每次模型调用都被拒。
+- **图片 base64 被当文本估 token**(`utils/modelCaps.ts`、`harness/createAgent.ts`、`utils/contextAnalysis.ts`,评审 #41):多模态消息按 `JSON.stringify` 字符数估算,一张 500KB 的图算成约 12.5 万 token → 128K 视觉模型上只要历史里有图,每一轮都把较长的工具结果截成预览。现抽统一的内容占用估算 `estimateContentTokens`:数组型内容里文本段按字符、图片段按视觉成本(默认每张 1600 token;声明了尺寸的按面积档位),逐轮裁剪 / 激进裁剪 / 占用分析三处同改;无图片的数组与纯文本沿用旧口径(估算逐一相同)。
+- **轮次中途调 `restore_last_checkpoint` 让本轮回复消失**(`harness/checkpoint.ts`,评审 #43):restore 用 `splice` 整组替换与界面共享的消息数组,把本轮提问与流式占位一并移出(后续 delta 写的是不在数组里的对象,持久化也不含本轮回复)。现在轮次进行中(自动 checkpoint 中间件在途)回退只替换「最近一条用户消息之前」的历史,本轮提问与占位留在数组里(快照尾部重复的 user 消息去掉);不在轮次中(轮次结束后的一键回退)行为与现状一致。
+- **`diff_data` 在增删 key 或数组元素后必抛**(`tools/jsonUtils.ts`,评审 #5):`safeStringify(undefined)` 对 `undefined` 取 `.length` 抛 TypeError → 「刚才改了啥」这个最常见的对比 100% 出错。现 `safeStringify` 对 `undefined` 返回 `(无)`;`history_data` 指向快照里不存在的路径返回明确提示(不抛错);`query_data` 命中值为 `undefined` 按 `null` 输出(外层仍是合法 JSON)。顺带:差异对比的快照一侧也过读取投影,不再把 `__pgId` 的真值泄露给模型。
+- **长会话 trim 之后整轮对话从上下文消失**(`composables/useContextManager.ts`、`harness/summarization.ts`、`sdk/createChatSdk.ts`,评审 #42):摘要缓存按「覆盖了多少轮」计数,trim 从头部删轮后轮数重排,旧摘要被当成仍全覆盖 → 本应补进摘要的那几轮既不在摘要里也不在近窗里(第二次 trim 起必然命中)。现在内存历史头部被裁时同步下调缓存覆盖计数(减到 ≤0 丢弃缓存),缓存只用于它确实覆盖的那部分(降为前缀 + 索引增量)。 评审跟进:缓存同时记下被摘要各轮的签名,使用前逐位比对,历史被编辑重跑或被宿主直接改动后只要对不上就丢弃(修前会把已被编辑掉的旧时间线的摘要塞回上下文);裁剪之后才返回的后台摘要不再落入缓存。
+- **`createProxyLlm` 用相对路径地址不能工作**(`llm/proxyLlm.ts`,评审 #7):没有接入 `normalizeBaseUrl`,文档示例的 `baseUrl: '/api/llm'` 原样透传,每次调用抛 `Invalid URL`、fetch 零调用。现 proxy / direct 两种模式与缺省兜底 `'/'` 都先归一到 `location.origin`。顺带修正 `doc/usage-guide.md` 里 `createProxyLlm` 两处旧字段名 `proxyUrl` → `baseUrl`。
+- **浏览器默认配置下用户 skill 刷新后不恢复**(`backends/skillStore.ts`,评审 #8):默认 indexed 后端异步初始化,`list()` 不等就绪就调 `backend`(undefined)抛错,被上层吞掉。现读 / 写 / 删 / 清都先等就绪;`mount` 恢复用户 skill 的就绪等待有 5s 上限(与会话存储 ready 同口径,IDB 被跨标签页锁住时不会拖死 mount,超时跳过本次恢复并留痕)。 评审跟进:挂载尚未完成时新增的 skill 不会再被恢复出来的列表覆盖(改为合并)。
+- **`dom_edit` 批中途失败时无法回滚**(`tools/domEdit.ts`,评审 #6):已应用的前序操作不入快照栈、回执却说「可用 dom_restore 回滚」,实际撤销的是上一批(或栈空)。现:有改动落地就把已应用部分入栈(dom_restore 回到本批之前)、回执如实说「前 N 条已生效并已入快照」,并触发 `onEdit`(页面读失效 + debugLogs 留痕);第一条就失败则明确「页面无改动」,不入栈、不触发 onEdit。
+- **生成中排队会丢图片和划词引用**(`composables/useChat.ts`,评审 #9):loading 期消息入队只有文本,图片与引用随后被清掉。现排队项随行保留图片与引用,轮到它时完整发出;纯图(无文字)入队取纯图占位文本 `[image]`(不再入队空串产生空消息)。`queuedTasks` 公共类型仍是 `Ref<string[]>`(展示文本),附件单独按索引平行存放。 评审跟进:点 ✎ 编辑排队项时,图片与引用一并取回输入区。
+- **面板里新建的 skill 在当轮会话里内容为空**(`components/SkillPanel.vue`,评审 #10):提交时 `getContent` 是 `() => content.value`(表单草稿 ref 的活引用),紧接着 `resetForm()` 清空 → 内存态该 skill 的 `getContent()` 恒返 `''`(当轮 `load_skill` 读到空),之后在表单打新草稿还会串进已保存 skill。现在提交时取内容字符串快照(与持久化层一致)。
+- **看过一次大图后宿主页不能滚动**(`components/ImageLightbox.vue`,评审 #11):还原条件写的是 `prevOverflow !== ''`,宿主 body 无内联 overflow(绝大多数页面)时不还原 → 永久 `overflow: hidden`。现以「是否加过锁」为准,关闭与卸载都还原;打开态重复置真不重记原值。
+- 计数:selftest 4154 → **4241**(+87:新模块 sec-146 共 78 条、sec-128 dom_edit 批内失败 9 条)/ e2e 1422 → **1436**(+14:storage skillStore 就绪与挂载期 addSkill 竞态 +8、llm-provider Anthropic 实例整形 +6)/ browser 194 → **198**(+4:新 spec common-path-failures.spec.ts)。
+
 ## [4.30.0] - 2026-12-25
 
 > 定级 **minor**:本版除缺陷修复外含加法的公共面变化(见 Added);行为变化见 Changed。三个 OpenSpec change 同版落地:`fix-silent-data-loss`、`fix-silent-data-loss-followups`、`fix-covered-patch-replay`。

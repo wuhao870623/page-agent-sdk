@@ -16,7 +16,7 @@ import { resolveDialogMessages, type DialogMessages, type DialogLocale } from '.
 import type { AgentMessage, AgentInfo, StreamHandler, AgentImage, ToolStepViewFn, MessageQuote } from '../types'
 import type { Focus } from '../harness/state'
 import type { PlanConfirmationRecord } from '../harness/humanConfirm'
-import { compressImage, MAX_IMAGES_PER_ROUND, ImageInputError } from '../tools/imageInput'
+import { compressImage, MAX_IMAGES_PER_ROUND, ImageInputError, IMAGE_ONLY_PLACEHOLDER } from '../tools/imageInput'
 
 /** useChat 返回类型(对话状态 + 操作,14 项) */
 export type ChatStore = ReturnType<typeof useChat>
@@ -304,8 +304,16 @@ export function createChatContext(opts: ChatContextOptions = {}): ChatContext {
     }
   }
   const editQueued = (idx: number): void => {
-    inputText.value = queuedTasks.value[idx] || ''
+    const text = queuedTasks.value[idx] || ''
+    // 附件一并取回(fix-common-path-failures 评审 P3-1):图片回到待发区、引用回到 chip,再发送时仍是带附件的消息
+    const payload = (chat as unknown as { __pgQueuedPayload?: (i: number) => { images?: AgentImage[]; quote?: MessageQuote } | undefined }).__pgQueuedPayload?.(idx)
+    inputText.value = text === IMAGE_ONLY_PLACEHOLDER && payload?.images?.length ? '' : text
     removeQueuedTask(idx)
+    if (payload?.images?.length) {
+      const room = Math.max(0, MAX_IMAGES_PER_ROUND - pendingImages.value.length)
+      pendingImages.value = [...pendingImages.value, ...payload.images.slice(0, room)]
+    }
+    if (payload?.quote) setQuote(payload.quote)
   }
 
   // 消息编辑(edit-and-resend):身份用消息对象引用而非 index —— 编辑期间从输入区再发消息/undo 换数组

@@ -7,10 +7,9 @@
  */
 import { HumanMessage, SystemMessage, ToolMessage, type BaseMessage } from '@langchain/core/messages'
 import type { BaseChatModel } from '@langchain/core/language_models/chat_models'
-import { patchAnthropicMessageShaping } from '../llm/constructLlm'
 import { resolveModelCaps, type ModelCaps } from '../utils/modelCaps'
 import type { ChatSdkOptions, LLMConfig } from './createChatSdk'
-import { constructLlmFromConfig } from '../llm/constructLlm'
+import { constructLlmFromConfig, ensureAnthropicShaping } from '../llm/constructLlm'
 import type { AgentMessage } from '../types'
 import { createInspectContextTool } from './inspectContextTool'
 import { CompressDecisionSchema, type CompressDecision, type CompressDecisionInput } from './compressDecision'
@@ -29,18 +28,8 @@ export function deriveTitle(msgs: AgentMessage[]): string | undefined {
   return t.length > 30 ? t.slice(0, 30) + '…' : t
 }
 
-/**
- * 直传实例路径的 Anthropic 消息整形补丁(anthropic-mid-system):实例 _llmType 为 chat-anthropic
- * 时打 invoke/stream 整形(中部 system → user;配置路径已在 constructLlmFromConfig 内打)。
- * 幂等(补丁标记防 setLlm/多 resolver 重复包装)。
- */
-function ensureAnthropicShaping(llm: BaseChatModel | null): BaseChatModel | null {
-  if (!llm) return llm
-  const anyLlm = llm as unknown as { _llmType?: () => string; __pgAnthropicShaped?: boolean }
-  if (anyLlm.__pgAnthropicShaped || anyLlm._llmType?.() !== 'chat-anthropic') return llm
-  anyLlm.__pgAnthropicShaped = true
-  return patchAnthropicMessageShaping(llm)
-}
+/** Anthropic 实例路径的消息整形(实现与说明在 llm/constructLlm.ts;这里再导出供 sdk 层的摘要 / 标题 / 决策模型直用路径引用) */
+export { ensureAnthropicShaping }
 
 /** 判定 llm 选项是模型实例(BaseChatModel)还是配置对象(LLMConfig) */
 export function isChatModel(v: unknown): v is BaseChatModel {

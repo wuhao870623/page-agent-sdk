@@ -178,6 +178,26 @@ export function patchAnthropicMessageShaping(model: BaseChatModel): BaseChatMode
 }
 
 /**
+ * 直传实例路径的 Anthropic 消息整形补丁(anthropic-mid-system):实例 _llmType 为 Anthropic 时
+ * 打 invoke/stream 整形(中部 system → user;配置路径已在 constructLlmFromConfig 内打)。
+ * 幂等(补丁标记防 setLlm/多 resolver 重复包装)。
+ * 探测兼容两种返回值(fix-common-path-failures 1.2):@langchain/anthropic 1.5.x 的 `_llmType()` 返回
+ * `'anthropic'`(旧版/旧注释写的是 `'chat-anthropic'`)—— 修前只认后者,补丁永远打不上 = 死代码,
+ * 主模型与摘要模型以实例接入时中部 system 直达 provider 被拒。
+ */
+export function ensureAnthropicShaping(llm: BaseChatModel | null): BaseChatModel | null {
+  if (!llm) return llm
+  const anyLlm = llm as unknown as { _llmType?: () => string; llmType?: string | (() => string); __pgAnthropicShaped?: boolean }
+  if (anyLlm.__pgAnthropicShaped) return llm
+  const t = typeof anyLlm._llmType === 'function'
+    ? anyLlm._llmType()
+    : typeof anyLlm.llmType === 'function' ? anyLlm.llmType() : anyLlm.llmType
+  if (t !== 'anthropic' && t !== 'chat-anthropic') return llm
+  anyLlm.__pgAnthropicShaped = true
+  return patchAnthropicMessageShaping(llm)
+}
+
+/**
  * 按 provider 分支构造 LLM(openai 同步 / anthropic 动态 import)。
  * 缺省 provider → openai(向后兼容)。
  *
