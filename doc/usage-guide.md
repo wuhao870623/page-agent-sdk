@@ -56,9 +56,9 @@ npm install page-agent-sdk zod @langchain/openai @langchain/core
 | CDN · IIFE | `<script src="https://unpkg.com/page-agent-sdk"></script>` → `ChatSdk.createChatSdk({...})` | 零配置,单文件 |
 | 无 UI 子路径 | `import { createChatSdk } from 'page-agent-sdk/headless'` | 自建界面或 Node 运行,体积最小 |
 
-**headless 子路径**是独立打包的精简产物(`dist/page-agent-sdk.headless.js`,ESM ~870KB / gzip ~290KB,主包 ESM ~1.3MB):去掉 markdown 渲染、代码高亮、对话框等 UI 依赖。`createChatSdk` 签名与主包完全一致,只换 `import` 来源,配 `ui: false` 使用。
+**headless 子路径**是独立打包的精简产物(`dist/page-agent-sdk.headless.js`,ESM ~920KB / gzip ~310KB,主包 ESM ~1.4MB):去掉 markdown 渲染、代码高亮、对话框等 UI 依赖。`createChatSdk` 签名与主包完全一致,只换 `import` 来源,配 `ui: false` 使用。
 
-**legacy 子路径**(webpack ≤ 4 / vue-cli 2-3 的老工程):es2017 全量打包产物(`dist/page-agent-sdk.legacy.js`,~3.3MB,`await import()` 懒加载不进首屏),写法是 `const { createChatSdk } = await import('page-agent-sdk/legacy')`。
+**legacy 子路径**(webpack ≤ 4 / vue-cli 2-3 的老工程):es2017 全量打包产物(`dist/page-agent-sdk.legacy.js`,~3.4MB,`await import()` 懒加载不进首屏),写法是 `const { createChatSdk } = await import('page-agent-sdk/legacy')`。
 
 另有只含某一层的入口:`page-agent-sdk/storage`(持久化)、`page-agent-sdk/query`(JSON 查询纯函数)、`page-agent-sdk/llm`(代理连接)。
 
@@ -693,6 +693,8 @@ i18n: {
   messages: { statusDone: '完成 ✔' },                 // 逐条覆盖内置文案
 }
 ```
+
+**`locale` 同时驱动模型可见文本**:除界面文案、默认 systemPrompt 与 autoTitle 外,内置工具 description、能力使用提示(usageHints)与收口门禁的回灌文案也跟随 `locale` —— `'zh-CN'`(默认)与原有文本逐字一致,`'en-US'` 下这些文本切英文;`messages` 只覆盖界面文案。
 
 **完全自建界面**:`ui: false` 后用 `sdk.messages` 和 `sdk.send()` / `sdk.stream()` 驱动;也可以复用导出的 `ChatDialog`、`useChat`、`DebugDrawer` 等 Vue 组件。
 

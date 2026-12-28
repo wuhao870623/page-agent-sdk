@@ -91,7 +91,7 @@ export async function run() {
       schema: z.object({ nodeId: z.string() }), handler: () => '已删除',
     })
     const model = stubModel(
-      { toolCalls: [{ name: 'delete_component', arguments: { nodeId: 'n1' } }] },
+      { toolCalls: [{ name: 'delete_component', args: { nodeId: 'n1' } }] },
       { text: '页面已清空。' },
     )
     const sdk = createChatSdk({ ui: false, id: 'e2e-writecap', storage: false, llm: model, capabilities: { fetch: false, skills: false, vfs: false, summarization: false, memory: false, subagent: false }, tools: [del] })

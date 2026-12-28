@@ -23,6 +23,7 @@ import type { BaseChatModel } from '@langchain/core/language_models/chat_models'
 import type { AgentMessage, StreamHandler } from '../types'
 import { asAgentError, toolError, TOOL_OUTCOME_KEY, ensureToolOutcome, outcomeOf, type ToolOutcome } from '../tools/toolError'
 import { describeToolEffect, isWriteCapableTool, hasToolEffectAnnotation } from './toolEffect'
+import { localizeToolDescriptions, resolveModelLocale } from './modelText'
 import { buildImageContentParts, appendImageDescriptions } from '../tools/imageInput'
 import { appendQuoteContext } from '../tools/quoteInput'
 import { offloadLargeResult } from '../utils/offload'
@@ -518,6 +519,10 @@ export function createAgent(options: CreateAgentOptions) {
     ...middlewares.flatMap((m) => m.tools || []),
     ...extraTools,
   ]
+  // model-text-i18n(D3):装配期 locale(经 CreateAgentOptions 内部扩展字段传入;公共类型不失真)
+  // 工具 description 在 en-US 下按目录覆盖(主栈/子栈都经 createAgent,天然一致);zh 不触碰(零漂移)
+  const modelLocale = resolveModelLocale((options as { locale?: string }).locale)
+  localizeToolDescriptions(allTools, modelLocale)
 
   // provider 抽离:优先用预构造实例(任意 provider);否则按 apiKey/model 配置构造 ChatOpenAI(向后兼容)
   // let:支持运行时 setLlm 切换模型(配额耗尽切便宜模型 / 复杂任务切强模型 / 切 provider)
@@ -1202,6 +1207,7 @@ export function createAgent(options: CreateAgentOptions) {
               pageGate: options.pageAssertionGate === true,
               pageReadTools: options.pageReadTools,
               deferredWriteTools: options.deferredWriteTools,
+              locale: modelLocale,
             })
             if (gateOutcome?.kind === 'feedback') {
               pendingFormatRetry = true
@@ -1539,6 +1545,7 @@ export function createAgent(options: CreateAgentOptions) {
    */
   function setTools(userTools: StructuredToolInterface[]): void {
     allTools = [...middlewares.flatMap((m) => m.tools || []), ...userTools]
+    localizeToolDescriptions(allTools, modelLocale)
     rebindTools()
   }
 

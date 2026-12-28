@@ -1,4 +1,6 @@
 import { pathsOverlap, effectivePageReadTools } from './readInvalidation'
+import { stripQuoteContext } from '../tools/quoteInput'
+import { resolveModelLocale, resolveModelText } from './modelText'
 
 /**
  * imperative-zero-tool-gate 纯函数 —— 操作指令零工具收尾门禁(防「谎报完成」)
@@ -47,7 +49,8 @@ export const DELEGATION_TOOL_RE = /^(use_|spawn_agent|spawn_agents)/
  * 与「总结一下刚才改了什么」(「改」在只读语境后部,首子句窗口是「总结一下刚才改了」—— 只读动词「总结」命中优先)。
  */
 export function detectActionImperative(text: string): boolean {
-  const t = (text || '').trim()
+  // 引用块(page-quote)前置会占满首子句窗口 → 恒不命中操作动词;先剥掉引用前缀只看用户真实提问(#19)
+  const t = stripQuoteContext((text || '').trim()).trim()
   if (!t) return false
   if (NO_ACTION_RE.test(t)) return false
   // 问句豁免:「做好了吗/改好了吗」类收尾问句是对状态的确认询问,非操作指令(首子句含「做/改」但语义是问)。
@@ -83,9 +86,15 @@ export interface TurnToolUsage {
  * 模型「已完成」收口溜过门禁;修后照常回灌对账。部分成功(批内至少一次非拒)仍算「做过」。
  */
 export function isZeroEffectiveWrite(usage: TurnToolUsage, isWriteTool: (name: string) => boolean): boolean {
+  // 写工具(dryRun #19):只有本轮有成功写入(writePaths 非空;由 writeGate/outcome 判定后记入)才算等效写 ——
+  // 修前按工具名计,write×n 即使全是 dryRun / 失败写 / keep_external 也算「做过」,门禁不回灌
+  const hasSuccessfulWrite = usage.writePaths.length > 0
   for (const [name, n] of Object.entries(usage.counts)) {
     if (n <= 0) continue
-    if (isWriteTool(name)) return false
+    if (isWriteTool(name)) {
+      if (hasSuccessfulWrite) return false
+      continue
+    }
     if (DELEGATION_TOOL_RE.test(name)) {
       const rejected = usage.rejectedDelegations?.[name] ?? 0
       if (n - rejected > 0) return false  // 委派 = 子 agent 替主写,算「做过」;全被拒不算
@@ -98,7 +107,8 @@ export function isZeroEffectiveWrite(usage: TurnToolUsage, isWriteTool: (name: s
  * 本轮事实清单(D5 机制供给事实;零 LLM 调用,纯本地统计):
  * `本轮事实:工具调用 read×2, write×0;成功写入路径:无;失败/回灌 0;todos:0/3 完成。`
  */
-export function buildTurnFactSheet(usage: TurnToolUsage, todos: { status: string }[] | undefined, isWriteToolName: (name: string) => boolean = () => false, deferredWriteTools?: Set<string>): string {
+export function buildTurnFactSheet(usage: TurnToolUsage, todos: { status: string }[] | undefined, isWriteToolName: (name: string) => boolean = () => false, deferredWriteTools?: Set<string>, locale?: string): string {
+  const mt = (key: string, params?: Record<string, unknown>): string => resolveModelText(locale, key, params)
   // 写工具零计数也显式列出(write×0 是门禁触发的核心事实,滤掉会弱化对账效果):
   // counts 只记被调过的工具,零写轮无 write 键 → 对「是写工具却零调用」的名(主写 write)强制补 ×0
   const parts = Object.entries(usage.counts)
@@ -106,19 +116,21 @@ export function buildTurnFactSheet(usage: TurnToolUsage, todos: { status: string
     .map(([name, n]) => {
       const rej = usage.rejectedDelegations?.[name] ?? 0
       // 被拒委派如实标注(4.9.1 ③:门禁触发时清单不说「零工具」假话,给模型对账真事实)
-      if (rej > 0 && DELEGATION_TOOL_RE.test(name)) return `${name}×${n}(其中 ${rej} 次被拒未生效,如组件锁 COMPONENT_BUSY)`
+      if (rej > 0 && DELEGATION_TOOL_RE.test(name)) return mt('gate.factSheet.rejected', { name, n, rej })
       // 提案类 action 注记(action-host-semantics D):调用成功 ≠ 已写入,防「已修改完成」嘴硬 ——
       // 事实面供给「待用户确认后才生效」,模型收口须与之对账;未标记/未调用时零文本差(逐字节一致)
-      if (deferredWriteTools?.has(name)) return `${name}×${n}(提案类,待用户确认后才生效,尚未写入)`
+      if (deferredWriteTools?.has(name)) return mt('gate.factSheet.deferred', { name, n })
       return `${name}×${n}`
     })
   if (usage.counts['write'] === undefined && isWriteToolName('write')) parts.push('write×0')
-  const toolPart = parts.length ? parts.join(', ') : '无'
-  const writePart = usage.writePaths.length ? usage.writePaths.slice(0, 5).join(', ') + (usage.writePaths.length > 5 ? ` 等 ${usage.writePaths.length} 处` : '') : '无'
+  const toolPart = parts.length ? parts.join(', ') : mt('gate.factSheet.noTools')
+  const writePart = usage.writePaths.length
+    ? usage.writePaths.slice(0, 5).join(', ') + (usage.writePaths.length > 5 ? mt('gate.factSheet.moreWrites', { n: usage.writePaths.length }) : '')
+    : mt('gate.factSheet.noWrites')
   const total = todos?.length ?? 0
   const done = todos?.filter((t) => t.status === 'completed').length ?? 0
-  const todoPart = total ? `${done}/${total} 完成` : '无 todos'
-  return `本轮事实:工具调用 ${toolPart};成功写入路径:${writePart};失败/回灌 ${usage.failures};todos:${todoPart}。`
+  const todoPart = total ? mt('gate.factSheet.todos', { done, total }) : mt('gate.factSheet.noTodos')
+  return mt('gate.factSheet.tpl', { tools: toolPart, writes: writePart, failures: usage.failures, todos: todoPart })
 }
 
 /** 出口①机械化:收口文本含 jsonPath/组件 id 粗匹配模式 → 视为「已说明位置」,不再二次回灌 */
@@ -128,14 +140,15 @@ const LOCATION_MENTION_RE = /(components?\.\d+|child(ren)?\.\d+|[a-zA-Z][a-zA-Z0
  * 构建回灌文案(双出口 + 事实清单;ask-first):
  * 出口①已说明位置(LOCATION_MENTION_RE 命中)→ 由调用方判定不回灌,本函数不在此判。
  */
-export function buildZeroToolFeedback(factSheet: string): string {
+export function buildZeroToolFeedback(factSheet: string, locale?: string): string {
+  const mt = (key: string, params?: Record<string, unknown>): string => resolveModelText(locale, key, params)
   return [
-    '⚠️ 这条指令看起来需要改动数据,但本轮没有任何写入或委派操作。',
+    mt('gate.zero.lead'),
     `${factSheet}`,
-    '如果确实已完成:请在回复中逐项说明改动位置(jsonPath / 组件 id),与上述事实对账;',
-    '如果尚未完成:请继续执行(用 write 增量改 / 委派对应子 agent);',
-    '如果委派被组件锁拒绝(COMPONENT_BUSY/COMPONENT_LOCKED):说明在途委派占用,等其结束后重试,勿谎称已完成;',
-    '如果做不到或需要用户决定:请如实说明原因,不要回复「已完成」。',
+    mt('gate.zero.done'),
+    mt('gate.zero.pending'),
+    mt('gate.zero.delegation'),
+    mt('gate.zero.honest'),
   ].join('\n')
 }
 
@@ -224,12 +237,13 @@ export function isZeroToolCalls(usage: TurnToolUsage): boolean {
 }
 
 /** 状态询问零核实断言的回灌文案(先核实再断言;复用事实清单口径) */
-export function buildStatusQueryFeedback(factSheet: string): string {
+export function buildStatusQueryFeedback(factSheet: string, locale?: string): string {
+  const mt = (key: string, params?: Record<string, unknown>): string => resolveModelText(locale, key, params)
   return [
-    '⚠️ 这是关于数据现状的询问,但本轮你没有调用任何工具(含 read)就断言了「已写入/已完成」状态。',
+    mt('gate.status.lead'),
     `${factSheet}`,
-    '数据可能已被刷新回退或外部修改,凭对话记忆断言状态不可靠。',
-    '请先用 read / list 类工具核实实际数据再据实回答;若实际未写入,如实说明并继续完成,不要凭印象回复「已完成」。',
+    mt('gate.status.unsafe'),
+    mt('gate.status.action'),
   ].join('\n')
 }
 
@@ -343,13 +357,14 @@ export function isZeroPageBasis(usage: TurnToolUsage, extraTools?: Set<string>):
 }
 
 /** 页面断言零依据的回灌文案(先读再断言 + 事实清单 + 双出口) */
-export function buildPageAssertionFeedback(factSheet: string): string {
+export function buildPageAssertionFeedback(factSheet: string, locale?: string): string {
+  const mt = (key: string, params?: Record<string, unknown>): string => resolveModelText(locale, key, params)
   return [
-    '⚠️ 你的回复断言了页面/文档的内容(如「本页写了/原文提到…」),但本轮没有调用任何页面读取工具(read_page / dom_search / dom_info / get_dom / take_screenshot)。',
+    mt('gate.page.lead'),
     `${factSheet}`,
-    '页面内容可能与你的印象不同(宿主页面可能已变更),凭记忆断言页面内容不可靠。',
-    '请先 read_page 读取当前页面,基于读到的实际内容回答;',
-    '若页面确实没有相关内容:如实回答「本页没有提到」,不要编造;',
-    '若问题与页面内容无关:请去掉对页面内容的断言,按问题本身回答。',
+    mt('gate.page.maybe'),
+    mt('gate.page.read'),
+    mt('gate.page.absent'),
+    mt('gate.page.unrelated'),
   ].join('\n')
 }

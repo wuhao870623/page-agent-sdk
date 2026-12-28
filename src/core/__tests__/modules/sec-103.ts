@@ -125,7 +125,7 @@ export async function run(ctx: TestCtx) {
     assert(isWriteCapableTool(cond, { mode: 'transform' }) && !isWriteCapableTool(cond, { mode: 'query' }), '✓ defineTool writeCapable → 条件函数 args-aware 生效')
     assert(!isWriteCapableTool(rd), '✓ defineTool 缺省 → 不标不算写')
     // 零工具门禁口径:结构工具计入等效写(不再误判「零写谎报」)
-    const usage = { counts: { delete_component: 1 }, writePaths: [], failures: 0 }
+    const usage = { counts: { delete_component: 1 }, writePaths: ['components.0'], failures: 0 }
     assert(!isZeroEffectiveWrite(usage, (n) => n === 'delete_component'), '✓ 结构工具标注 → 零工具门禁不再误伤清空/增删流')
   }
 

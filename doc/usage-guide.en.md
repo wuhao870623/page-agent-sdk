@@ -56,9 +56,9 @@ npm install page-agent-sdk zod @langchain/openai @langchain/core
 | CDN · IIFE | `<script src="https://unpkg.com/page-agent-sdk"></script>` → `ChatSdk.createChatSdk({...})` | Zero config, single file |
 | No-UI subpath | `import { createChatSdk } from 'page-agent-sdk/headless'` | Custom UI or Node, smallest bundle |
 
-The **headless subpath** is a separately built lean bundle (`dist/page-agent-sdk.headless.js`, ESM ~870KB / gzip ~290KB vs main ESM ~1.3MB): it drops UI-only dependencies (markdown rendering, code highlighting, the chat dialog). The `createChatSdk` signature is identical to the main package — only the import source changes. Use it with `ui: false`.
+The **headless subpath** is a separately built lean bundle (`dist/page-agent-sdk.headless.js`, ESM ~920KB / gzip ~310KB vs main ESM ~1.4MB): it drops UI-only dependencies (markdown rendering, code highlighting, the chat dialog). The `createChatSdk` signature is identical to the main package — only the import source changes. Use it with `ui: false`.
 
-The **legacy subpath** (for webpack ≤ 4 / vue-cli 2-3 projects): an es2017 fully-bundled artifact (`dist/page-agent-sdk.legacy.js`, ~3.3MB, lazy-loaded via `await import()` so it never enters your first-screen bundle). Write `const { createChatSdk } = await import('page-agent-sdk/legacy')`.
+The **legacy subpath** (for webpack ≤ 4 / vue-cli 2-3 projects): an es2017 fully-bundled artifact (`dist/page-agent-sdk.legacy.js`, ~3.4MB, lazy-loaded via `await import()` so it never enters your first-screen bundle). Write `const { createChatSdk } = await import('page-agent-sdk/legacy')`.
 
 There are also layer-specific entry points: `page-agent-sdk/storage` (persistence), `page-agent-sdk/query` (pure JSON query functions), `page-agent-sdk/llm` (proxy connection).
 
@@ -693,6 +693,8 @@ i18n: {
   messages: { statusDone: 'Done ✔' },                 // override built-in texts one by one
 }
 ```
+
+**`locale` also drives model-visible text**: besides UI strings, the default system prompt and autoTitle, built-in tool descriptions, capability usage hints (usageHints) and gate/feedback prompts follow `locale` — `'zh-CN'` (default) keeps the original text byte-for-byte, `'en-US'` switches them to English; `messages` only overrides UI strings.
 
 **Fully custom UI**: with `ui: false`, drive it with `sdk.messages` and `sdk.send()` / `sdk.stream()`; or reuse the exported `ChatDialog`, `useChat`, `DebugDrawer` and other Vue components.
 

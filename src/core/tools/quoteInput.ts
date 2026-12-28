@@ -28,6 +28,22 @@ export function normalizeQuoteText(raw: string): string {
  * 与 S2 的「防旧读结果」互补)。锚点是提示不是保证 —— selector 失效时 agent 回退 dom_search(文档明示)。
  * 无 anchor:与既有形态逐字节一致(回归锁)。
  */
+/**
+ * 剥掉 appendQuoteContext 拼在用户消息前面的引用块(纯函数,门禁分类用):
+ * 形态 [引用原文…]\n"""\n正文\n"""[\n元信息行…]\n\n真实内容 → 返回真实内容;非引用形态原样返回。
+ */
+export function stripQuoteContext(content: string): string {
+  if (!content || !content.startsWith('[引用原文')) return content
+  const openEnd = content.indexOf('\n"""\n')
+  if (openEnd < 0) return content
+  const closeStart = content.indexOf('\n"""', openEnd + 5)
+  if (closeStart < 0) return content
+  const rest = content.slice(closeStart + 4)
+  const sep = rest.indexOf('\n\n')
+  if (sep >= 0) return rest.slice(sep + 2)
+  return rest.startsWith('\n') ? rest.slice(1) : rest
+}
+
 export function appendQuoteContext(content: string, quote: Pick<MessageQuote, 'text' | 'source' | 'anchor'> | undefined | null): string {
   if (!quote || !quote.text) return content
   const label = quote.source ? `[引用原文(来源:${quote.source})]` : '[引用原文]'

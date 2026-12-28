@@ -1042,6 +1042,7 @@ function buildCore(options: ChatSdkOptions, agentId: string, hostWatchState?: { 
         timeoutMs: options.approval.timeoutMs ?? approvalNoRespMs,
         onAutoReject: onApprovalAutoReject,
         previewWrite: approvalPreviewWrite,
+        ...(options.i18n?.locale === 'en-US' ? { locale: 'en-US' } : {}),
       })
     : undefined
   const childGuards: Middleware[] = [...(permissionsMw ? [permissionsMw] : []), ...(approvalMw ? [approvalMw] : []), ...(baselineGuardMw ? [baselineGuardMw] : [])]  // 序同主栈:permissions 外层 → approval 内层;baseline-guard 子栈自定义工具改 bind 同样刷基线
@@ -1054,6 +1055,7 @@ function buildCore(options: ChatSdkOptions, agentId: string, hostWatchState?: { 
           allowedTools: subAllowed.length ? subAllowed : undefined,
           // stale-read-invalidation 透传(主/子一致;未设 = 子 createAgent 默认 true)
           ...(options.staleReadInvalidation !== undefined ? { staleReadInvalidation: options.staleReadInvalidation } : {}),
+          ...(options.i18n?.locale === 'en-US' ? { locale: 'en-US' } : {}),
           // 子 agent 独立配置(自定义身份/温度/上下文上限/技能)
           systemPrompt: subOpts?.systemPrompt,
           temperature: subOpts?.temperature,
@@ -1132,7 +1134,7 @@ function buildCore(options: ChatSdkOptions, agentId: string, hostWatchState?: { 
     ? createSubtreeWriteGuardMiddleware({ getSummarizedPaths: () => dataOpsController.getSummarizedPaths!(), clearSummarizedPaths: () => dataOpsController.clearSummarizedPaths!() })
     : undefined
   const subagentsMw = useSubagent && subagentsForAssemble !== undefined
-    ? createSubagentsMiddleware(subagentsForAssemble, { llm: options.llm, thinkingModeDefault: options.subagent?.thinkingMode, staleReadInvalidation: options.staleReadInvalidation, allTools: () => core.agent?.allTools ?? allTools, debug: options.debug, getFocuses: () => focusMw.getActiveFocuses(), getSchema: () => liveData()?.schema ?? null, getBind: () => liveData()?.bind, tracker: subagentTracker, guardMiddleware: childGuards.length ? childGuards : undefined, getVfsFiles: useVfs ? () => vfsStore.files : undefined, ...(hasCodeAsset ? { getCodeAssetMap: () => codeAssetConfigs.map((s2) => ({ writablePaths: s2._codeAsset.writablePaths, codeVfsPrefix: s2._codeAsset.codeVfsPrefix })) } : {}), enterDataScope: dataOpsController?.enterScope ? (id) => dataOpsController.enterScope!(id) : undefined, exitDataScope: dataOpsController?.exitScope ? (id) => dataOpsController.exitScope!(id) : undefined, onUsage: (u) => { usage.prompt_tokens = (usage.prompt_tokens ?? 0) + (u.prompt_tokens ?? 0); usage.completion_tokens = (usage.completion_tokens ?? 0) + (u.completion_tokens ?? 0); usage.total_tokens = (usage.total_tokens ?? 0) + (u.total_tokens ?? 0); if (u.reasoning_tokens) usage.reasoning_tokens = (usage.reasoning_tokens ?? 0) + u.reasoning_tokens }, timeoutMs: options.subagent?.timeoutMs,
+    ? createSubagentsMiddleware(subagentsForAssemble, { llm: options.llm, thinkingModeDefault: options.subagent?.thinkingMode, staleReadInvalidation: options.staleReadInvalidation, ...(options.i18n?.locale === 'en-US' ? { locale: 'en-US' } : {}), allTools: () => core.agent?.allTools ?? allTools, debug: options.debug, getFocuses: () => focusMw.getActiveFocuses(), getSchema: () => liveData()?.schema ?? null, getBind: () => liveData()?.bind, tracker: subagentTracker, guardMiddleware: childGuards.length ? childGuards : undefined, getVfsFiles: useVfs ? () => vfsStore.files : undefined, ...(hasCodeAsset ? { getCodeAssetMap: () => codeAssetConfigs.map((s2) => ({ writablePaths: s2._codeAsset.writablePaths, codeVfsPrefix: s2._codeAsset.codeVfsPrefix })) } : {}), enterDataScope: dataOpsController?.enterScope ? (id) => dataOpsController.enterScope!(id) : undefined, exitDataScope: dataOpsController?.exitScope ? (id) => dataOpsController.exitScope!(id) : undefined, onUsage: (u) => { usage.prompt_tokens = (usage.prompt_tokens ?? 0) + (u.prompt_tokens ?? 0); usage.completion_tokens = (usage.completion_tokens ?? 0) + (u.completion_tokens ?? 0); usage.total_tokens = (usage.total_tokens ?? 0) + (u.total_tokens ?? 0); if (u.reasoning_tokens) usage.reasoning_tokens = (usage.reasoning_tokens ?? 0) + u.reasoning_tokens }, timeoutMs: options.subagent?.timeoutMs,
       ...(componentLock ? { componentLock, resolveComponents: (args: { components?: string[]; task: string }) => resolveTargetComponents(args, collectComponentNames(liveData()?.bind, codeAssetPgIdPaths)) } : {}) })
     : undefined
 
@@ -1186,6 +1188,8 @@ function buildCore(options: ChatSdkOptions, agentId: string, hostWatchState?: { 
     useDataOps && !!finalDataConfig,
     // C1 自感知预算:softCap 解析结果(token 维度触发;装配期一次,阈值近似够用)
     { promptSoftCap: resolvePromptSoftCap(modelCaps.contextWindow, resolvedCtxOpts.promptSoftCapTokens) },
+    // model-text-i18n(D3):usageHints 教学段跟随 i18n.locale(缺省 zh 与迁移前逐字一致)
+    options.i18n?.locale,
   )
 
   // 页面锚点(page-quote 配套):每轮 system 注入当前页 title+URL(pin 段跨压缩);node/headless 无 document 降级不注入
@@ -2534,6 +2538,8 @@ function buildCore(options: ChatSdkOptions, agentId: string, hostWatchState?: { 
     flagInstanceInnerRetries(mainLlm, { emit })
     core.agent = createAgent({
       llm: mainLlm,
+      // model-text-i18n(D3):i18n.locale 驱动模型可见文本(工具描述/usageHints/门禁);经内部扩展字段传给 createAgent
+      ...(options.i18n?.locale === 'en-US' ? { locale: 'en-US' } : {}),
       systemPrompt: baseSystemPrompt,
       tools: allTools,
       middleware: middlewares,

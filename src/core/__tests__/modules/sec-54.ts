@@ -406,6 +406,21 @@ export async function run(ctx: TestCtx): Promise<void> {
     const g2 = await (mw as any).wrapToolCall({ id: 't', name: 'write', args: { patch: { op: 'set', jsonPath: 'components.0.props.x', value: 'no' } }, state: {}, callConfig: undefined }, async () => ({ content: 'written' }))
     assert(!/PATH_DENIED/.test(g2.content), '✓ 删除失联:strict 维持原始 path 前缀口径(修前同款;由警告引导 read 复核/解焦,不自动收紧')
 
+    // #48 remove_focus 按提示词所示生效路径移除(调序后原始 path 与展示路径不同)
+    {
+      const b: any = { components: [{ type: 'a', __pgId: 'c_1' }, { type: 'b', __pgId: 'c_2' }] }
+      const m = createFocusMiddleware({ getSchema: () => schema, getBind: () => b })
+      m.setFocus({ path: 'components.0', label: 'a', pgId: 'c_1' })
+      b.components = [b.components[1], b.components[0]]
+      assert(m.getActiveFocuses()[0]?.path === 'components.1', '前置:调序后生效路径为 components.1')
+      m.removeFocus('components.1', 'agent')
+      assert(m.getFocuses().length === 0, '✓ 调序后 remove_focus(提示词所示生效路径 components.1)→ 正确移除(修前按原始 path 匹配恒失败)')
+      const m2 = createFocusMiddleware({ getSchema: () => schema, getBind: () => b })
+      m2.setFocus({ path: 'components.0', label: 'a', pgId: 'c_1' })
+      m2.removeFocus('components.0', 'agent')
+      assert(m2.getFocuses().length === 0, '✓ remove_focus 按原始存储 path 仍可移除(chip/外部 API 兼容)')
+    }
+
     // 无 __pgId 数据(非 codeAsset)全链恒等:setFocus 后调序 → 行为与修前一致(原始 path 直用)
     const bind2: any = { components: [{ type: 'a' }, { type: 'b' }] }
     const mw2 = createFocusMiddleware({ getSchema: () => schema, getBind: () => bind2 })

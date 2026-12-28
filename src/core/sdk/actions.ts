@@ -62,9 +62,9 @@ export function actionsToTools(actions: ActionMap, opts: ActionsToToolsOptions =
     tools.push(
       tool(
         async (args: Record<string, unknown>) => {
+          let result: unknown
           try {
-            const result = await def.run(args || {})
-            return result === undefined ? `动作 ${name} 执行完成。` : typeof result === 'string' ? result : JSON.stringify(result)
+            result = await def.run(args || {})
           } catch (e) {
             const msg = (e as Error)?.message || String(e)
             opts.onError?.({ name, message: msg })
@@ -74,6 +74,21 @@ export function actionsToTools(actions: ActionMap, opts: ActionsToToolsOptions =
               code: 'ACTION_FAILED',
               message: `动作 ${name} 执行失败:${msg}`,
               hint: '检查参数与宿主状态后修正重试;连续失败时换思路或如实告知用户,不要原样重发相同调用。',
+            })
+          }
+          if (result === undefined) return `动作 ${name} 执行完成。`
+          if (typeof result === 'string') return result
+          // 序列化与执行分开(#24):run 已成功,序列化失败不得报成「执行失败」(模型会重跑导致动作双执行)
+          try {
+            const json = JSON.stringify(result)
+            return json === undefined ? String(result) : json
+          } catch (e) {
+            const msg = (e as Error)?.message || String(e)
+            opts.onError?.({ name, message: `serialize: ${msg}` })
+            return toolError({
+              code: 'ACTION_RESULT_UNSERIALIZABLE',
+              message: `动作 ${name} 已执行完成,但返回值无法序列化为 JSON:${msg}`,
+              hint: '动作已经生效,不要重复调用;请如实向用户说明执行成功但结果无法展示(或让宿主把返回值改为可序列化/字符串)。',
             })
           }
         },

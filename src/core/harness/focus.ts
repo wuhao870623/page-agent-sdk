@@ -337,7 +337,13 @@ export function createFocusMiddleware(opts: FocusMiddlewareOptions): Middleware 
       })
     },
     removeFocus: (path, source) => {
-      mutate(source, (list) => list.filter((f) => f.path !== path))
+      // 提示词展示的是解析后的生效路径(调序后 components.0 → components.1):按原始 path 或生效路径任一命中即移除(#48)
+      const matches = (f: Focus): boolean => {
+        if (f.path === path) return true
+        if (f.pgId && opts.getBind) return resolveFocus(f, opts.getBind()).focus.path === path
+        return false
+      }
+      mutate(source, (list) => list.filter((f) => !matches(f)))
     },
     clearFocus: (source) => {
       mutate(source, () => [])

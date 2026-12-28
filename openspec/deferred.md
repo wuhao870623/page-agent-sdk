@@ -796,9 +796,9 @@ A3 曾写「116 个模块」,实测 sec-*.ts = **115**(runner import 同数)—�
 
 | 编号 | 问题 | 建议归属 |
 |---|---|---|
-| #19 | 零工具门禁按工具名计等效写(dryRun、失败写都算);引用块前置致带引用恒非祈使 | ⏳ 仍开放:`structure-tool-outcomes` 已落地但未顺手做(零工具门禁 `isZeroEffectiveWrite` 仍按工具名计);改读 `outcome` 前置已就绪,可并入「小修批」或下次动 `actionGate.ts` 时 |
-| #24 | actions 返回值序列化失败被报成「执行失败」,模型重跑致双执行 | ⏳ 仍开放:`structure-tool-outcomes` 已落地但未顺手做(`sdk/actions.ts` 仍在同一 try 里 `JSON.stringify`);可与 #19 并入「小修批」 |
-| #48 | 焦点调序后 `remove_focus` 按提示词所示路径移除恒失败 | ⏳ 仍开放:`enforce-write-authorization` 已落地但未顺手做(此次未动 `remove_focus` 匹配);同动 `focus.ts` 时可一并修 |
+| #19 | 零工具门禁按工具名计等效写(dryRun、失败写都算);引用块前置致带引用恒非祈使 | ✅ 已修(2026-12-28):等效写改按本轮成功写入(`writePaths` 非空)计;引用块前缀经 `stripQuoteContext` 剥离 |
+| #24 | actions 返回值序列化失败被报成「执行失败」,模型重跑致双执行 | ✅ 已修(2026-12-28):`run` 与序列化分开捕获,序列化失败回 `ACTION_RESULT_UNSERIALIZABLE`(已执行完成、勿重复调用) |
+| #48 | 焦点调序后 `remove_focus` 按提示词所示路径移除恒失败 | ✅ 已修(2026-12-28):`removeFocus` 按原始 path 或解析后生效路径任一命中即移除 |
 | #50 | verify 否决后恰逢轮次耗尽,返回被否决的旧答案 | `fix-common-path-failures` 顺风(`createAgent.ts` 收口) |
 | #55 | 引用计数只在构造时加一、`unmount` 非幂等 | `runtime-reconfig-consistency` |
 | #18 #20 #21 #22 #25 #26 | readSkillDoc 正文无超时;第 0 轮叙述门禁对示例问答误伤;`approval.timeoutMs: Infinity` 立即自动拒;hostWatcher 链被后装实例跳过;裁决段被无条件清空;字符串替换展开 `$&` 等(`vfs_edit` 与提案 replace) | 各是一处条件,合成一个「小修批」 |
@@ -864,3 +864,11 @@ A3 曾写「116 个模块」,实测 sec-*.ts = **115**(runner import 同数)—�
 - **`write` 追加元素被拒时,错误里的路径用的是批内序号**:⏸。`append` 的新元素含 schema 未声明的字段时,`SCHEMA_STRIP` 的路径形如 `components.0.props.subtitle` —— `0` 是本批新增元素的序号,不是追加后的实际下标(模型要追加的是第 26 个元素)。4.30.0 真 LLM 回归 `uispec` S5 实测出现一次:模型没被误导(提示里写明了是哪个字段),但路径不实。位置 `tools/dataOps.ts` 的 append 分支(`findStrippedKeys(undefined, elems[ei], parsed, jp ? `${jp}.${ei}` : String(ei)`)。重启触发条件:下一次动 `dataOps` 的 append 校验 / 回执(与 `appendLanded` 同族)。
 - **`npm publish` 时 package.json 被自动规范化**:⏸( cosmetic)。`repository.url` 写的是 `https://github.com/…`,npm 发布时规范成 `git+https://github.com/…` 并给一条 warn(4.30.0、4.30.1 都有,无实质影响)。修法:`npm pkg fix` 或手改 `repository.url`。重启触发条件:下次动 `package.json`。
 
+
+## 2026-12-28(model-text-i18n 实施中登记)
+
+> 输入 = model-text-i18n 实施过程。每项格式:结论 / 核心理由 / 重启触发条件。
+
+- **en-US 真 LLM `uispec` 全量复验未跑**:⏸。现有演示(`examples/*`)没有 locale 开关,`npm run test:real -- uispec` 固定以 zh-CN 运行;本次以「真 LLM en-US 冒烟」替代(createChatSdk headless + i18n en-US,工具描述全英文,模型 2s 按要求 write 落地并英文回复)。重启触发条件:demo 增加 locale 查询参数开关,或第二期将门禁检测正则英文化后,以 en-US 跑一轮 uispec 并确认无劣化。
+- **门禁检测正则仍以中文表达为锚**:⏸。本期迁的是模型可见**文案**(工具描述 / usageHints / 回灌),判定用的正则(`detectActionImperative` 中文动词表 / `detectStatusQuery` / `COMPLETION_ASSERT_RE` / `detectPageAssertion` / `detectTransitionalReply` 等)仍只认中文措辞 —— en-US 下用户用英文下指令、模型用英文回复时,零工具/状态询问/页面断言等门禁的**触发面**窄于 zh(完结门禁按 todos 未完成直接触发,不受影响)。重启触发条件:第二期(英文指令/回复的门禁检测)或收到 en-US 集成方门禁漏拦反馈。
+- **自定义 `use_<custom-id>` / 自定义子 agent description 未翻译**:⏸。目录按工具名覆盖(内置 use_html / use_rag / use_worker 已入目录);集成方自定义 id 的委派工具描述仍由 `委派给「<description>」` 中文模板生成(en 下保留宿主 description 原文 + 中文模板)。重启触发条件:en-US 下自定义子 agent 反馈,或把委派工具描述模板也纳入 locale。

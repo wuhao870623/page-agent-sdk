@@ -11,6 +11,7 @@
  */
 import type { TestCtx } from './_ctx'
 import { detectActionImperative, isZeroEffectiveWrite, buildTurnFactSheet, buildZeroToolFeedback, mentionsLocation, detectStatusQuery, assertsCompletion, isZeroToolCalls, buildStatusQueryFeedback, type TurnToolUsage } from '../../harness/actionGate'
+import { appendQuoteContext, stripQuoteContext } from '../../tools/quoteInput'
 
 export async function run(ctx: TestCtx): Promise<void> {
   const { assert } = ctx
@@ -53,6 +54,15 @@ export async function run(ctx: TestCtx): Promise<void> {
       '✓ 示例词在窗口外 → 照常命中操作(首子句「把标题改成红色」;全文级豁免会漏拦此类)')
     assert(detectActionImperative('照示例的样子重新生成整个页面') === false,
       '✓ 首子句含示例词 → 豁免(宁漏勿误方向:窗口级与门禁哲学一致)')
+    // #19 引用块前置:appendQuoteContext 前缀占满首子句窗口 → 修前恒非祈使;剥掉引用前缀后看真实内容
+    const qPlain = appendQuoteContext('把标题改成红色', { text: '引用的原文', source: '页面 · 小节' })
+    assert(detectActionImperative(qPlain) === true, '✓ 引用块前置(带来源)剥前缀后仍识别操作祈使(#19)')
+    assert(stripQuoteContext(qPlain) === '把标题改成红色', '✓ stripQuoteContext 还原真实用户内容')
+    const qAnchor = appendQuoteContext('把标题改成红色', { text: '原文', anchor: { selector: '#p', offset: 3, occurrence: 2, heading: '小节', docId: 'd' } })
+    assert(stripQuoteContext(qAnchor) === '把标题改成红色' && detectActionImperative(qAnchor) === true, '✓ 带锚点元信息行/偏移/出现次数的引用块同样剥离')
+    const qQuestion = appendQuoteContext('这是什么?', { text: 'x' })
+    assert(detectActionImperative(qQuestion) === false, '✓ 引用 + 问句仍非操作(豁免不被破坏)')
+    assert(stripQuoteContext('普通内容') === '普通内容', '✓ 非引用形态原样返回')
   }
 
   // ===== B. isZeroEffectiveWrite =====
@@ -62,7 +72,10 @@ export async function run(ctx: TestCtx): Promise<void> {
     assert(isZeroEffectiveWrite(mk({}), isWrite) === true, '✓ 零写判定 → 零工具 = 零等效写')
     assert(isZeroEffectiveWrite(mk({ read: 2, query_data: 1, search_data: 3 }), isWrite) === true, '✓ 零写判定 → 只读工具(read/query/search)不算写')
     assert(isZeroEffectiveWrite(mk({ read: 1, write: 0 }), isWrite) === true, '✓ 零写判定 → write×0 计数为零不算')
-    assert(isZeroEffectiveWrite(mk({ read: 1, write: 1 }), isWrite) === false, '✓ 零写判定 → 有写工具 = 非零')
+    // #19:写工具按「本轮有成功写入(writePaths 非空)」计等效写,不再按工具名「调用过就算」
+    assert(isZeroEffectiveWrite(mk({ read: 1, write: 1 }), isWrite) === true, '✓ 零写判定 → write 调用过但无成功写入(dryRun/失败/keep_external)= 零等效写(#19)')
+    assert(isZeroEffectiveWrite({ counts: { write: 2 }, writePaths: ['title'], failures: 1 }, isWrite) === false, '✓ 零写判定 → 有成功写入路径 → 非零')
+    assert(isZeroEffectiveWrite({ counts: { write: 1, draft_commit: 1 }, writePaths: [], failures: 2 }, isWrite) === true, '✓ 零写判定 → 多次失败写/无成功写仍零等效写')
     assert(isZeroEffectiveWrite(mk({ use_html: 1 }), isWrite) === false, '✓ 零写判定 → 委派工具(use_html)计等效写(editor 主场景)')
     assert(isZeroEffectiveWrite(mk({ spawn_agents: 1 }), isWrite) === false, '✓ 零写判定 → spawn_agents 计等效写')
     assert(isZeroEffectiveWrite(mk({ eval_script: 1 }), isWrite) === true, '✓ 零写判定 → eval_script 默认 query(条件写在标注,此桩不含)')

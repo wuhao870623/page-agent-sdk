@@ -12,6 +12,7 @@
  *
  * 装载顺序:在 permissions 之后(白名单先自动拒,幸存的写操作再人工确认)。
  */
+import { resolveModelText } from './modelText'
 import type { Middleware, ToolCallContext, ToolExecResult } from './middleware'
 
 export interface ApprovalOptions {
@@ -122,7 +123,7 @@ export function createApprovalMiddleware(opts: ApprovalOptions = {}): Middleware
               (Array.isArray(a.patches) ? a.patches.map((p: any) => p?.jsonPath).filter(Boolean).join(',') : '') ||
               ''
             resolve({
-              content: `用户拒绝了 ${ctx.name} 调用${scope ? `(path=${scope})` : ''}。请改用只读工具、调整路径或换方案后再试。`,
+              content: resolveModelText((opts as { locale?: string }).locale, 'gate.approval.rejected', { name: ctx.name, scope: scope ? `(path=${scope})` : '' }),
               status: 'error' as const,
             })
           } else {

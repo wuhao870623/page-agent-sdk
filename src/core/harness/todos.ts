@@ -11,6 +11,7 @@
  * createTodosMiddleware(initialTodos, { maxPlanRevisions }) 支持从持久化恢复注入;reset 运行期可重置。
  */
 import { tool } from '@langchain/core/tools'
+import { resolveModelText } from './modelText'
 import { z } from 'zod'
 import type { Middleware } from './middleware'
 import type { Todo, TodoStatus } from './state'
@@ -94,7 +95,7 @@ export function detectIncompleteFinish(todos: Todo[], finalContent: string): boo
  *  不新增触发/预算(引导与机制同 ship,见 usageHints evidence 段)。
  *  3.44.1 误伤修复:rider 只列「本 invoke 内翻转/新建」的项(todosStatusAtStart 快照 diff)—— todos 跨轮
  *  持久化,上一任务遗留的 completed-空-evidence 项不该在本轮回灌里发难(与 A2 审计面同款口径)。 */
-export function buildGateFeedback(todos: Todo[], todosStatusAtStart?: Map<string, { status: string; content: string }>): string {
+export function buildGateFeedback(todos: Todo[], todosStatusAtStart?: Map<string, { status: string; content: string }>, locale?: string): string {
   const pending = todos.filter((t) => t.status !== 'completed')
   const lines = pending.map((t) => `#${t.id} [${t.status}] ${t.content.length > 60 ? `${t.content.slice(0, 60)}…` : t.content}`).join('\n')
   const noEvidence = todos.filter(
@@ -106,9 +107,9 @@ export function buildGateFeedback(todos: Todo[], todosStatusAtStart?: Map<string
     },
   )
   const rider = noEvidence.length
-    ? `\n另有 ${noEvidence.length} 项已标记完成但 evidence 为空(${noEvidence.map((t) => `#${t.id}`).join('、')}):标记完成时请用 update_todo 附 evidence(本次实际写入的 jsonPath,如 components.2);经委派完成等无主写路径时如实写明完成方式。`
+    ? resolveModelText(locale, 'gate.completion.rider', { n: noEvidence.length, ids: noEvidence.map((t) => `#${t.id}`).join(locale === 'en-US' ? ', ' : '、') })
     : ''
-  return `⚠️ 任务未完成:待办清单还有 ${pending.length} 项未完成:\n${lines}\n若这些工作实际已完成,请先用 update_todo 把它们全部标记 completed(或一次 write_todos 整表替换)再给出最终总结;若尚未完成,请继续执行剩余任务。不要中途停止。${rider}`
+  return resolveModelText(locale, 'gate.completion.tpl', { pending: pending.length, lines, rider })
 }
 
 export interface TodosMiddlewareOptions {

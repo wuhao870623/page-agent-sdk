@@ -4,6 +4,25 @@
 
 ## [Unreleased]
 
+## [4.33.0] - 2026-12-28
+
+> 定级 **minor**:`model-text-i18n`(模型可见文本目录跟随 `i18n.locale`,新增 capability `model-text-locale`)+ 三项 deferred 小修(#19 / #24 / #48);无新增配置项,zh-CN 缺省逐字不变。
+
+### Added
+
+- **模型可见文本跟随 `i18n.locale`(model-text-i18n)**:新增模型文本目录 `harness/modelText.ts`(键→zh/en 模板,`{name}` 插值;缺键回退中文不抛错)。`i18n.locale: 'zh-CN'`(缺省)下所有文本与现状逐字一致(selftest 快照锁);`'en-US'` 下三块切英文:① 内置工具 description(55 条:dataOps / vfs / dom / 截图 / fetch / focus / checkpoint / RPC / subagent / todos / skills / html & rag 子 agent 等,装配期经 `localizeToolDescriptions` 以 Proxy 按工具名覆盖 description,不改原对象、多实例互不污染);② usageHints 教学段(全部提示行 + token 预算两档 + 写失败提醒);③ 门禁与收口回灌(transitional / 完结 / 零工具 / 状态询问 / 页面断言 / evidence 审计 / factSheet / approval 拒绝)。子 agent 栈继承主装配 locale(工具描述与门禁同为英文)。无新增配置项、无公共类型变化。
+
+### Fixed
+
+- **零工具门禁的等效写仍按工具名计(#19)**:写工具 dryRun、失败写、冲突保留外部(数据零变化)都被当成「做过」,门禁不回灌。现按本轮是否有成功写入(`writePaths` 非空,由 writeGate/outcome 判定)计;委派工具逻辑不变。
+- **引用块前置导致操作指令恒非祈使(#19)**:`appendQuoteContext` 把引用前缀拼在用户消息前,占满首子句 16 字窗口 → 带引用的操作指令被门禁判为非祈使。现 `detectActionImperative` 先剥引用前缀(`stripQuoteContext`)只看真实用户内容。
+- **actions 返回值序列化失败被报成「执行失败」(#24)**:`JSON.stringify` 与 `run` 在同一个 try 里,循环引用等序列化失败被报成 `ACTION_FAILED`,模型可能重跑导致动作双执行。现分开捕获:执行成功但序列化失败返回 `ACTION_RESULT_UNSERIALIZABLE`,回执明确「已执行完成,不要重复调用」。
+- **焦点调序后 `remove_focus` 按提示词所示路径移除恒失败(#48)**:提示词展示解析后的生效路径,存储仍是原始 path。现 `removeFocus` 按原始 path 或解析后生效路径任一命中即移除(原始 path 兼容不变)。
+
+### 测试计数
+
+- selftest 4586 → **4599**(#19/#24/#48 回归:引用块剥离、等效写新口径、actions 序列化、remove_focus 生效路径); selftest 4599 → **4632**(model-text-i18n:新 `sec-150` 33 条——目录完整性 / zh 快照锁 / Proxy 隔离 / usageHints 与门禁 en 值);e2e 1439 → **1449**(新 `model-text-i18n` 10 条:en 全内置工具无 CJK / en 完结门禁回灌 / en 子 agent 栈);browser 204 → **204**(不变)。
+
 ## [4.32.0] - 2026-12-28
 
 > 定级 **minor**(OpenSpec change `contain-untrusted-execution`):不可信输入收口 —— 沙箱全局白名单与受保护字段隔离、诊断凭据打码、净化白名单共享 dom_edit、dom_edit 危险闸、抓取/检索有界、围栏每次唯一;不新增配置项,以收紧为主。

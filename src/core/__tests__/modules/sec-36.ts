@@ -64,6 +64,19 @@ export async function run(ctx: TestCtx): Promise<void> {
   const bothTool = actionsToTools({ both: { description: 'b', params: z.object({}), schema: z.object({ note: z.string() }), run: () => 'x' } })[0]
   assert((await invoke(bothTool, {})) === 'x', '✓ params 与 schema 同给 → params 优先(空参形态,别名不生效)')
 
+  // #24:run 成功但返回值不可序列化 → 不得报成「执行失败」(模型会重跑导致动作双执行)
+  {
+    let ran = 0
+    const circular: any = { name: 'ok' }; circular.self = circular
+    const errs: string[] = []
+    const cycTool = actionsToTools({ cyc: { description: 'cyc', run: () => { ran++; return circular } } }, { onError: ({ message }) => errs.push(message) })[0]
+    const cycRes = await invoke(cycTool, {})
+    assert(ran === 1 && cycRes.startsWith('ERROR:') && cycRes.includes('ACTION_RESULT_UNSERIALIZABLE') && !cycRes.includes('ACTION_FAILED'),
+      '✓ action 序列化失败 → ACTION_RESULT_UNSERIALIZABLE(不再误报执行失败;修前 ACTION_FAILED)')
+    assert(cycRes.includes('已执行完成') && cycRes.includes('不要重复调用'), '✓ 回执明确「已执行完成、不要重复调用」(防双执行)')
+    assert(errs.length === 1 && errs[0].startsWith('serialize:'), '✓ onError 留痕带 serialize 前缀(区分 run 抛错)')
+  }
+
   // ✓ action tool run 返 undefined → 默认完成文案
   const voidTool = actionsToTools({ noop: { description: 'noop', run: () => undefined } })[0]
   const voidResult = await invoke(voidTool, {})

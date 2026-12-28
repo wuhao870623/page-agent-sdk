@@ -42,6 +42,7 @@ import {
 } from './actionGate'
 import { detectIncompleteFinish, buildGateFeedback } from './todos'
 import { detectQuestionIntent } from './intentGuard'
+import { resolveModelText } from './modelText'
 import type { Todo } from './state'
 
 /** 门禁链可变预算状态(每 invoke 新建,与 turnUsage 同生命周期;引用传入内部自增) */
@@ -110,6 +111,8 @@ export interface RunFinishGatesInput {
   /** 延迟生效写 action 名集(action-host-semantics S1-D):事实清单对其中调用注记「待用户确认后才生效」;
    *  等效写计数不含此类(调用成功 ≠ 已写入);缺省 = 清单与现行为逐字节一致 */
   deferredWriteTools?: Set<string>
+  /** 模型可见文案语言(model-text-i18n;缺省 zh-CN) */
+  locale?: string
 }
 
 /** 各层预算上限(原 createAgent 常量平移;≤2 = 一次回灌即收敛,两次仍异常则放行强收) */
@@ -125,6 +128,7 @@ const MAX_PAGE_ASSERTION_RETRIES = 2
  */
 export function runFinishGates(i: RunFinishGatesInput): GateOutcome {
   const { state: g, garbled, rounds } = i
+  const loc = i.locale
   const content = i.finalContent
   if (garbled) return null  // 乱码文本:门禁全跳(原文都不可信,回灌无意义)
 
@@ -159,8 +163,7 @@ export function runFinishGates(i: RunFinishGatesInput): GateOutcome {
       gate: {
         stage: 'transitional_retry',
         attempt: g.transitionalRetries,
-        feedback:
-          '⚠️ 你刚才只输出了计划/行动叙述(如「我先看看」「开始添加」),没有发起任何工具调用,因此什么都未执行。请立即用标准 function calling 调用所需工具把任务做完,全部完成后再给出总结回复。',
+        feedback: resolveModelText(loc, 'gate.transitional'),
         logData: { rounds },
       },
     }
@@ -175,7 +178,7 @@ export function runFinishGates(i: RunFinishGatesInput): GateOutcome {
       gate: {
         stage: 'completion_gate',
         attempt: g.completionRetries,
-        feedback: buildGateFeedback(i.todos, i.todosStatusAtStart),
+        feedback: buildGateFeedback(i.todos, i.todosStatusAtStart, loc),
         logData: { pending: i.todos.filter((t) => t.status !== 'completed').map((t) => t.id) },
       },
     }
@@ -193,7 +196,7 @@ export function runFinishGates(i: RunFinishGatesInput): GateOutcome {
         gate: {
           stage: 'evidence_audit_gate',
           attempt: g.auditRetries,
-          feedback: buildEvidenceAuditFeedback(auditOffenders),
+          feedback: buildEvidenceAuditFeedback(auditOffenders, loc),
           logData: { offenders: auditOffenders.map((t) => ({ id: t.id, evidence: t.evidence })) },
         },
       }
@@ -225,8 +228,8 @@ export function runFinishGates(i: RunFinishGatesInput): GateOutcome {
     && !declaresDeferredPending(content, i.turnUsage, i.deferredWriteTools)
     && !/[?？]\s*$/.test(content.trim())) {
     g.zeroToolRetries += 1
-    const factSheet = buildTurnFactSheet(i.turnUsage, i.todos, i.isWriteToolByName, i.deferredWriteTools)
-    return { kind: 'feedback', gate: { stage: 'zero_tool_gate', attempt: g.zeroToolRetries, feedback: buildZeroToolFeedback(factSheet), logData: { factSheet } } }
+    const factSheet = buildTurnFactSheet(i.turnUsage, i.todos, i.isWriteToolByName, i.deferredWriteTools, loc)
+    return { kind: 'feedback', gate: { stage: 'zero_tool_gate', attempt: g.zeroToolRetries, feedback: buildZeroToolFeedback(factSheet, loc), logData: { factSheet } } }
   }
 
   // 4. status-query-zero-verify-gate:状态询问 + 本轮零工具(连 read 都没调)+ 断言完成态 → 先核实再断言
@@ -235,8 +238,8 @@ export function runFinishGates(i: RunFinishGatesInput): GateOutcome {
     && detectStatusQuery(lastHumanContent)
     && assertsCompletion(content)) {
     g.zeroToolRetries += 1
-    const factSheet = buildTurnFactSheet(i.turnUsage, i.todos, i.isWriteToolByName, i.deferredWriteTools)
-    return { kind: 'feedback', gate: { stage: 'status_query_gate', attempt: g.zeroToolRetries, feedback: buildStatusQueryFeedback(factSheet), logData: { factSheet } } }
+    const factSheet = buildTurnFactSheet(i.turnUsage, i.todos, i.isWriteToolByName, i.deferredWriteTools, loc)
+    return { kind: 'feedback', gate: { stage: 'status_query_gate', attempt: g.zeroToolRetries, feedback: buildStatusQueryFeedback(factSheet, loc), logData: { factSheet } } }
   }
 
   // 4.5 page-assertion-zero-basis-gate(S3,host-integration-contract):回复断言页面内容 × 本轮零页面依据
@@ -251,8 +254,8 @@ export function runFinishGates(i: RunFinishGatesInput): GateOutcome {
     && !declaresNoAction(content)
     && !endsWithQuestion) {
     g.pageAssertionRetries += 1
-    const factSheet = buildTurnFactSheet(i.turnUsage, i.todos, i.isWriteToolByName, i.deferredWriteTools)
-    return { kind: 'feedback', gate: { stage: 'page_assertion_gate', attempt: g.pageAssertionRetries, feedback: buildPageAssertionFeedback(factSheet), logData: { factSheet } } }
+    const factSheet = buildTurnFactSheet(i.turnUsage, i.todos, i.isWriteToolByName, i.deferredWriteTools, loc)
+    return { kind: 'feedback', gate: { stage: 'page_assertion_gate', attempt: g.pageAssertionRetries, feedback: buildPageAssertionFeedback(factSheet, loc), logData: { factSheet } } }
   }
 
   // 5. 预算耗尽仍零工具收尾:observable 留痕(谎报放行恰是最该让集成方知晓的时刻,不能零感知)。
@@ -270,7 +273,7 @@ export function runFinishGates(i: RunFinishGatesInput): GateOutcome {
       obs: {
         code: 'ZERO_TOOL_GATE_EXHAUSTED',
         message: '操作指令经 2 次回灌后仍以零工具纯文本收尾(疑似谎报完成),已放行;最终回复可能不实',
-        context: { factSheet: buildTurnFactSheet(i.turnUsage, i.todos, i.isWriteToolByName, i.deferredWriteTools) },
+        context: { factSheet: buildTurnFactSheet(i.turnUsage, i.todos, i.isWriteToolByName, i.deferredWriteTools, loc) },
       },
     }
   }
@@ -288,7 +291,7 @@ export function runFinishGates(i: RunFinishGatesInput): GateOutcome {
       obs: {
         code: 'PAGE_ASSERTION_GATE_EXHAUSTED',
         message: '页面断言经 2 次回灌后仍以零页面读取收尾(疑似凭记忆编造页面内容),已放行;最终回复中的页面内容断言可能不实',
-        context: { factSheet: buildTurnFactSheet(i.turnUsage, i.todos, i.isWriteToolByName, i.deferredWriteTools) },
+        context: { factSheet: buildTurnFactSheet(i.turnUsage, i.todos, i.isWriteToolByName, i.deferredWriteTools, loc) },
       },
     }
   }
@@ -336,13 +339,9 @@ export function auditEvidenceOffenders(
 }
 
 /** evidence 审计回灌文案(三出口:改真路径 / 改回 pending / 如实说明完成方式) */
-function buildEvidenceAuditFeedback(offenders: Todo[]): string {
+function buildEvidenceAuditFeedback(offenders: Todo[], locale?: string): string {
   const lines = offenders
     .map((t) => `#${t.id}(${t.content.length > 40 ? `${t.content.slice(0, 40)}…` : t.content}) evidence:「${(t.evidence ?? '').slice(0, 80)}」`)
     .join('\n')
-  return [
-    '⚠️ 以下已完成任务的 evidence 路径与本次会话的写入记录对不上(该路径从未被写入):',
-    lines,
-    '请核实并处理:① 路径写错 → 用 update_todo 修正 evidence 为本次实际写入的 jsonPath;② 实际未完成 → 改回 pending 继续执行,不要谎报完成;③ 工作经委派子 agent 等未走主写路径完成 → 修正 evidence 为如实说明(不含路径样式文字)。',
-  ].join('\n')
+  return [resolveModelText(locale, 'gate.evidence.lead'), lines, resolveModelText(locale, 'gate.evidence.fix')].join('\n')
 }

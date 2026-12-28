@@ -30,8 +30,8 @@
 npm run dev       # 本地开发(端口 3000;被占则自动换)
 npm run build     # 库模式构建到 dist/(lib + headless + iife 三产物)
 npm run preview   # 预览构建产物
-npm run test          # 自测(tsx 跑 src/__tests__/selftest.ts,4586 项断言)
-npm run test:e2e      # 集成层 e2e(node 跑构建产物 dist,1439 项;tests/e2e/<module>.mjs 按模块拆分)
+npm run test          # 自测(tsx 跑 src/__tests__/selftest.ts,4632 项断言)
+npm run test:e2e      # 集成层 e2e(node 跑构建产物 dist,1449 项;tests/e2e/<module>.mjs 按模块拆分)
 npm run test:browser  # 浏览器 E2E(Playwright + mock LLM 双协议拦截,204 项;tests/browser/<demo>.spec.ts)
 npm run test:node-real  # node 真 LLM 冒烟(server-companion P0:headless dist 双协议 read→write→restore;无 key 自动 skip)
 ```
@@ -153,13 +153,13 @@ before 类正序、after 类逆序、wrap 类洋葱。新增能力做成**中间
 
 #### 1. 单元/集成自测(必跑,无 LLM 依赖)
 ```bash
-npm test    # tsx 跑 src/core/__tests__/selftest.ts,4586 项断言
+npm test    # tsx 跑 src/core/__tests__/selftest.ts,4632 项断言
 ```
-按模块拆分:`src/core/__tests__/modules/sec-NN.ts`(144 个模块)各导出 `run(ctx)`,runner 汇总;共享 `TestCtx` 在 `modules/_ctx.ts`。tsx 跑源码(不经构建),触不到 createChatSdk 顶层 API 作用域。**改任何核心模块后必跑**。
+按模块拆分:`src/core/__tests__/modules/sec-NN.ts`(145 个模块)各导出 `run(ctx)`,runner 汇总;共享 `TestCtx` 在 `modules/_ctx.ts`。tsx 跑源码(不经构建),触不到 createChatSdk 顶层 API 作用域。**改任何核心模块后必跑**。
 
 #### 2. 集成层 e2e(改 createChatSdk 顶层 API 后必跑)
 ```bash
-npm run build && npm run test:e2e    # node 跑 dist 产物,1439 项
+npm run build && npm run test:e2e    # node 跑 dist 产物,1449 项
 ```
 模块在 `tests/e2e/<module>.mjs`(40 个:systemprompt/dynamic-register/inspect/subagents/events/storage/exports/data-slots/presets/boundary/custom-injection/conflict/automation/llm-provider/focus/images/resources/agent-compression/headless-subpath/legacy-subpath/capability-packs/authorization-surface/hang-feedback/main-sub-isolation/session-integrity/context-economy/host-integration/mcp/diagnostics/instruction-adherence/thinking-mode/eval-toolkit/evidence-audit/stale-read-invalidation/auto-title/action-semantics/host-watch/proposals/full-stack/size-budget),共享 stub 在 `tests/e2e/_helpers.mjs`(StubChatModel 在 `_stub-model.mjs`,响应队列驱动真 ReAct)。覆盖顶层 return 对象作用域。**改 createChatSdk 返回对象、AgentCore 接口、动态注册 API、默认提示词、新增导出/配置项后必跑**。
 
@@ -198,7 +198,7 @@ rg -o "createChatSdk|setData|systemPromptHelpers" /tmp/sdk.mjs | sort -u
 | 构建配置 | — | ✅(用 dist) | — | plain.html | — |
 
 #### 新增功能测试同步约定(强制)
-每新增功能/配置项/导出 API,**必须同步补测试**(同 commit),至少 1 条「正常工作」+ 1 条「边界/错误」。判定:selftest = 底层纯函数/工具逻辑/中间件 hooks;e2e = 顶层返回对象方法/AgentCore/新 capabilities/新导出/inspect 反射。命名以 `✓` 开头写「功能名 → 预期行为」。**计数同步**:更新本文件断言计数(4586/1439/204)与 README 中英文;`node scripts/check-test-counts.mjs` 静态对账(各文件声明计数互相一致),发布前 `--run` 实跑取真值。自检:`npm test && npm run build && npm run test:e2e` 三绿方可提交。
+每新增功能/配置项/导出 API,**必须同步补测试**(同 commit),至少 1 条「正常工作」+ 1 条「边界/错误」。判定:selftest = 底层纯函数/工具逻辑/中间件 hooks;e2e = 顶层返回对象方法/AgentCore/新 capabilities/新导出/inspect 反射。命名以 `✓` 开头写「功能名 → 预期行为」。**计数同步**:更新本文件断言计数(4632/1449/204)与 README 中英文;`node scripts/check-test-counts.mjs` 静态对账(各文件声明计数互相一致),发布前 `--run` 实跑取真值。自检:`npm test && npm run build && npm run test:e2e` 三绿方可提交。
 
 #### 发布前必跑顺序
 `npm run build` → `npm test` → `npm run test:e2e` → `npm run test:browser` → `npm run test:exports`(types 与 src 导出对齐)→ `npm run test:types`(对外 types 对齐;**src 真错门禁**:`npx tsc -p tsconfig.json --noEmit 2>&1 | grep 'error TS' | grep -v __tests__ | grep -v examples/` 须为空)→ `npm run test:types-alignment`(d.ts↔src 双向互判,含 E1 的 Same 互赋值签名断言)→ `npm run test:types-novue`(无 vue 项目解析探针:paths 哨兵阻断,E2)→ `npm run test:size`(体积阈值 + **文档体积数字对账**:漂移先 `node tests/size-check.mjs --write-docs` 一键写回)→ `node scripts/check-test-counts.mjs`(三计数+README 徽章+CHANGELOG 对账;漂移即红)→ `npm pack --dry-run`(核对不含 `.env`/`src`/`examples`/笔记)→ 版本 bump → publish → CDN 验证
@@ -222,7 +222,7 @@ createChatSdk({
 ```
 - **capabilities**:默认开 `dataOps`/`fetch`/`planning`/`skills`/`vfs`/`summarization`/`memory`/`subagent`/`focus`/`workingMemory`/`missionAnchor`/`contextInspector`/`inspectEnv`;opt-in `verify`/`domInspect`(get_dom/read_page 常驻 + dom_search/dom_info 经 dom-inspect skill 按需注入)/`domEdit`(dom_edit+dom_restore,requires domInspect)/`automation`/`agentCompression`/`draftWrite`。**`tracing`/`skillHostScript`/`preferences`/`bulkGuard` 已于 4.1.0 随 round2 移除**(残键静默忽略;skillHostScript 的 `exec.context:'host'` 残值落 sandbox 执行 = 宿主全权降级沙箱语义反转,CHANGELOG 明示;`todoDeps` 已撤除,残键静默忽略零影响)
 - **预设**(`presets`):`pageBuilder`(3.9+ 仅场景化身份 prompt;HTML 子 agent 由装配期自动装配,preset 不再自带)/ `researcher` / `minimal`,spread 进 `createChatSdk`
-- **headless**(`ui: false`):不渲染内置对话框,用 `sdk.messages` + `send`/`stream` 自建 UI。**精简子路径** `page-agent-sdk/headless`(纯核心,ESM ~870KB vs 主包 ~1.3MB)。headless 持久化:`sdk.stream` 不自动落盘,每轮后手动 `sdk.afterRound()`(`send` 自动)。headless 调试复用内置 `DebugDrawer`(纯 props:`logs=sdk.debugLogs`/`getInfo`/`infoTick`/`getSkillContent`,可选 `exportDiagnostics` 一键诊断报告,缺省降级本地聚合)。**debugLogs 单条体积守卫(4.11.2 B7)**:`log()`/`pushLog()` chokepoint 单条序列化 ≤8KB(字符串字段超 1200 保前缀 1000 + 截断标记;海量字段整体 `__truncated`;环安全)—— 修前 300 条 FIFO 但单条字节无界,大 read 结果/整页 HTML args 单条可数 MB。**诊断导出**(3.29):`sdk.exportDiagnostics()` 聚合 debugLogs/messages/inspect/usage/dataSummary 为 JSON(隐私收口:不 dump bind/剥 schema/url 凭据打码/6MB 总长闸;日志侧受单条守卫同源截断),DebugDrawer 💾 按钮一键下载 JSON 文件(3.36.1 起原复制改下载,大日志 clipboard 易截断)
+- **headless**(`ui: false`):不渲染内置对话框,用 `sdk.messages` + `send`/`stream` 自建 UI。**精简子路径** `page-agent-sdk/headless`(纯核心,ESM ~920KB vs 主包 ~1.4MB)。headless 持久化:`sdk.stream` 不自动落盘,每轮后手动 `sdk.afterRound()`(`send` 自动)。headless 调试复用内置 `DebugDrawer`(纯 props:`logs=sdk.debugLogs`/`getInfo`/`infoTick`/`getSkillContent`,可选 `exportDiagnostics` 一键诊断报告,缺省降级本地聚合)。**debugLogs 单条体积守卫(4.11.2 B7)**:`log()`/`pushLog()` chokepoint 单条序列化 ≤8KB(字符串字段超 1200 保前缀 1000 + 截断标记;海量字段整体 `__truncated`;环安全)—— 修前 300 条 FIFO 但单条字节无界,大 read 结果/整页 HTML args 单条可数 MB。**诊断导出**(3.29):`sdk.exportDiagnostics()` 聚合 debugLogs/messages/inspect/usage/dataSummary 为 JSON(隐私收口:不 dump bind/剥 schema/url 凭据打码/6MB 总长闸;日志侧受单条守卫同源截断),DebugDrawer 💾 按钮一键下载 JSON 文件(3.36.1 起原复制改下载,大日志 clipboard 易截断)
 - **UI 模块可复用**:`ChatDialog` / `MessageContent` / `CodePreview` / `DebugDrawer` / `SkillPanel` + `useChat` 均从入口导出。`inspect()` 的 `AgentInfo` 含每工具 `source`/mcp/上下文构成等。框架无关集成见 `demo/plain.html`
 
 ## 编码规范
@@ -231,6 +231,7 @@ createChatSdk({
 - **d.ts 类型面纪律(E 批 API 面收口 4.13.0)**:① `Middleware`/`HarnessState`/五工厂(`createAgent`/`createSubagentMiddleware`/`resolveContextOptions`/`createVfs`/`useChat`)等已是**真实签名投射** —— 新增钩子/字段必须同步投射,`npm run test:types-alignment` 的 Same 互赋值 + keyof 双向断言会红;② 两个 d.ts 用**内联 vue 桩**(`Ref`/`InjectionKey`/`DefineComponent`,文件头部),**严禁回退 `import 'vue'`**(exports-consistency 静态 grep + `test:types-novue` 哨兵探针双看守);③ 新增非 UI 导出必须**主包与 headless 双侧**同加(exports-consistency 第三向断言:UI 白名单外零容忍);④ `SubagentOptions` = createSubagentMiddleware 选项(spawn 运行时覆盖参数是 spawn 工具 zod args,勿再造同名异物类型)
 - **工具成败只读 `outcome`(structure-tool-outcomes)**:`ToolExecResult.outcome`(`{ ok, code?, written? }`) 是工具调用成败的唯一真相源 —— 归一点 = 中间件洋葱每层 + 执行器收口(`ensureToolOutcome`:显式上报优先,缺省按 `status === 'error'` 或 `ERROR:` 前缀派生并取错误码;抛错/超时/工具不存在带码 `TOOL_ERROR`/`TOOL_TIMEOUT`/`TOOL_NOT_FOUND`),`written` 仅写工具上报(dataOps 成功 true;dryRun / 冲突保留外部 / no-op 删除 false),未上报的写工具按 ok 推定。**禁止对 content 做前缀/子串/关键词匹配判成败**(verify 经 ToolMessage `additional_kwargs.__pgOutcome` 读 outcome);内置工具业务失败走 `toolError()`(带码结构)或 `toolErrorText()`(裸文案迁移出口,既有文本逐字冻结,勿手拼 `'ERROR: '`);需要精确上报用 `withToolOutcome()`(挂 `__pgToolOutcome` 键的 String 对象,`coreExecTool` 解包,直接 invoke 的调用方仍按字符串用)
 - **工具效果描述单一真相源(enforce-write-authorization)**:`harness/toolEffect.ts` 的 `describeToolEffect(tool, args)` 返回 `{kind, scopes, whole, domain}`(domain: data/vfs/resource/dom)—— 读写类别与触及路径由工具定义点 `annotateToolEffect(tool, BUILTIN_TOOL_EFFECTS[name])` 声明(条件写用 kind 函数,如 eval_script 仅 transform 写;读工具也标注),通用提取器 `extractEffectScopes` 是**唯一一份**路径提取(四种 jsonPath + move 目标 + `path`);**守卫(permissions / 聚焦 strict / componentLock 写与代码字段守卫 / subagent `writablePaths` / writeGate)只经它取效果,禁止各自从 args 提取路径或重读写标注**(`rg "writeCapable' in|a\.jsonPath"` 零命中);`writeCapable` 保留为集成方兼容入口(内部折算 kind);vfs/dom/资源按 domain 分流。permissions 写按实际触达面(整体 set/merge 键路径枚举 ≤8 层/4000 条超限保守拒、整体回退有写 deny 即拒、带路径回退按路径、resource_update 纳入),读侧 dataOps `readPolicy` 占位 `⟦denied:路径⟧` + 显式读被拒(子 agent 栈同受约束);`restore_data({path})` 支持带路径回退
+- **模型可见文本跟随 `i18n.locale`(model-text-i18n,2026-12-28)**:`harness/modelText.ts` 的 `MODEL_TEXT` 是模型可见固定文本的单一目录(zh/en 模板 `{name}` 插值;`resolveModelLocale` 仅 `'en-US'` 切英文,其余 zh-CN;缺键回退 zh、未知占位保留)。覆盖工具 description(装配期 `localizeToolDescriptions` 在 createAgent 初始化/setTools 按 `tool.<name>.desc` 用 Proxy 覆盖 description —— 不改原对象,静态单例与多实例隔离,zh 零触碰)、usageHints 全部教学段与 token 提示、门禁/收口回灌(actionGate/todos/gateChain/approval 的 builder 接可选 locale)。locale 走内部扩展字段(createAgent options / subagent opts / usageHints 4th arg / approval opts,公共类型不变);子 agent 栈继承主 locale。英文门禁检测正则仍以中文表达为锚(英文指令的祈使/状态询问检测留待第二期)
 - 改构建依赖同步 `vite.config.ts` 的 external/globals
 - `.env` 的 `VITE_AI_SYSTEM_PROMPT` 写单行;**凭据只进 `.env`(gitignore),不进代码/仓库/文档**
 - **新增功能必须同步补测试**(见「新增功能测试同步约定」),无测试不予合并/发布

@@ -522,6 +522,8 @@ async function runSubagent(
     )
   }
   const child = createAgent({
+    // model-text-i18n(D3):子栈继承主装配 locale(工具描述/门禁同语言)
+    ...((opts as { locale?: string }).locale === 'en-US' ? { locale: 'en-US' } : {}),
     // 模型能力透传(显式声明优先,驱动子 agent offload 阈值/压缩触发,修原 16K 误算 silent bug)
     contextWindow: subCaps.contextWindow,
     maxOutputTokens: subCaps.maxOutputTokens,
@@ -880,6 +882,7 @@ function configToSubOpts(config: SubagentConfig, main: SubagentsMiddlewareOption
     ...(thinkingMode ? { thinkingMode } : {}),
     // stale-read-invalidation 透传(B4:顶层 false 主/子一致;显式优先链 = 中间件层 > 子 createAgent 默认)
     ...(main.staleReadInvalidation !== undefined ? { staleReadInvalidation: main.staleReadInvalidation } : {}),
+    ...((main as { locale?: string }).locale === 'en-US' ? { locale: 'en-US' } : {}),
     allTools: main.allTools,
     systemPrompt: config.systemPrompt,
     temperature: config.temperature,

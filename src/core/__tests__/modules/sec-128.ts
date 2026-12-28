@@ -345,7 +345,7 @@ export async function run(ctx: { assert: (cond: boolean, msg: string) => void })
       const t = tools.find((x) => x.name === name)
       return t ? isWriteCapableTool(t) : false
     }
-    const usage: TurnToolUsage = { counts: { dom_edit: 1 }, writePaths: [], failures: 0 }
+    const usage: TurnToolUsage = { counts: { dom_edit: 1 }, writePaths: ['(整体)'], failures: 0 }
     assert(isZeroEffectiveWrite(usage, isWriteTool) === false, '✓ dom_edit×1 → 非零等效写(zero-tool 门禁不误触发)')
     // 回归对照:若 dom_edit 未被认作写(标记缺失),同 usage 会被判零等效写 → 门禁误触发
     assert(isZeroEffectiveWrite(usage, () => false) === true, '✓ 对照:无 writeCapable 标记则误判零等效写(证明标记是修复关键)')

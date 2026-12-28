@@ -26,6 +26,7 @@ import { run as runHeadlessSubpath } from './e2e/headless-subpath.mjs'
 import { run as runLegacySubpath } from './e2e/legacy-subpath.mjs'
 import { run as runCapabilityPacks } from './e2e/capability-packs.mjs'
 import { run as runAuthorizationSurface } from './e2e/authorization-surface.mjs'
+import { run as runModelTextI18n } from './e2e/model-text-i18n.mjs'
 import { run as runHangFeedback } from './e2e/hang-feedback.mjs'
 import { run as runMainSubIsolation } from './e2e/main-sub-isolation.mjs'
 import { run as runSessionIntegrity } from './e2e/session-integrity.mjs'
@@ -71,6 +72,7 @@ const modules = [
   ['legacy-subpath', runLegacySubpath],
   ['capability-packs', runCapabilityPacks],
   ['authorization-surface', runAuthorizationSurface],
+  ['model-text-i18n', runModelTextI18n],
   ['hang-feedback', runHangFeedback],
   ['main-sub-isolation', runMainSubIsolation],
   ['session-integrity', runSessionIntegrity],
