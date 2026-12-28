@@ -19,7 +19,7 @@ import { reactive, ref, triggerRef, type Ref } from 'vue'
 import { tool, type StructuredToolInterface } from '@langchain/core/tools'
 import type { BaseChatModel } from '@langchain/core/language_models/chat_models'
 import { createAgent } from '../harness/createAgent'
-import { asAgentError } from '../tools/toolError'
+import { asAgentError, outcomeOf } from '../tools/toolError'
 import { decorateModelUnavailable } from '../harness/errors'
 import { isAbort } from '../harness/retry'
 import { z, type ZodType } from 'zod'
@@ -33,7 +33,7 @@ import { createFocusMiddleware, captureFocusAnchor } from '../harness/focus'
 import { createWorkingMemoryMiddleware } from '../harness/workingMemory'
 import { createSkillsMiddleware, type SkillSpec } from '../harness/skills'
 import { createMemoryMiddleware } from '../harness/memory'
-import { createPermissionsMiddleware } from '../harness/permissions'
+import { createPermissionsMiddleware, createReadPathPolicy } from '../harness/permissions'
 import { createApprovalMiddleware } from '../harness/approval'
 import { createHumanConfirmTool, createHumanConfirmMiddleware, HUMAN_CONFIRM_TOOL_NAME } from '../harness/humanConfirm'
 import {
@@ -348,10 +348,10 @@ function createSdkEventMiddleware(emit: SdkEventHandler, messages: AgentMessage[
       const result = await next(ctx)
       const op = matchDataOp(ctx.name, ctx.args)
       // team-audit P2#8:失败写不发 data_change —— dataOps 业务失败(SCHEMA_INVALID/PATH_DENIED/VERSION_CONFLICT/
-      // freeze 拒绝)不 throw 而返回 `ERROR: {...}` 字符串且到达此处时 status 恒 'done',**必须判内容前缀**(单查 status 无效)。
-      // 修前 args-only 推断照发 → 以事件驱动「标脏/自动存草稿/落库」的宿主为零变更触发保存(4.4.1 同族反向)。
+      // freeze 拒绝)不 throw 而返回 `ERROR: {...}` 字符串且到达此处时 status 恒 'done'。
+      // structure-tool-outcomes 起成败只读 outcome(执行器收口已补全),不再对 content 做前缀匹配。
       // operation 语义收敛为「数据已落地」;dryRun 不发(4.4.1)保持不变。
-      const failed = typeof result.content === 'string' && result.content.startsWith('ERROR:')
+      const failed = !outcomeOf(result).ok
       if (op && !failed) {
         emit({ type: 'data_change', operation: op, value: liveData()?.bind } as any)
       } else if (result.status === 'done' && !failed && isDelegationTool(ctx.name)) {
@@ -653,6 +653,8 @@ function buildCore(options: ChatSdkOptions, agentId: string, hostWatchState?: { 
         // code-as-data-asset:htmlSubagent writablePaths → pgIdPaths(schema extend 加 __pgId:safeParse 不剥离 + afterWrite 补 __pgId)+ largeTextPaths(主 scope read code 摘要)
         ...(codeAssetPgIdPaths.length ? { pgIdPaths: codeAssetPgIdPaths } : {}),
         ...(codeAssetLargeTextPaths.length ? { largeTextPaths: codeAssetLargeTextPaths } : {}),
+        // 读侧过滤(enforce-write-authorization D3):存在 permissions 读 deny 规则时注入路径策略
+        ...(options.permissions?.length ? { readPolicy: createReadPathPolicy(options.permissions) } : {}),
       })
     : []
   const dataOpsFiltered = useDataOps ? dataOpsTools : []
@@ -1015,7 +1017,9 @@ function buildCore(options: ChatSdkOptions, agentId: string, hostWatchState?: { 
   const subAllowed = subOpts?.allowedTools ?? []
   // fix-authorization-surface P1-16:permissions/approval 提升具名 const,同实例注入子栈(childGuards)。
   // 修原「委派路径整体绕过把关」—— 子 agent 写操作同样过主 permissions 自动拒 + approval 人工确认
-  const permissionsMw = options.permissions?.length ? createPermissionsMiddleware(options.permissions) : undefined
+  const permissionsMw = options.permissions?.length
+    ? createPermissionsMiddleware(options.permissions, { getTools: () => (core.agent?.allTools ?? allTools) as StructuredToolInterface[] })
+    : undefined
   // 审批预览组合通道(approval-preview-fix,2026-09-20):集成方 approval.previewWrite **优先** ——
   // 修前被 spread 后的显式键无条件覆写丢弃(d.ts 声明的公共选项实际是死的):自定义工具(如宿主
   // annotate_selection 的「标哪段」由选区决定、不在 args 里)确认条永远拿不到预览 = 盲批。集成方返
@@ -1068,6 +1072,8 @@ function buildCore(options: ChatSdkOptions, agentId: string, hostWatchState?: { 
           // fix-authorization-surface:子栈把关中间件(P1-16)+ 子 offload 桥接主 vfs 池(P1-15)
           guardMiddleware: childGuards.length ? childGuards : undefined,
           getVfsFiles: useVfs ? () => vfsStore.files : undefined,
+          getBind: () => liveData()?.bind,
+          ...(hasCodeAsset ? { getCodeAssetMap: () => codeAssetConfigs.map((s2) => ({ writablePaths: s2._codeAsset.writablePaths, codeVfsPrefix: s2._codeAsset.codeVfsPrefix })) } : {}),
           // fix-main-sub-isolation:per-scope 乐观锁基线(P1-13,子 read/write 不污染主基线)+ 子 usage 回传(P1-17a)+ 子执行超时(P1-17b,opt-in)
           enterDataScope: dataOpsController?.enterScope ? (id) => dataOpsController.enterScope!(id) : undefined,
           exitDataScope: dataOpsController?.exitScope ? (id) => dataOpsController.exitScope!(id) : undefined,
@@ -1126,7 +1132,7 @@ function buildCore(options: ChatSdkOptions, agentId: string, hostWatchState?: { 
     ? createSubtreeWriteGuardMiddleware({ getSummarizedPaths: () => dataOpsController.getSummarizedPaths!(), clearSummarizedPaths: () => dataOpsController.clearSummarizedPaths!() })
     : undefined
   const subagentsMw = useSubagent && subagentsForAssemble !== undefined
-    ? createSubagentsMiddleware(subagentsForAssemble, { llm: options.llm, thinkingModeDefault: options.subagent?.thinkingMode, staleReadInvalidation: options.staleReadInvalidation, allTools: () => core.agent?.allTools ?? allTools, debug: options.debug, getFocuses: () => focusMw.getActiveFocuses(), getSchema: () => liveData()?.schema ?? null, getBind: () => liveData()?.bind, tracker: subagentTracker, guardMiddleware: childGuards.length ? childGuards : undefined, getVfsFiles: useVfs ? () => vfsStore.files : undefined, enterDataScope: dataOpsController?.enterScope ? (id) => dataOpsController.enterScope!(id) : undefined, exitDataScope: dataOpsController?.exitScope ? (id) => dataOpsController.exitScope!(id) : undefined, onUsage: (u) => { usage.prompt_tokens = (usage.prompt_tokens ?? 0) + (u.prompt_tokens ?? 0); usage.completion_tokens = (usage.completion_tokens ?? 0) + (u.completion_tokens ?? 0); usage.total_tokens = (usage.total_tokens ?? 0) + (u.total_tokens ?? 0); if (u.reasoning_tokens) usage.reasoning_tokens = (usage.reasoning_tokens ?? 0) + u.reasoning_tokens }, timeoutMs: options.subagent?.timeoutMs,
+    ? createSubagentsMiddleware(subagentsForAssemble, { llm: options.llm, thinkingModeDefault: options.subagent?.thinkingMode, staleReadInvalidation: options.staleReadInvalidation, allTools: () => core.agent?.allTools ?? allTools, debug: options.debug, getFocuses: () => focusMw.getActiveFocuses(), getSchema: () => liveData()?.schema ?? null, getBind: () => liveData()?.bind, tracker: subagentTracker, guardMiddleware: childGuards.length ? childGuards : undefined, getVfsFiles: useVfs ? () => vfsStore.files : undefined, ...(hasCodeAsset ? { getCodeAssetMap: () => codeAssetConfigs.map((s2) => ({ writablePaths: s2._codeAsset.writablePaths, codeVfsPrefix: s2._codeAsset.codeVfsPrefix })) } : {}), enterDataScope: dataOpsController?.enterScope ? (id) => dataOpsController.enterScope!(id) : undefined, exitDataScope: dataOpsController?.exitScope ? (id) => dataOpsController.exitScope!(id) : undefined, onUsage: (u) => { usage.prompt_tokens = (usage.prompt_tokens ?? 0) + (u.prompt_tokens ?? 0); usage.completion_tokens = (usage.completion_tokens ?? 0) + (u.completion_tokens ?? 0); usage.total_tokens = (usage.total_tokens ?? 0) + (u.total_tokens ?? 0); if (u.reasoning_tokens) usage.reasoning_tokens = (usage.reasoning_tokens ?? 0) + u.reasoning_tokens }, timeoutMs: options.subagent?.timeoutMs,
       ...(componentLock ? { componentLock, resolveComponents: (args: { components?: string[]; task: string }) => resolveTargetComponents(args, collectComponentNames(liveData()?.bind, codeAssetPgIdPaths)) } : {}) })
     : undefined
 

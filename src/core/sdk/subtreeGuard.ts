@@ -14,6 +14,7 @@
  * <field Nkb> 两类都算 —— 标记字段占位同样「内容未见」)。豁免前缀(聚焦全文/子 scope)路径不进集合,天然放行。
  */
 import type { Middleware, ToolCallContext, ToolExecResult } from '../harness/middleware'
+import { outcomeOf } from '../tools/toolError'
 
 export interface SubtreeWriteGuardOptions {
   /** 主 scope 占位路径集(dataOps controller.getSummarizedPaths) */
@@ -89,14 +90,11 @@ export function createSubtreeWriteGuardMiddleware(opts: SubtreeWriteGuardOptions
         }
       }
       const res = await next(ctx)
-      // 成功写 → 目标落入的摘要子树视为已打开(后续写放行)
-      const content = String((res as { content?: unknown }).content ?? '')
-      if (!(res as { status?: string }).status || (res as { status?: string }).status !== 'error') {
-        if (!content.startsWith('ERROR:')) {
-          for (const p of targets) {
-            const s = findSummarizedScope(p, summarized)
-            if (s) writtenSubtrees.add(s)
-          }
+      // 成功写 → 目标落入的摘要子树视为已打开(后续写放行);成败只读 outcome(不再对文本做前缀匹配)
+      if (outcomeOf(res).ok) {
+        for (const p of targets) {
+          const s = findSummarizedScope(p, summarized)
+          if (s) writtenSubtrees.add(s)
         }
       }
       return res

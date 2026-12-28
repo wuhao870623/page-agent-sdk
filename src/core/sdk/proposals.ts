@@ -204,7 +204,11 @@ export function createProposalChannel(
       const curHash = hashContent(base)
       if (args.baseHash !== curHash) {
         deps.log('rejected', { reason: 'base_hash_mismatch' })
-        return `提案被拒:基底已变(read_content 之后内容被修改,hash 不匹配)。请重新 ${c.readToolName} 取当前原文与 hash 后基于新基底重提 —— 不要在旧印象上猜测改动。`
+        return toolError({
+          code: 'BASE_HASH_MISMATCH',
+          message: `提案被拒:基底已变(read_content 之后内容被修改,hash 不匹配)。请重新 ${c.readToolName} 取当前原文与 hash 后基于新基底重提 —— 不要在旧印象上猜测改动。`,
+          hint: `先调 ${c.readToolName} 取最新原文与 hash 再提交提案`,
+        })
       }
       // 应用:ops 增量(SDK 纯函数,原子)或 content 全量
       const applied = Array.isArray(args.ops) && args.ops.length > 0
@@ -212,7 +216,7 @@ export function createProposalChannel(
         : { ok: true as const, content: String(args.content ?? '') }
       if (!applied.ok) {
         deps.log('rejected', { reason: 'ops_error' })
-        return `提案被拒:${applied.error}`
+        return toolError({ code: 'PROPOSAL_OPS_INVALID', message: `提案被拒:${applied.error}`, hint: '按错误指出的第几个 op 修正(锚点须在当前原文中唯一命中;或把锚加长到能唯一定位),必要时先重读原文' })
       }
       const next = applied.content
       if (next === base) {
@@ -249,7 +253,11 @@ export function createProposalChannel(
         reply = await c.onProposal(proposal)
       } catch (e) {
         deps.log('on_proposal_error', { message: String((e as Error)?.message ?? e).slice(0, 160) })
-        return `提案已送达,但打开评审面板时出错(${String((e as Error)?.message ?? e)})。请如实告知用户。`
+        return toolError({
+          code: 'PROPOSAL_PANEL_ERROR',
+          message: `提案已送达,但打开评审面板时出错(${String((e as Error)?.message ?? e)})。`,
+          hint: '提案已进待确认队列;请如实告知用户当前是待确认状态,勿重复提交同一提案',
+        })
       }
       const tail = `(diff 统计:+${proposal.diff.stats.added} / -${proposal.diff.stats.removed} 行;提案待用户在评审面板确认,点「应用」才会写回 —— 请如实告知用户当前是待确认状态。)`
       return typeof reply === 'string' && reply.trim() ? `${reply}\n${tail}` : `提案已送达,评审面板已打开。${tail}`

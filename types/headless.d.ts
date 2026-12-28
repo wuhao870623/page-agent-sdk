@@ -1853,6 +1853,8 @@ export interface SubagentOptions {
   guardMiddleware?: Middleware[];
   /** 主 vfs files getter(子 offload 大结果桥接进主 vfs 共享池,子 vfs_* 回读不 404)。不传=无桥接 */
   getVfsFiles?: () => Record<string, VfsFile>;
+  /** code-asset 工作副本映射(子 agent 的 vfs 写范围由数据侧 writablePaths 推出;不传=不做 vfs 范围映射) */
+  getCodeAssetMap?: () => Array<{ writablePaths: string[]; codeVfsPrefix: string }>;
   /** 进入数据 scope(子 agent 委派期间 autoLock 基线归属切到子 scope,防子 read 污染主基线)。返回恢复函数 */
   enterDataScope?: (scopeId: string) => () => void;
   /** 退出数据 scope(委派结束清子 scope 基线条目) */
@@ -2145,6 +2147,12 @@ export type StateUpdate = Partial<HarnessState>;
 export interface ToolExecResult {
   content: string;
   status: 'done' | 'error';
+  /**
+   * 结构化成败(structure-tool-outcomes):执行器收口处统一补全 —— 显式上报优先,缺省按 status 与 `ERROR:` 前缀派生。
+   * 中间件短路返回的结果同样会补全;框架内所有成败判定只读它。
+   * `written` 仅写工具上报:数据真的被改动为真(dryRun / 冲突保留外部 / 被拒为假);不上报的写工具按 ok 推定。
+   */
+  outcome?: { ok: boolean; code?: string; written?: boolean };
 }
 
 /** 工具调用上下文 */
@@ -2152,6 +2160,8 @@ export interface ToolCallContext {
   id: string;
   name: string;
   args: Record<string, unknown>;
+  /** 被调用的工具对象(执行器填充;守卫经 describeToolEffect 取效果,不自行从 args 提取路径) */
+  tool?: import('@langchain/core/tools').StructuredToolInterface;
   state: HarnessState;
   /** 当前 agent 循环的 abort signal(中间件可据此感知用户停止) */
   signal?: AbortSignal;

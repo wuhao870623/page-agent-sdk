@@ -15,6 +15,7 @@ import { tool } from '@langchain/core/tools'
 import { z } from 'zod'
 import * as htmlToImage from 'html-to-image'
 import { compressImage } from './imageInput'
+import { toolErrorText } from './toolError'
 import type { AgentImage } from '../types'
 
 /** 截图长边上限(与图片输入压缩闸同口径) */
@@ -109,7 +110,7 @@ export function createScreenshotTool(deps: ScreenshotToolDeps) {
   return tool(
     async (args) => {
       if (typeof document === 'undefined') {
-        return 'ERROR: take_screenshot 仅在浏览器环境可用(当前运行在 node/服务端,无 DOM)。'
+        return toolErrorText('take_screenshot 仅在浏览器环境可用(当前运行在 node/服务端,无 DOM)。')
       }
       // 聚焦取景锚定(2026-09-19,真机 dump 驱动:指代问句「这是啥/这里画的是啥」时模型截视口/整页漫游,
       // 焦点组件从未进画幅):缺省 selector 且有聚焦焦点 → 探测宿主 DOM 锚点(默认 [data-path=焦点路径],
@@ -132,7 +133,7 @@ export function createScreenshotTool(deps: ScreenshotToolDeps) {
         }
       }
       const resolved = resolveScreenshotTarget(document, typeof window !== 'undefined' ? window : {}, effectiveArgs)
-      if (!resolved.ok) return `ERROR: ${resolved.error}`
+      if (!resolved.ok) return toolErrorText(`${resolved.error}`)
       const rootEl = resolved.el ?? deps.getRootEl?.() ?? document.documentElement
       // iframe 盲区预警(2026-09-20 真机 dump 驱动):代码组件沙箱等 iframe 内容截图捕不到(图里只有外壳/空白),
       // 工具却报「成功」—— 主 agent 连试 4 次截图(含同参重复)才发现。渲染/压缩失败路径同样携带(盲区与成败无关)。
@@ -146,7 +147,7 @@ export function createScreenshotTool(deps: ScreenshotToolDeps) {
       if (resolved.mode === 'fullPage') {
         const docH = Math.max(document.documentElement?.scrollHeight ?? 0, document.body?.scrollHeight ?? 0)
         if (docH > SCREENSHOT_MAX_FULLPAGE_HEIGHT) {
-          return `ERROR: 整页高度 ${docH}px 超上限 ${SCREENSHOT_MAX_FULLPAGE_HEIGHT}(超长文档渲染会卡死页面)。请改用 selector 分段截取关键区域。`
+          return toolErrorText(`整页高度 ${docH}px 超上限 ${SCREENSHOT_MAX_FULLPAGE_HEIGHT}(超长文档渲染会卡死页面)。请改用 selector 分段截取关键区域。`)
         }
         renderOpts = { width: resolved.width, height: docH }
       }
@@ -155,14 +156,14 @@ export function createScreenshotTool(deps: ScreenshotToolDeps) {
         pngDataUri = await render(rootEl, renderOpts)
       } catch (e) {
         // foreignObject/CSP 限制、跨域图污染 canvas 等渲染失败:可读降级 + 缩小范围建议
-        return `ERROR: 截图渲染失败(${e instanceof Error ? e.message : String(e)})${focusNote}.常见原因:宿主页面 CSP 禁止 SVG data URL / 跨域图片污染画布 / 元素含无法克隆的内容。建议:① 改用 selector 缩小到目标区域;② 结构验证可改用 get_dom / dom_info(rect+styles);③ 宿主可配 screenshot.renderer 自定义渲染器绕过。${iframeNote}`
+        return toolErrorText(`截图渲染失败(${e instanceof Error ? e.message : String(e)})${focusNote}.常见原因:宿主页面 CSP 禁止 SVG data URL / 跨域图片污染画布 / 元素含无法克隆的内容。建议:① 改用 selector 缩小到目标区域;② 结构验证可改用 get_dom / dom_info(rect+styles);③ 宿主可配 screenshot.renderer 自定义渲染器绕过。${iframeNote}`)
       }
       // 压缩闸:dataUri → Blob → compressImage(jpeg q0.85 ≤1568,产物含 thumb/dims/bytes)
       let image: AgentImage
       try {
         image = await compressImage(dataUriToBlob(pngDataUri), { name: `screenshot-${resolved.mode}.png` })
       } catch (e) {
-        return `ERROR: 截图压缩失败(${e instanceof Error ? e.message : String(e)}),未投递。${iframeNote}`
+        return toolErrorText(`截图压缩失败(${e instanceof Error ? e.message : String(e)}),未投递。${iframeNote}`)
       }
       const vfsRef = deps.stow?.(image)
       const meta = { mode: resolved.mode, ...(effectiveArgs.selector ? { selector: effectiveArgs.selector } : {}) }
@@ -174,7 +175,7 @@ export function createScreenshotTool(deps: ScreenshotToolDeps) {
       let description: string | undefined
       if (!vision) {
         if (!deps.describe) {
-          return 'ERROR: 截图已生成但主模型不支持图片(vision=false)且未配置 images.describe,无处投递。请换多模态模型 / LLMConfig.vision:true / 配置 images.describe(集成方识图旁路)。'
+          return toolErrorText('截图已生成但主模型不支持图片(vision=false)且未配置 images.describe,无处投递。请换多模态模型 / LLMConfig.vision:true / 配置 images.describe(集成方识图旁路)。')
         }
         try {
           description = await deps.describe(image, { text: `页面截图(${resolved.mode}${args.selector ? ` ${args.selector}` : ''})` })
@@ -241,7 +242,7 @@ export function createViewImageTool(deps: Pick<ScreenshotToolDeps, 'getVision' |
     async (args: { url: string }) => {
       const url = String(args?.url ?? '').trim()
       if (!/^https?:\/\//i.test(url)) {
-        return 'ERROR: view_image 只接受 http(s) 图片 URL(如 read 到的 props.image / slides[n].image)。本地文件/base64 不收(用户贴图走输入通道);要看渲染后的组件用 take_screenshot。'
+        return toolErrorText('view_image 只接受 http(s) 图片 URL(如 read 到的 props.image / slides[n].image)。本地文件/base64 不收(用户贴图走输入通道);要看渲染后的组件用 take_screenshot。')
       }
       // 客户端优先物化(2026-09-20,deepseek 真机 400 驱动:「Failed to download image from <url>」——
       // 模型服务端拉图会失败〔上游限流对服务商出口/热链保护等〕;浏览器侧同源 CORS 全开时先抓成 dataUri,
@@ -263,13 +264,13 @@ export function createViewImageTool(deps: Pick<ScreenshotToolDeps, 'getVision' |
         return `已请求查看图片(${deliverNote}):${url}。注意:看到的是图片本身(全分辨率),不是页面渲染态;若要对比页面叠加文案/布局,另用 take_screenshot。`
       }
       if (!deps.describe) {
-        return 'ERROR: 主模型不支持图片(vision=false)且未配置 images.describe,无法查看图片。请换多模态模型 / llm.vision:true / 配置 images.describe。'
+        return toolErrorText('主模型不支持图片(vision=false)且未配置 images.describe,无法查看图片。请换多模态模型 / llm.vision:true / 配置 images.describe。')
       }
       try {
         const description = await deps.describe(image, { text: `查看图片:${url}` })
         return `图片转述(${url}):${description}`
       } catch (e) {
-        return `ERROR: 图片转述失败(${e instanceof Error ? e.message : String(e)});可换 take_screenshot 看渲染区域。`
+        return toolErrorText(`图片转述失败(${e instanceof Error ? e.message : String(e)});可换 take_screenshot 看渲染区域。`)
       }
     },
     {

@@ -144,6 +144,8 @@ import { run as run_sec_143 } from './modules/sec-143'
 import { run as run_sec_144 } from './modules/sec-144'
 import { run as run_sec_145 } from './modules/sec-145'
 import { run as run_sec_146 } from './modules/sec-146'
+import { run as run_sec_147 } from './modules/sec-147'
+import { run as run_sec_148 } from './modules/sec-148'
 
 // tsx 运行时由 node 提供 process;tsc 静态检查无 @types/node,显式声明其类型
 declare const process: { exit(code?: number): never }
@@ -164,7 +166,10 @@ function assert(cond: unknown, msg: string): void {
 }
 async function invoke(tool: any, args: any, config?: unknown): Promise<string> {
   // config 可选:透传工具第二参(sec-82 需注入 configurable.__pgDataScope 模拟主/子 scope)
-  return await (config !== undefined ? tool.invoke(args, config) : tool.invoke(args))
+  const r = await (config !== undefined ? tool.invoke(args, config) : tool.invoke(args))
+  // 工具显式上报 outcome 的返回形态(structure-tool-outcomes / design D2):真实执行器(coreExecTool)会取 content 与
+  // outcome;测试直接 invoke 时同样解包成 content 文本,既有断言照旧
+  return (r && typeof r === 'object' && '__pgToolOutcome' in r) ? String(r) : r
 }
 const byName = (tools: any[]) => Object.fromEntries(tools.map((t) => [t.name, t])) as Record<string, any>
 
@@ -312,6 +317,8 @@ await run_sec_143(ctx)
 await run_sec_144(ctx)
 await run_sec_145(ctx)
 await run_sec_146(ctx)
+await run_sec_147(ctx)
+await run_sec_148(ctx)
   console.log(`\n==== ${passed}, ${failed} failed ====`)
   if (failed > 0) process.exit(1)
 })()

@@ -18,7 +18,9 @@ import { z } from 'zod'
 import type { ZodType } from 'zod'
 import type { StructuredToolInterface } from '@langchain/core/tools'
 import { jpEval, searchJson, runSandboxedScript, type SearchMode } from './dataSlotQuery'
-import { toolError, zodError, jsonParseError, formatZodIssues } from './toolError'
+import { toolError, zodError, jsonParseError, formatZodIssues, withToolOutcome, deriveToolOutcome, type ToolOutcomeReport } from './toolError'
+import { annotateToolEffect, BUILTIN_TOOL_EFFECTS } from '../harness/toolEffect'
+import type { ReadPathPolicy } from '../harness/permissions'
 import {
   isUnsafePath, safeMerge, getByPath, setByPath, deleteByPath, deepClone, maybeParseValue,
   projectFields, limitDepth, safeStringify, hashValue, watchFieldsHash,
@@ -103,6 +105,11 @@ export type ConflictResolution =
 
 export interface DataOpsOptions {
   onAudit?: (entry: DataAuditEntry) => void
+  /**
+   * 读路径策略(enforce-write-authorization D3):存在 permissions 读 deny 规则时由装配层注入。
+   * 整体读里被 deny 的子树渲染 `⟦denied:路径⟧`,检索/历史/差异排除或占位;未配置时为 undefined → 回执逐字节不变。
+   */
+  readPolicy?: ReadPathPolicy
   maxSnapshots?: number
   onConflict?: (conflict: ConflictInfo) => Promise<ConflictResolution>
   /** vfs store(提供则装配 draft_write/draft_commit 分块写工具;由 createChatSdk 经 capabilities.draftWrite 控制)。draft 写 drafts/{draftId}.json(drafts 池) */
@@ -1272,6 +1279,23 @@ function redactPgInPlace(obj: any): void {
 export function createDataOps(config: DataConfig, opts: DataOpsOptions = {}): StructuredToolInterface[] {
   // code-as-data-asset:pgIdPaths 触发 schema extend(加 __pgId → safeParse 不剥离)+ afterWrite(supplementPgId 补 __pgId)
   const pgIdPaths = opts.pgIdPaths ?? []
+  const readPolicy = opts.readPolicy
+  /** 读侧过滤:按 readPolicy 把被 deny 的子树替换为 `⟦denied:路径⟧`(与 `⟦frozen:路径⟧` 同族占位);未配置时原值直返 */
+  const maskRead = (value: unknown, basePath: string): unknown => {
+    if (!readPolicy) return value
+    if (basePath !== '' && !readPolicy.canRead(basePath)) return `⟦denied:${basePath}⟧`
+    const walk = (v: unknown, path: string): unknown => {
+      if (path !== '' && !readPolicy.canRead(path)) return `⟦denied:${path}⟧`
+      if (v && typeof v === 'object') {
+        if (Array.isArray(v)) return v.map((e, i) => walk(e, path ? `${path}.${i}` : String(i)))
+        const out: Record<string, unknown> = {}
+        for (const k of Object.keys(v as Record<string, unknown>)) out[k] = walk((v as Record<string, unknown>)[k], path ? `${path}.${k}` : k)
+        return out
+      }
+      return v
+    }
+    return walk(value, basePath)
+  }
   // 沙箱执行器(P1#3 测试缝:缺省 Worker 实现,自测可注入 in-process 执行器)
   const runScript = opts.sandboxRunner ?? runSandboxedScript
   /**
@@ -1572,7 +1596,7 @@ export function createDataOps(config: DataConfig, opts: DataOpsOptions = {}): St
     /** per-call scope(B11,2026-09-09 六路审计 conc):裁决分支 setBaseline 此前用缺省 activeScope ——
      *  并行 CA 下子 scope 裁决后会把刷新后的基线错刷进主 scope(或反之),后续写误 VERSION_CONFLICT */
     scope?: string,
-  ): Promise<string | null> {
+  ): Promise<string | ToolOutcomeReport | null> {
     if (!expectedHash || expectedHash === '') return null
     const curHash = hashBind()
     if (curHash === expectedHash) return null
@@ -1594,7 +1618,8 @@ export function createDataOps(config: DataConfig, opts: DataOpsOptions = {}): St
     })
     if (resolution.action === 'keep_external') {
       // 不重取锁:caller 收非 null 直接返回不 commit,finally release 幂等 no-op
-      return `已保留外部修改(未写入)。当前值:${safeStringify(rawB(), 400)} (hash=${curHash})。请重新 read 拿最新值与 hash 再改。`
+      // 保留外部修改:操作没失败但数据零变化 → 显式上报 written:false(structure-tool-outcomes / D3 口径)
+      return withToolOutcome(`已保留外部修改(未写入)。当前值:${safeStringify(rawB(), 400)} (hash=${curHash})。请重新 read 拿最新值与 hash 再改。`, { ok: true, written: false })
     }
     if (resolution.action === 'restore') {
       await lock?.reacquire()
@@ -1611,14 +1636,14 @@ export function createDataOps(config: DataConfig, opts: DataOpsOptions = {}): St
       }
       // B11:按裁决者所见锚定快照(显式出错不回落 last)—— 挂起窗口内若有新快照落地,回落 last 会回退到
       // 裁决者没见过的状态;恢复点校验已拦 hash 变化,锚 miss 只剩「同 hash 不同快照」极端形态,显式报错宁拦勿错
-      if (!snapshots.length) return `无历史快照可回退(本次为首次操作)。当前值:${safeStringify(rawB(), 400)} (hash=${curHash})。请重新 read 再改或选「强制覆盖」。`
+      if (!snapshots.length) return withToolOutcome(`无历史快照可回退(本次为首次操作)。当前值:${safeStringify(rawB(), 400)} (hash=${curHash})。请重新 read 再改或选「强制覆盖」。`, { ok: true, written: false })
       const entry = anchorSnapshotId ? snapshots.find((s) => s.id === anchorSnapshotId) : undefined
       if (!entry) return toolError({ code: 'SNAPSHOT_STALE', message: `restore 裁决所锚定的快照 #${anchorSnapshotId} 已不在快照栈(可能被 maxSnapshots 淘汰)`, hint: '重新 read 拿最新值,或用 restore_data 显式指定快照 id 回退' })
       restoreLive(bindRef, deepClone(entry.value))
       markDataDirty()
       const h = hashBind()  // B11:同调用单算(修前 setBaseline + 消息体双算全量 hash)
       setBaseline(h, scope)  // 顺手修(深审缺口):restore 裁决改了 bind,基线同步刷新,防紧后写连环误冲突
-      return `已回退主数据到历史快照 #${entry.id}[${entry.op}]。当前值:${safeStringify(rawB(), 400)} (hash=${h})。请基于回退后的值重写或停止。`
+      return withToolOutcome(`已回退主数据到历史快照 #${entry.id}[${entry.op}]。当前值:${safeStringify(rawB(), 400)} (hash=${h})。请基于回退后的值重写或停止。`, { ok: true, written: true })
     }
     // overwrite(自动 policy 或人工裁决):重取锁 + 恢复点新鲜度校验(锚 = 裁决者所见 hash,非 effHash ——
     // 冲突本身即 bind≠effHash,对 effHash 校验会把每次 overwrite 裁决都打回,机制自我否决)
@@ -1642,8 +1667,11 @@ export function createDataOps(config: DataConfig, opts: DataOpsOptions = {}): St
    * 三处统一按此判定 —— 单一真相源防硬编码清单漂移(历史两次漏 eval_script·restore_data)。
    * 条件写用函数形态(eval_script 仅 mode:'transform');无法确定 args 的消费方按「是写」保守处理。
    */
-  const markWrite = (t: unknown, cap: boolean | ((args: Record<string, unknown>) => boolean) = true): void => {
-    ;(t as { writeCapable?: unknown }).writeCapable = cap
+  const markWrite = (t: unknown): void => {
+    // 效果标注(enforce-write-authorization):写/读/条件写统一由 harness/toolEffect 的 BUILTIN_TOOL_EFFECTS 声明
+    const name = (t as { name?: string })?.name
+    const spec = name ? BUILTIN_TOOL_EFFECTS[name] : undefined
+    if (spec) annotateToolEffect(t, spec)
   }
 
   // describe_data 已移除(4.9,与 read 不传 jsonPath 完全等价;真 LLM 基线连续三版 0 调用):
@@ -1656,7 +1684,7 @@ export function createDataOps(config: DataConfig, opts: DataOpsOptions = {}): St
   // 手动检查点靠 write 自动快照(write 前自动存,restore_data 可回退)。
 
   const restoreData = tool(
-    async ({ id }, config) => {
+    async ({ id, path }, config) => {
       const scope = scopeOf(config)  // CA 并发修复:per-call scope token
       // B10(2026-09-09 六路审计 conc):restore_data 补写互锁 —— 修前旁路互锁,并行批内与 write 的
       // 排序退化为「同步体抢先」而非派发序串行,破坏「后写在锁内取前写刷新后基线」不变量。
@@ -1674,6 +1702,39 @@ export function createDataOps(config: DataConfig, opts: DataOpsOptions = {}): St
         // 本就不校验)→ 降级 audit 留痕放行,诊断信号保留不拦截
         const chk = schema.safeParse(entry.value)
         if (!chk.success) audit({ op: 'restore', detail: `#${entry.id} 快照含当前 schema 违例 ${chk.error.issues.length} 处(历史既有数据非本次写入,放行回退)`, timestamp: Date.now() })
+        // 带路径回退(enforce-write-authorization):只回退该子树(快照里没有该路径 → 恢复为「不存在」)。
+        // 守卫(focus strict / 代码字段 / 权限)按该路径判定;没有 path 时仍是整体回退(既有语义)。
+        if (path !== undefined && path !== '') {
+          if (isUnsafePath(path)) return toolError({ code: 'PATH_UNSAFE', message: `path "${path}" 含非法段`, hint: '使用正常属性路径,如 components.0' })
+          if (!isPathAllowed(path, schema, allowKeys)) return toolError({ code: 'PATH_DENIED', message: `restore_data @ "${path}" 不在 schema 声明字段内`, hint: '仅 schema 声明的 key 可回退' })
+          if (protectedCtx) {
+            const hit = matchProtectedEither(path, protectedCtx.resourcesByPath)
+            if (hit) {
+              return toolError({ code: hit.spec.mode === 'freeze' ? 'FROZEN_FIELD' : 'VERBATIM_PROTECTED', message: `restore_data @ "${path}" 命中受保护字段 "${hit.protectedPath}"(${hit.spec.mode}),不可回退`, hint: '受保护字段由宿主管辖,快照回退不覆盖' })
+            }
+          }
+          // 路径之内的受保护字段:回退后回填当前值(与整体回退同口径:freeze/verbatim 不被快照洗回旧值)
+          const kept: string[] = []
+          const protectedInside: Array<{ p: string; val: unknown }> = []
+          if (protectedCtx && protectedCtx.resourcesByPath.size) {
+            for (const [p] of protectedCtx.resourcesByPath) {
+              if (p === path || p.startsWith(path + '.')) protectedInside.push({ p, val: getByPath(bindRef, p) })
+            }
+          }
+          const snapVal = getByPath(entry.value, path)
+          if (snapVal === undefined) {
+            deleteByPath(bindRef as object, path)
+          } else {
+            setByPath(bindRef as object, path, deepClone(snapVal))
+          }
+          for (const k of protectedInside) {
+            if (k.val !== undefined) { setByPath(bindRef as object, k.p, deepClone(k.val)); kept.push(k.p) }
+          }
+          markDataDirty()
+          audit({ op: 'restore', detail: `#${entry.id} @ ${path}${kept.length ? `(保护字段保留 ${kept.length})` : ''}`, timestamp: Date.now() })
+          setBaseline(hashBind(), scope)
+          return `已回退 @ ${path} 到快照 #${entry.id}[${entry.op}]${entry.label ? `(${entry.label})` : ''}。${kept.length ? `⚠ 受保护字段保留当前值未回退:${kept.join('、')}。` : ''}`
+        }
         // restore-guard(4.9.1 ②):受保护字段(freeze/verbatim)选择性保留现值 —— 快照存 bind 真值(占位只在读边界),
         // 整体回退会把宿主自管的字段洗回旧值(借 restore 绕 freeze 只读)。差异比对(per 注册表路径):
         //  - 无差异(或未配资源)→ 原行为整体回退,零变化
@@ -1735,8 +1796,11 @@ export function createDataOps(config: DataConfig, opts: DataOpsOptions = {}): St
     },
     {
       name: 'restore_data',
-      description: '把主数据回退到某个快照(不传 id 回退最近一次)。快照列表用 history_data({list:true})。',
-      schema: z.object({ id: z.number().int().optional().describe('快照序号;不传回退最近一次') }),
+      description: '把主数据回退到某个快照(不传 id 回退最近一次;传 path 只回退该子路径)。快照列表用 history_data({list:true})。',
+      schema: z.object({
+        id: z.number().int().optional().describe('快照序号;不传回退最近一次'),
+        path: z.string().optional().describe('只回退该子路径(带路径回退;不传回退整个主数据)'),
+      }),
     },
   )
   markWrite(restoreData)
@@ -1770,6 +1834,7 @@ export function createDataOps(config: DataConfig, opts: DataOpsOptions = {}): St
       } else if (allowKeys) {
         val = projectBySchemaDeep(val, schema)
       }
+      val = maskRead(val, jp)
       return `快照 #${entry.id}[${entry.op}]${entry.label ? `(${entry.label})` : ''}${jp ? ` @ ${jp}` : ''} = ${safeStringify(val)}`
     },
     {
@@ -1789,12 +1854,16 @@ export function createDataOps(config: DataConfig, opts: DataOpsOptions = {}): St
       if (bindRef == null || typeof bindRef !== 'object') {
         return toolError({ code: 'NOT_OBJECT', message: `主数据不是对象/数组,无法查询(当前为 ${bindRef === undefined ? 'undefined' : typeof bindRef})`, hint: 'query 仅适用于对象/数组;叶子用 read 读' })
       }
-      const queryTarget = allowKeys ? projectBySchemaDeep(rawB(), schema) : rawB()
+      const queryTarget = maskRead(allowKeys ? projectBySchemaDeep(rawB(), schema) : rawB(), '')
       const qFullText = fullTextPrefixesOf(config)
       /** 单条求值(批量与单次共用同一输出形态);语法错返回 ERROR: 串由调用方分流 */
       const evalOne = (e: string): string => {
         let nodes
-        try { nodes = jpEval(queryTarget, e) } catch (err) {
+        try {
+          nodes = jpEval(queryTarget, e)
+          // 读侧过滤(权限):被 deny 路径下的命中不出现在结果里
+          if (readPolicy) nodes = nodes.filter((n: { path?: unknown }) => readPolicy.canRead(String(n.path ?? '')))
+        } catch (err) {
           return toolError({ code: 'JSONPATH_SYNTAX', message: `JSONPath 解析错误: ${(err as Error).message}`, hint: '语法子集:$ .key [n] ["key"] [*] [?(filter)] ..key ..*;filter:@.field op literal,&&/||/();对象根需先点出数组字段再过滤,如 $.components[?(@.x>1)]', details: { expr: e } })
         }
         const cap = limit ?? 50
@@ -1812,7 +1881,8 @@ export function createDataOps(config: DataConfig, opts: DataOpsOptions = {}): St
       if (queries && queries.length) {
         const items = queries.map((q) => {
           const one = evalOne(q)
-          return one.startsWith('ERROR:')
+          // 逐条成败走同一派生函数(ERROR: 前缀 → ok:false;不再自己 startsWith)
+          return !deriveToolOutcome(one, 'done').ok
             ? `{"expr":${JSON.stringify(q)},"ok":false,"error":${JSON.stringify(one)}}`
             : `{"expr":${JSON.stringify(q)},"ok":true,${one.slice(1)}`
         })
@@ -1838,8 +1908,9 @@ export function createDataOps(config: DataConfig, opts: DataOpsOptions = {}): St
     async ({ query, mode, fuzzyThreshold, matchKey, limit }) => {
       if (bindRef == null) return toolError({ code: 'EMPTY', message: '主数据为空,无可搜索内容' })
       try {
-        const searchTarget = allowKeys ? projectBySchemaDeep(rawB(), schema) : rawB()
-        const hits = searchJson(searchTarget, query, { mode: mode as SearchMode, fuzzyThreshold, matchKey, limit: limit ?? 50 })
+        const searchTarget = maskRead(allowKeys ? projectBySchemaDeep(rawB(), schema) : rawB(), '')
+        let hits = searchJson(searchTarget, query, { mode: mode as SearchMode, fuzzyThreshold, matchKey, limit: limit ?? 50 })
+        if (readPolicy) hits = hits.filter((h: { path?: unknown }) => readPolicy.canRead(String(h.path ?? '')))
         return safeStringify({ matched: hits.length, results: hits })
       } catch (e) {
         return toolError({ code: 'REGEX_INVALID', message: `搜索错误: ${(e as Error).message}`, hint: 'regex 模式下 query 须为合法正则;改 mode 为 substring/fuzzy 可避免正则语法问题', details: { query } })
@@ -1873,7 +1944,8 @@ export function createDataOps(config: DataConfig, opts: DataOpsOptions = {}): St
       } else {
         source = allowKeys ? projectBySchemaDeep(rawB(), schema) : rawB()
       }
-      const data = deepClone(source)
+      // 读侧过滤(权限):query 模式脚本看到的是过滤后的数据;transform 模式须见真实数据(写侧由 permissions 按效果判定)
+      const data = deepClone(mode === 'transform' ? source : maskRead(source, jp))
       const timeout = jp && JSON.stringify(data).length > 100000 ? 8000 : 3000  // 子树较大时延长超时(默认 3s,>100KB 延至 8s)
       const res = await runScript(data, script, timeout)
       if (!res.ok) {
@@ -1994,7 +2066,7 @@ export function createDataOps(config: DataConfig, opts: DataOpsOptions = {}): St
       }),
     },
   )
-  markWrite(evalScript, (args) => (args as Record<string, unknown>)?.mode === 'transform')
+  markWrite(evalScript)
 
   // ============ 高层直观工具:read / write(合并 describe+get / set+edit+delete+自动锁+自动快照) ============
   const readSlot = tool(
@@ -2022,6 +2094,7 @@ export function createDataOps(config: DataConfig, opts: DataOpsOptions = {}): St
           else if (allowKeys) { const ss = getSchemaAtPath(schema, jp); if (ss) target = projectBySchemaDeep(target, ss) }
           let resolved = target
           if (protectedCtx) resolved = renderReadPlaceholders({ jp, resolved, resourcesByPath: protectedCtx.resourcesByPath, resourceStore: protectedCtx.resourceStore })
+          resolved = maskRead(resolved, jp)
           if (fields && fields.length) resolved = projectFields(resolved, fields)
           if (depth !== undefined && depth !== null) resolved = limitDepth(resolved, depth)
           // subtree-summary:多路径每条路径各自为结果根(根豁免 —— 不豁免即黑洞且分页静默失效);聚焦前缀全文
@@ -2078,6 +2151,7 @@ export function createDataOps(config: DataConfig, opts: DataOpsOptions = {}): St
       }
       let resolved = target
       if (protectedCtx) resolved = renderReadPlaceholders({ jp, resolved, resourcesByPath: protectedCtx.resourcesByPath, resourceStore: protectedCtx.resourceStore })
+      resolved = maskRead(resolved, jp)
       setBaseline(hOf(), scope)  // 校验通过才刷基线(失败读不吸收宿主改动,防构造静默覆盖;hash 同点惰性取)
       if (fields && fields.length) resolved = projectFields(resolved, fields)
       if (depth !== undefined && depth !== null) resolved = limitDepth(resolved, depth)
@@ -2154,7 +2228,7 @@ export function createDataOps(config: DataConfig, opts: DataOpsOptions = {}): St
             const dClone = deepClone(rawB())
             redactPgInPlace(dClone)  // dryRun 预览与成功回执同源脱敏:内部字段不回显给 agent(fix-covered-patch-replay)
             const dOk = deleteByPath(dClone, patch.jsonPath)
-            return dOk ? `dryRun(delete): 将删除 @ ${patch.jsonPath}。预览剩余:${safeStringify(dClone, 600)}。未实际写入、未入快照。` : `dryRun(delete): @ ${patch.jsonPath} 不存在(无需删除)。未实际写入。`
+            return withToolOutcome(dOk ? `dryRun(delete): 将删除 @ ${patch.jsonPath}。预览剩余:${safeStringify(dClone, 600)}。未实际写入、未入快照。` : `dryRun(delete): @ ${patch.jsonPath} 不存在(无需删除)。未实际写入。`, { ok: true, written: false })
           }
           pushSnapshot('delete')
           const ok = deleteByPath(bindRef, patch.jsonPath)
@@ -2162,7 +2236,8 @@ export function createDataOps(config: DataConfig, opts: DataOpsOptions = {}): St
           audit({ op: 'delete', detail: patch.jsonPath, timestamp: Date.now() })
           if (internalAfterWrite) { internalAfterWrite(bindRef, null); markDataDirty() }
           setBaseline(hashBind(), scope)
-          return ok ? `已删除主数据 @ ${patch.jsonPath}` : `主数据 @ ${patch.jsonPath} 不存在(无需删除)`
+          // ok=false(路径本不存在,无需删除):操作没失败但数据零变化 → written:false
+          return ok ? withToolOutcome(`已删除主数据 @ ${patch.jsonPath}`, { ok: true, written: true }) : withToolOutcome(`主数据 @ ${patch.jsonPath} 不存在(无需删除)`, { ok: true, written: false })
         }
 
         if (intent === 'edit') {
@@ -2176,14 +2251,14 @@ export function createDataOps(config: DataConfig, opts: DataOpsOptions = {}): St
           if (!r.ok) return r.error
           if (dryRun) {
             redactPgInPlace(r.clone)  // 预览与成功回执同源脱敏(修前这一分支在脱敏之前就返回,__pgId / __pgNotes 随预览回显给 agent)
-            return `dryRun(edit): ${r.applied.length} 个 patch 预检通过(schema 校验 OK)。预览结果:${safeStringify(r.clone, 600)}。未实际写入、未入快照。`
+            return withToolOutcome(`dryRun(edit): ${r.applied.length} 个 patch 预检通过(schema 校验 OK)。预览结果:${safeStringify(r.clone, 600)}。未实际写入、未入快照。`, { ok: true, written: false })
           }
           audit({ op: 'edit', detail: `${r.applied.length} 个 patch${r.applied.length > 1 ? '(批量)' : ''}`, value: r.applied.map((a) => `${a.op}@${a.jp}`), timestamp: Date.now() })
           // B __pgId 补齐已由 internalAfterWrite 在 applyPatchesToBind 成功路径处理
           const h = commitBaseline(scope)
           redactPgInPlace(r.clone)
           const landedLine = r.appendLanded ? `\n新增元素:${r.appendLanded.map((l) => `${l.jp}[${l.index}]${l.pgId ? `(pgId ${l.pgId})` : ''}`).join('; ')}` : ''
-          return `已 write(edit) 主数据(${r.applied.length} 个 patch)。当前值:${safeStringify(r.clone, 600)} (新 hash=${h})${landedLine}`
+          return withToolOutcome(`已 write(edit) 主数据(${r.applied.length} 个 patch)。当前值:${safeStringify(r.clone, 600)} (新 hash=${h})${landedLine}`, { ok: true, written: true })
         }
 
         // set 整体(commitSetToBind 纯函数:校验+快照+merge+audit,与 draft_commit 共用)
@@ -2195,7 +2270,7 @@ export function createDataOps(config: DataConfig, opts: DataOpsOptions = {}): St
         if (!r.ok) return r.error
         if (dryRun) {
           redactPgInPlace(r.data)
-          return `dryRun(set): schema 校验通过。预览新值:${safeStringify(r.data, 600)}。未实际写入、未入快照。`
+          return withToolOutcome(`dryRun(set): schema 校验通过。预览新值:${safeStringify(r.data, 600)}。未实际写入、未入快照。`, { ok: true, written: false })
         }
         // B __pgId 补齐已由 internalAfterWrite 在 commitSetToBind 成功路径处理
         // hash 复用 commitSetToBind 返回值(写路径成本收敛契约:同调用禁二次全量 hash;团队审查 P2-1)
@@ -2206,7 +2281,7 @@ export function createDataOps(config: DataConfig, opts: DataOpsOptions = {}): St
         // 直用原值零拷贝零开销
         const disp = pgIdPaths.length ? deepClone(r.data) : r.data
         redactPgInPlace(disp)
-        return `已 write(set) 主数据 = ${safeStringify(disp, 600)} (新 hash=${__postHash})${allowKeys ? '(白名单模式:仅更新 schema 声明字段,未声明字段保留)' : ''}`
+        return withToolOutcome(`已 write(set) 主数据 = ${safeStringify(disp, 600)} (新 hash=${__postHash})${allowKeys ? '(白名单模式:仅更新 schema 声明字段,未声明字段保留)' : ''}`, { ok: true, written: true })
       } finally {
         writeLock.release()  // C 形态:全 early-return 路径统一收口(ask 拆段已放锁时幂等 no-op)
       }
@@ -2271,7 +2346,9 @@ export function createDataOps(config: DataConfig, opts: DataOpsOptions = {}): St
       const baseView = useAgainst ? base : (allowKeys ? projectBySchemaDeep(deepClone(base), schema) : base)
       // 当前主数据按白名单深投影(与快照/against 对比口径一致,递归隐藏未声明字段;P1-19)
       const cur = allowKeys ? projectBySchemaDeep(bindRef, schema) : bindRef
-      const diffs = diffObjects(deepClone(baseView), deepClone(cur))
+      const rawDiffs = diffObjects(deepClone(baseView), deepClone(cur))
+      // 读侧过滤(权限):被 deny 路径下的差异值占位(无真实值可见)
+      const diffs = readPolicy ? rawDiffs.map((d) => ({ ...d, from: maskRead(d.from, d.path), to: maskRead(d.to, d.path) })) : rawDiffs
       if (!diffs.length) return `无差异:当前主数据与 ${label} 完全相同。`
       return `差异(当前 vs ${label},共 ${diffs.length} 处):\n${diffs.map((d) => `  ${d.path}: ${safeStringify(d.from)} → ${safeStringify(d.to)}`).join('\n')}`
     },
@@ -2517,6 +2594,9 @@ export function createDataOps(config: DataConfig, opts: DataOpsOptions = {}): St
   Object.defineProperty(tools, 'previewWrite', { value: previewWrite, enumerable: false, configurable: false, writable: false })
   // per-scope 基线 marker(P1-13):子 agent 工具池构建时按此识别 dataOps 工具并包 scope proxy
   // (不可枚举 → 不污染遍历;经 wrapWithPathGuard 的 Proxy 透传可见)
+  // 读工具的效果标注(read/query_data/search_data/history_data/diff_data 等;设计 D1:读工具也要标注,
+  // 取代 permissions 的两张手工名单)。写工具前面 markWrite 已标,这里补齐全部
+  for (const t of tools) { const eff = BUILTIN_TOOL_EFFECTS[t.name]; if (eff) annotateToolEffect(t, eff) }
   for (const t of tools) Object.defineProperty(t, '__dataOpsScoped', { value: true, enumerable: false, configurable: false })
   return tools
 }

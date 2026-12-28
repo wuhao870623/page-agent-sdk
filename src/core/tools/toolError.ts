@@ -32,6 +32,86 @@ export function toolError(e: ToolErrorInput): string {
   return `ERROR: ${JSON.stringify(obj)}`
 }
 
+// ============ 工具结果的结构化成败元数据(structure-tool-outcomes)============
+// 「这次工具调用做成了没有、有没有真的改了数据」做成结果上的字段,而不是靠解析回执文本猜:
+//  - 归一点(执行器收口 / 中间件洋葱每层返回前)调用 ensureToolOutcome:显式 outcome 优先,否则按
+//    status 与 `ERROR:` 前缀派生(design D1)
+//  - 需要精确上报(如「成功但没真的写」:dryRun / 冲突保留外部)的工具用 withToolOutcome 返回
+//    `{ __pgToolOutcome, content }`(design D2),coreExecTool 在 JSON.stringify 之前取出
+//  - 框架内所有成败判定只读 outcome(写是否生效 / 连续写失败 / 被拒委派 / 写后读回验证…)
+
+/** 工具结果的结构化成败(与 harness/middleware.ts 的 ToolExecResult.outcome 同形) */
+export interface ToolOutcome {
+  ok: boolean
+  code?: string
+  written?: boolean
+}
+
+/** 取 `ERROR:` 回执里的错误码:前缀后 JSON 的 error 字段(只看开头一行;解析不了则省略 code) */
+export function outcomeCodeOf(content: string): string | undefined {
+  if (typeof content !== 'string' || !content.startsWith('ERROR:')) return undefined
+  const first = content.slice(6).trimStart().split('\n', 1)[0]
+  const tryParse = (s: string): string | undefined => {
+    try {
+      const o = JSON.parse(s) as { error?: unknown }
+      return typeof o?.error === 'string' && o.error ? o.error : undefined
+    } catch { return undefined }
+  }
+  const end = first.lastIndexOf('}')
+  return tryParse(first) ?? (end > 0 ? tryParse(first.slice(0, end + 1)) : undefined)
+}
+
+/**
+ * 结果缺 outcome 时按 status 与 `ERROR:` 前缀派生(design D1 归一点的纯逻辑):
+ * status === 'error' 或内容以 `ERROR:` 开头 → { ok: false, code?(有则带) };其余 → { ok: true }。
+ */
+export function deriveToolOutcome(content: unknown, status: 'done' | 'error'): ToolOutcome {
+  const text = typeof content === 'string' ? content : String(content ?? '')
+  if (status === 'error' || text.startsWith('ERROR:')) {
+    const code = outcomeCodeOf(text)
+    return code ? { ok: false, code } : { ok: false }
+  }
+  return { ok: true }
+}
+
+/** 取结果的结构化成败:已上报直接读,缺省按 deriveToolOutcome 派生(不修改入参) */
+export function outcomeOf(result: { content: string; status: 'done' | 'error'; outcome?: ToolOutcome }): ToolOutcome {
+  return result.outcome ?? deriveToolOutcome(result.content, result.status)
+}
+
+/** 补全结果的结构化成败(执行器收口与中间件洋葱每层返回前调用;已有 outcome 原样返回) */
+export function ensureToolOutcome<T extends { content: string; status: 'done' | 'error'; outcome?: ToolOutcome }>(result: T): T {
+  return result.outcome ? result : { ...result, outcome: deriveToolOutcome(result.content, result.status) }
+}
+
+/** 工具显式上报成败的返回形态的键(design D2) */
+export const TOOL_OUTCOME_KEY = '__pgToolOutcome'
+/** 上报形态:一个 String 对象(正文)上挂 `__pgToolOutcome` 键 —— 直接 invoke 的调用方拿到的仍是字符串形态 */
+export interface ToolOutcomeReport extends String {
+  [TOOL_OUTCOME_KEY]: ToolOutcome
+}
+/**
+ * 工具显式上报 outcome 的返回助手(design D2)。
+ * 实现形态与设计文字略有偏差:返回的是**挂了 `__pgToolOutcome` 键的 String 对象**(不是 `{ __pgToolOutcome, content }` 普通对象)——
+ * 直接 `tool.invoke()` 的既有调用方与测试把回执当字符串用(`String(r)` / `r.includes` / `r.match` / `r.slice` 全部照常),
+ * 普通对象会把这些全打断;`coreExecTool` 在 `JSON.stringify` 之前按键识别并取出正文(字符串)与 outcome,
+ * 所以设计里「String 子类会被 JSON.stringify」的顾虑不存在。
+ */
+export function withToolOutcome(content: string, outcome: ToolOutcome): ToolOutcomeReport {
+  const s = new String(content) as ToolOutcomeReport
+  ;(s as unknown as Record<string, unknown>)[TOOL_OUTCOME_KEY] = outcome
+  return s
+}
+
+/**
+ * 裸文案形态的错误回执:只包 `ERROR: ` 前缀、不包 JSON 结构(design D5)。
+ * 专供既有手拼前缀的回执迁移(structure-tool-outcomes):模型看到的文本与迁移前逐字相同;
+ * 新写的错误一律用带码的 `toolError()`(结构化 `ERROR: {json}`)。
+ */
+export function toolErrorText(message: string): string {
+  return `ERROR: ${message}`
+}
+
 /** 提取 zod 校验失败 issues 为结构化 details(每条:路径/期望/实际/消息/码),最多 10 条 */
 export function formatZodIssues(issues: unknown[]): unknown[] {
   return issues.slice(0, 10).map((raw) => {

@@ -36,8 +36,11 @@ export async function run(ctx: TestCtx): Promise<void> {
     r = await mw.wrapToolCall!({ id: '7', name: 'write', args: { patch: { op: 'set', jsonPath: 'theme', value: 'dark' } }, state: createState() }, next)
     assert(r.content === 'ok', 'H1: permissions write patch 未命中 deny 的 path → allow')
 
+    // enforce-write-authorization(#2):整体 set 按实际写入的键路径(含祖先)判定 —— 不再只拿根 scope '' 比对
     r = await mw.wrapToolCall!({ id: '8', name: 'write', args: { value: { secret: 'x' } }, state: createState() }, next)
-    assert(r.content === 'ok', 'permissions write 整体 set(无 jsonPath)→ 按根 scope 校验,具体路径规则(secret)不误伤')
+    assert(/权限拒绝/.test(r.content) && r.status === 'error', '权限 整体 set 按实际键路径判定:value 含 secret → 命中 deny(修前按根 scope 被绕过)')
+    r = await mw.wrapToolCall!({ id: '8b', name: 'write', args: { value: { title: 'x' } }, state: createState() }, next)
+    assert(r.content === 'ok', '权限 整体 set 未触及 deny 路径 → allow')
 
     // fix-authorization-surface(P1-21/22 同型):全局 deny 拦整体写 + eval_script/draft_commit 纳入写校验
     const mwGlobal = createPermissionsMiddleware([

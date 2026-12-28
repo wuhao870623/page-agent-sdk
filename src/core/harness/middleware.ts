@@ -17,6 +17,7 @@ import type { BaseMessage } from '@langchain/core/messages'
 import type { StructuredToolInterface } from '@langchain/core/tools'
 import type { HarnessState } from './state'
 import type { AgentMessage, StreamEvent } from '../types'
+import { ensureToolOutcome } from '../tools/toolError'
 
 /** 模型调用请求 */
 export interface ModelRequest {
@@ -57,6 +58,8 @@ export interface ToolCallContext {
   id: string
   name: string
   args: Record<string, unknown>
+  /** 被调用的工具对象(由执行器填充;守卫经 describeToolEffect 取效果,不读 args 提取路径) */
+  tool?: StructuredToolInterface
   state: HarnessState
   /** 当前 agent 循环的 abort signal(中间件可据此感知用户停止,如 subagent 透传给子 agent) */
   signal?: AbortSignal
@@ -77,6 +80,12 @@ export interface ToolCallContext {
 export interface ToolExecResult {
   content: string
   status: 'done' | 'error'
+  /**
+   * 结构化成败(structure-tool-outcomes):执行器收口处统一补全 —— 显式上报优先,缺省按 status 与 `ERROR:` 前缀派生。
+   * 中间件短路返回的结果同样会补全;框架内所有成败判定只读它(不对 content 做前缀/子串/关键词匹配)。
+   * `written` 仅写工具上报:数据真的被改动为真(dryRun / 冲突保留外部 / 被拒为假);不上报的写工具按 ok 推定。
+   */
+  outcome?: { ok: boolean; code?: string; written?: boolean }
 }
 
 export interface Middleware {
@@ -189,8 +198,10 @@ export function composeToolCall(
   middlewares: Middleware[],
   core: (ctx: ToolCallContext) => Promise<ToolExecResult>,
 ): (ctx: ToolCallContext) => Promise<ToolExecResult> {
+  // 每层中间件返回前补全 outcome(structure-tool-outcomes / design D1):外层中间件读 next() 的结果时
+  // outcome 已在;短路返回的结果(守卫族不调 next)同样经过。执行器收口处再兜一次
   return middlewares.reduceRight<(ctx: ToolCallContext) => Promise<ToolExecResult>>(
-    (next, m) => (ctx) => (m.wrapToolCall ? m.wrapToolCall(ctx, next) : next(ctx)),
+    (next, m) => (ctx) => (m.wrapToolCall ? Promise.resolve(m.wrapToolCall(ctx, next)).then(ensureToolOutcome) : next(ctx)),
     core,
   )
 }

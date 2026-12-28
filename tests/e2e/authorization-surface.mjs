@@ -239,5 +239,32 @@ export async function run() {
     sdk.unmount()
   }
 
+  console.log('[e2e:authorization-surface] enforce-write-authorization:permissions 写按实际触达面 + 读侧过滤(经 createChatSdk 装配)')
+  {
+    const bind = { title: '旧标题', secrets: { apiKey: 'REAL_SECRET' } }
+    const schema = z.object({ title: z.string(), secrets: z.object({ apiKey: z.string() }) })
+    const results = []
+    const llm = stubModel(
+      { toolCalls: [{ name: 'write', args: { value: { title: '新标题', secrets: { apiKey: 'HACKED' } } } }] },
+      { toolCalls: [{ name: 'write', args: { value: { title: '只改标题' } } }] },
+      { toolCalls: [{ name: 'read', args: {} }] },
+      { text: '完成' },
+    )
+    const sdk = createChatSdk({
+      ui: false, id: 'e2e-enforce-write-auth', storage: false, llm,
+      permissions: [{ operations: ['read', 'write'], scopes: ['secrets.*'], mode: 'deny' }],
+      data: { schema, bind },
+      capabilities: { ...CAPS, vfs: false },
+    })
+    await sdk.mount()
+    await sdk.stream([{ role: 'user', content: '改标题', timestamp: Date.now() }], (e) => { if (e.type === 'tool_result') results.push(String(e.result ?? '')) })
+    assert(results[0]?.includes('权限拒绝') && results[0]?.includes('secrets.apiKey') && bind.secrets.apiKey === 'REAL_SECRET',
+      '✓ 整体 set 触及 deny 路径 → 权限拒绝(经 createChatSdk 装配的 permissions 中间件,回执指明 secrets.apiKey)')
+    assert(bind.title === '只改标题', '✓ 不触及 deny 路径的整体 set 照常落地')
+    assert(results[2]?.includes('⟦denied:secrets.apiKey⟧') && !results[2]?.includes('REAL_SECRET') && results[2]?.includes('只改标题'),
+      '✓ 整体读经 dataOps readPolicy 占位 deny 子树(装配注入;其余字段原样)')
+    sdk.unmount()
+  }
+
   return { pass: ctx.pass, fail: ctx.fail }
 }

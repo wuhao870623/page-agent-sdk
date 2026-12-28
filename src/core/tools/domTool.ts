@@ -14,6 +14,7 @@
 import { tool } from '@langchain/core/tools'
 import { z } from 'zod'
 import { isInsideSdkUi, SDK_UI_SELECTOR } from '../utils/sdkDom'
+import { toolErrorText, toolError } from './toolError'
 
 /** 默认暴露的 attribute 白名单(不传 attrs 时);data-* 始终包含(业务标记常挂此)。
  * 注意:`value` 不进默认白名单 —— 表单 <input value>/<textarea> 可能含敏感数据(密码/token/PII),
@@ -100,11 +101,11 @@ export const getDomTool = tool(
     // node/服务端守卫(server-companion P0 审计):非浏览器环境友好回灌而非裸 ReferenceError
     // (render-check canRender 同款前科;domInspect 默认关,误开在 node 跑时给 LLM 可读出路)
     if (typeof document === 'undefined') {
-      return 'ERROR: get_dom 仅在浏览器环境可用(当前运行在 node/服务端,无 DOM)。请改用数据工具(read/schema_data)排查结构。'
+      return toolErrorText('get_dom 仅在浏览器环境可用(当前运行在 node/服务端,无 DOM)。请改用数据工具(read/schema_data)排查结构。')
     }
     const root = selector ? document.querySelector(selector) : document.body
     if (!root) return `未找到匹配元素:selector="${selector}"`
-    if (isInsideSdkUi(root)) return 'ERROR: 该 selector 命中 SDK 对话框自身(工具读它只会读到对话历史,无页面意义)。请用宿主页面元素的选择器。'
+    if (isInsideSdkUi(root)) return toolErrorText('该 selector 命中 SDK 对话框自身(工具读它只会读到对话历史,无页面意义)。请用宿主页面元素的选择器。')
     const struct = domToStructure(root, {
       depth: depth ?? 3,
       attrs,
@@ -201,7 +202,7 @@ function subtreeNeedsDescend(el: Element): boolean {
  */
 export function readPageSelectorFeedback(selector: string, kind: 'invalid' | 'miss'): string {
   if (kind === 'invalid') {
-    return `ERROR: selector 非法 "${selector}"。不要手编复杂选择器 —— 先 dom_search 关键词定位,复用命中结果的 selector 原文。`
+    return toolErrorText(`selector 非法 "${selector}"。不要手编复杂选择器 —— 先 dom_search 关键词定位,复用命中结果的 selector 原文。`)
   }
   return `未找到匹配元素:selector="${selector}"(若不确定元素定位,先 dom_search 关键词取其 selector 再复用)`
 }
@@ -210,7 +211,7 @@ export const readPageTool = tool(
   ({ selector, offset, limit }) => {
     // node/服务端守卫(get_dom 同款):误开在 node 跑时给 LLM 可读出路
     if (typeof document === 'undefined') {
-      return 'ERROR: read_page 仅在浏览器环境可用(当前运行在 node/服务端,无 DOM)。请基于用户消息中的引用原文回答。'
+      return toolErrorText('read_page 仅在浏览器环境可用(当前运行在 node/服务端,无 DOM)。请基于用户消息中的引用原文回答。')
     }
     let root: Element | null
     let container: string
@@ -502,10 +503,10 @@ export const domInfoTool = tool(
     ensureDomListenerRecorder()
     const el = document.querySelector(selector)
     if (!el) return `未找到匹配元素:selector="${selector}"(可先用 dom_search 定位)`
-    if (isInsideSdkUi(el)) return 'ERROR: 该 selector 命中 SDK 对话框自身(排障应读宿主页面元素)。'
+    if (isInsideSdkUi(el)) return toolErrorText('该 selector 命中 SDK 对话框自身(排障应读宿主页面元素)。')
 
     const info = getElementInfo(el, { styles, includeHtml, htmlLimit, includeEvents, includeRect, pseudo })
-    if (!info) return `selector="${selector}" 读取失败`
+    if (!info) return toolError({ code: 'DOM_INFO_FAILED', message: `selector="${selector}" 读取失败`, hint: '确认 selector 指向真实宿主元素(可先 dom_search 定位);换一个 selector 重试' })
     return JSON.stringify(info, null, 2)
   },
   {

@@ -15,6 +15,8 @@
 import type { Middleware, ToolCallContext, ToolExecResult } from './middleware'
 import { getByPath } from '../tools/jsonUtils'
 import { EXCLUDED_WRITE_TOOLS } from './readInvalidation'
+import { isSuccessfulWriteResult } from './writeGate'
+import { describeToolEffect } from './toolEffect'
 
 /** 规模度量结果(原 bulk-change-guard 量纲;bulkGuard 已于 4.1.0 移除,本函数为 delegateNudge 依赖 + 公共导出保留) */
 export interface WriteScaleResult {
@@ -167,23 +169,18 @@ export function createDelegateNudgeMiddleware(opts: DelegateNudgeOptions): Middl
       // 无标注工具名 'write' 兜底(镜像 createAgent WRITE_TOOL_NAMES 兜底,奇异自定义名不漏计)。
       // draft_commit/restore_data 显式豁免:单次原子大操作非 grind 签名,且 args({draftId}/{id})无触达面可度量。
       if (EXCLUDED_WRITE_TOOLS.has(ctx.name)) return next(ctx)
-      let isWriteTool = ctx.name === 'write'
-      if (opts.getTools) {
-        const tool = opts.getTools()?.find((t) => t.name === ctx.name)
-        if (tool && 'writeCapable' in tool) {
-          const wc = (tool as { writeCapable?: unknown }).writeCapable
-          isWriteTool = typeof wc === 'function' ? !!wc((ctx.args ?? {}) as Record<string, unknown>) : wc === true
-        }
-      }
-      if (!isWriteTool) return next(ctx)
+      // 写能力判定走统一效果描述(工具对象优先,缺失按名回退内置标注;含旧 writeCapable 兼容折算)
+      const toolObj = opts.getTools?.()?.find((t) => t.name === ctx.name) as ({ name: string } & Record<string, unknown>) | undefined
+      const eff = describeToolEffect(toolObj ?? ctx.name, ctx.args)
+      if (eff.kind !== 'write') return next(ctx)
+      const annotatedTool: ({ name: string } & Record<string, unknown>) | undefined = toolObj
       const res = await next(ctx)
       const a = (ctx.args ?? {}) as Record<string, unknown>
       if (a.dryRun === true) return res  // 预检不度量
       const content = String((res as { content?: unknown }).content ?? '')
-      // 写成功口径对齐 writeGate(stale-read Phase 0):ERROR: 前缀 / keep_external「未写入」/ no-op「无需删除」
-      // 都不是写 —— 冲突挂起保留外部值时数据零变化,不该计入 nudge 触达度量(团队审查 2026-08-24)
-      const ok = (res as { status?: string }).status !== 'error' && !content.startsWith('ERROR:')
-        && !content.includes('未写入') && !content.includes('无需删除')
+      // 写成功判定直接复用 writeGate(单一来源,不再自带一份;structure-tool-outcomes 起只读 outcome,
+      // 不对回执文本做前缀/子串匹配 —— 冲突保留外部 / no-op 删除由 dataOps 上报 written:false 表达)
+      const ok = isSuccessfulWriteResult(annotatedTool ?? { name: ctx.name }, ctx.args, res as { content: string; status: 'done' | 'error'; outcome?: { ok: boolean; code?: string; written?: boolean } })
       if (!ok) return res
       if (delegated || nudged) return res  // 已委派抑制 / 一次性
       // eval transform 子树计量(泛化规则,不点名工具):标注判写 && args 顶层 string jsonPath 且无 write 形态字段

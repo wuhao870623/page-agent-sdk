@@ -10,6 +10,7 @@
  */
 import { tool } from '@langchain/core/tools'
 import type { StructuredToolInterface } from '@langchain/core/tools'
+import { toolError } from '../tools/toolError'
 import type { Client } from '@modelcontextprotocol/sdk/client'
 
 export type McpTransport = 'http' | 'sse' | 'websocket'
@@ -59,7 +60,11 @@ export function extractText(result: {
     })
     .filter(Boolean)
   const text = parts.join('\n')
-  return result?.isError ? `工具错误:${text}` : text
+  return result?.isError ? toolError({
+    code: 'MCP_TOOL_ERROR',
+    message: `工具错误:${text}`,
+    hint: '这是远程 MCP server 返回的错误;看 message 详情调整参数/换工具,或向用户如实说明,不要原样重试',
+  }) : text
 }
 
 /** 按 config.transport 动态 import 对应 transport 并构造(按需加载,仅用到的 transport 入包) */

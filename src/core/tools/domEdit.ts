@@ -18,8 +18,10 @@
  * (文档站)或集成方确认目标区域非框架管理时使用。改动为会话内临时态(刷新即失,不持久化)。
  */
 import { tool } from '@langchain/core/tools'
+import { annotateToolEffect, BUILTIN_TOOL_EFFECTS } from '../harness/toolEffect'
 import { z } from 'zod'
 import { isInsideSdkUi } from '../utils/sdkDom'
+import { toolErrorText } from './toolError'
 
 /** 快照标记属性(打在受影响根元素上;restore 按 id 找回替换,元素被祖先整体替换时报 STALE) */
 const SNAP_ATTR = 'data-pg-snap'
@@ -238,11 +240,11 @@ export function createDomEditTools(deps: { getDocument?: () => Document | null |
   const domEditTool = tool(
     async ({ patches, dryRun }) => {
       const doc = getDoc()
-      if (!doc) return 'ERROR: dom_edit 仅在浏览器环境可用(当前运行在 node/服务端,无 DOM)。改数据请用 write 工具。'
-      if (!patches?.length) return 'ERROR: patches 不能为空。支持 op:set_text/set_html/set_attr/remove_attr/add_class/remove_class/set_style/insert/remove/move/highlight'
+      if (!doc) return toolErrorText('dom_edit 仅在浏览器环境可用(当前运行在 node/服务端,无 DOM)。改数据请用 write 工具。')
+      if (!patches?.length) return toolErrorText('patches 不能为空。支持 op:set_text/set_html/set_attr/remove_attr/add_class/remove_class/set_style/insert/remove/move/highlight')
       // ① 静态校验(危险闸;不碰 DOM)
       const errs = validateDomPatches(patches)
-      if (errs.length) return `ERROR: 校验失败(整批拒绝,零改动):\n- ${errs.join('\n- ')}`
+      if (errs.length) return toolErrorText(`校验失败(整批拒绝,零改动):\n- ${errs.join('\n- ')}`)
       // ② 解析阶段:全部 selector 预解析(唯一匹配 + SDK UI 守卫),任一失败整批拒(原子)
       const probe = (sel: string, label: string) => {
         const r = resolveUnique(doc, sel, label)
@@ -252,10 +254,10 @@ export function createDomEditTools(deps: { getDocument?: () => Document | null |
       for (let i = 0; i < patches.length; i++) {
         const p = patches[i]
         const bad = p.op === 'insert' ? probe(p.anchor, `patches[${i}](insert) anchor`) : probe(p.selector, `patches[${i}](${p.op}) selector`)
-        if (bad) return `ERROR: ${bad}\n(整批拒绝,零改动)`
+        if (bad) return toolErrorText(`${bad}\n(整批拒绝,零改动)`)
         if (p.op === 'move') {
           const bad2 = probe(p.to, `patches[${i}](move) to`)
-          if (bad2) return `ERROR: ${bad2}\n(整批拒绝,零改动)`
+          if (bad2) return toolErrorText(`${bad2}\n(整批拒绝,零改动)`)
         }
       }
       const ops = patches.map((p) => (p.op === 'insert' ? `insert<${p.tag}>` : p.op))
@@ -279,10 +281,10 @@ export function createDomEditTools(deps: { getDocument?: () => Document | null |
             }
             deps.onEdit?.({ ops, applied: i, dryRun: false })
             return snips.length
-              ? `ERROR: patches[${i}] 应用失败:${err}\n本条未应用;前 ${i} 条已生效并已入快照,可用 dom_restore 回滚到本批之前。`
-              : `ERROR: patches[${i}] 应用失败:${err}\n本条未应用;前 ${i} 条已生效(无快照可回滚)。`
+              ? toolErrorText(`patches[${i}] 应用失败:${err}\n本条未应用;前 ${i} 条已生效并已入快照,可用 dom_restore 回滚到本批之前。`)
+              : toolErrorText(`patches[${i}] 应用失败:${err}\n本条未应用;前 ${i} 条已生效(无快照可回滚)。`)
           }
-          return `ERROR: patches[${i}] 应用失败:${err}\n本条未应用,页面无改动。`
+          return toolErrorText(`patches[${i}] 应用失败:${err}\n本条未应用,页面无改动。`)
         }
       }
       if (snips.length) {
@@ -306,7 +308,7 @@ export function createDomEditTools(deps: { getDocument?: () => Document | null |
   const domRestoreTool = tool(
     async () => {
       const doc = getDoc()
-      if (!doc) return 'ERROR: dom_restore 仅在浏览器环境可用。'
+      if (!doc) return toolErrorText('dom_restore 仅在浏览器环境可用。')
       const batch = batches.pop()
       if (!batch) return '无可用快照(栈空)。'
       let restored = 0
@@ -341,8 +343,10 @@ export function createDomEditTools(deps: { getDocument?: () => Document | null |
   //    ② 子 agent 授权面剥离(spawn 自授不默认带页面写,需显式 allowedTools);③ isSuccessfulWriteResult。
   // 但 dom_edit 的「路径」是 CSS selector 非数据 jsonPath —— 已加入 readInvalidation EXCLUDED_WRITE_TOOLS
   //    (resource_update/delete 同构先例),防 effectiveWritePaths 落 ROOT 误失效全部数据读 / 污染 evidence 审计基线。
-  ;(domEditTool as { writeCapable?: unknown }).writeCapable = true
-  ;(domRestoreTool as { writeCapable?: unknown }).writeCapable = true
+  // 效果标注(enforce-write-authorization):域 dom(路径是 CSS selector 非数据 jsonPath);
+  // 消费方按 domain 分流,不再靠 EXCLUDED_WRITE_TOOLS 名单
+  annotateToolEffect(domEditTool, BUILTIN_TOOL_EFFECTS.dom_edit)
+  annotateToolEffect(domRestoreTool, BUILTIN_TOOL_EFFECTS.dom_restore)
 
   return [domEditTool, domRestoreTool] as const
 }

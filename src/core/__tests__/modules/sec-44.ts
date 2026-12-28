@@ -1,22 +1,23 @@
 /**
  * sec-44:subagent-writable(Phase 2 子 agent 写权限 + path guard)
- * - extractWritePaths:jsonPath/patch.jsonPath/patches[].jsonPath/path 提取;整体 set 无 → 空
+ * - extractEffectScopes(效果描述模块唯一提取器):jsonPath/patch.jsonPath/patches[].jsonPath/path + move 目标;整体 set 无 → whole (vfs 守卫已迁到工具效果描述)
  * - isPathWritable:前缀匹配(精确/startsWidth('.')/startsWidth('['))
  * - wrapWithPathGuard:越界 PATH_OUT_OF_SCOPE / 前缀允许 / 整体 set 禁
  * - stripSelfGrantedWriteTools(team-audit P1#1):spawn 自授按名解析主池对象再判写能力;未知名保留
  */
-import { extractWritePaths, isPathWritable, wrapWithPathGuard, isWriteCapableTool, stripSelfGrantedWriteTools } from '../../harness/subagent'
+import { isPathWritable, wrapWithPathGuard, isWriteCapableTool, stripSelfGrantedWriteTools } from '../../harness/subagent'
+import { extractEffectScopes, describeToolEffect } from '../../harness/toolEffect'
 import type { TestCtx } from './_ctx'
 
 export async function run(ctx: TestCtx): Promise<void> {
   const { assert } = ctx
 
   console.log('\n[subagent-writable · path guard]')
-  // ===== extractWritePaths:所有 jsonPath 形态提取 =====
-  assert(extractWritePaths({ jsonPath: 'a.b' })[0] === 'a.b', '✓ extractWritePaths → jsonPath 直提取')
-  assert(extractWritePaths({ patch: { jsonPath: 'a.b' } })[0] === 'a.b', '✓ extractWritePaths → patch.jsonPath')
-  assert(extractWritePaths({ patches: [{ jsonPath: 'a.b' }, { jsonPath: 'c.d' }] }).length === 2, '✓ extractWritePaths → patches[].jsonPath 批量')
-  assert(extractWritePaths({ value: { x: 1 } }).length === 0, '✓ extractWritePaths → 整体 set(无 jsonPath)→ 空(盲区)')
+  // ===== extractEffectScopes(统一提取器):所有 jsonPath 形态提取(move 目标见新模块) =====
+  assert(extractEffectScopes({ jsonPath: 'a.b' }).scopes[0] === 'a.b', '✓ extractEffectScopes → jsonPath 直提取')
+  assert(extractEffectScopes({ patch: { jsonPath: 'a.b' } }).scopes[0] === 'a.b', '✓ extractEffectScopes → patch.jsonPath')
+  assert(extractEffectScopes({ patches: [{ jsonPath: 'a.b' }, { jsonPath: 'c.d' }] }).scopes.length === 2, '✓ extractEffectScopes → patches[].jsonPath 批量')
+  assert(extractEffectScopes({ value: { x: 1 } }).scopes.length === 0 && describeToolEffect('write', { value: { x: 1 } }).whole === true, '✓ extractEffectScopes + describeToolEffect → 整体 set(无 jsonPath)→ scopes 空、whole=true')
 
   // ===== isPathWritable:前缀匹配 =====
   assert(isPathWritable('components', ['components']), '✓ isPathWritable → 精确相等')

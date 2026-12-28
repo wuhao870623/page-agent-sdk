@@ -56,7 +56,7 @@ npm install page-agent-sdk zod @langchain/openai @langchain/core
 | CDN · IIFE | `<script src="https://unpkg.com/page-agent-sdk"></script>` → `ChatSdk.createChatSdk({...})` | Zero config, single file |
 | No-UI subpath | `import { createChatSdk } from 'page-agent-sdk/headless'` | Custom UI or Node, smallest bundle |
 
-The **headless subpath** is a separately built lean bundle (`dist/page-agent-sdk.headless.js`, ESM ~820KB / gzip ~280KB vs main ESM ~1.3MB): it drops UI-only dependencies (markdown rendering, code highlighting, the chat dialog). The `createChatSdk` signature is identical to the main package — only the import source changes. Use it with `ui: false`.
+The **headless subpath** is a separately built lean bundle (`dist/page-agent-sdk.headless.js`, ESM ~830KB / gzip ~280KB vs main ESM ~1.3MB): it drops UI-only dependencies (markdown rendering, code highlighting, the chat dialog). The `createChatSdk` signature is identical to the main package — only the import source changes. Use it with `ui: false`.
 
 The **legacy subpath** (for webpack ≤ 4 / vue-cli 2-3 projects): an es2017 fully-bundled artifact (`dist/page-agent-sdk.legacy.js`, ~3.3MB, lazy-loaded via `await import()` so it never enters your first-screen bundle). Write `const { createChatSdk } = await import('page-agent-sdk/legacy')`.
 
@@ -186,7 +186,11 @@ data: {
 }
 ```
 
-**Path permissions** (*advanced*) — `permissions: [{ operations: ['read', 'write'], scopes: ['secret'], mode: 'deny' }]` allows or denies reads/writes by path.
+**Path permissions** (*advanced*) — `permissions: [{ operations: ['read', 'write'], scopes: ['secrets.*'], mode: 'deny' }]` (`*` = one segment, `**` = any; first match wins). Rules apply to the **paths actually touched**:
+
+- **Writes**: whole `write({value})` and `merge` enumerate the keys being written (plus ancestors) and reject on any match; `restore_data({ path })` is judged by that path; whenever a write-deny rule exists, whole `restore_data({})` and unenumerable whole writes are rejected (the error says what to do instead); `resource_update` is covered too.
+- **Reads**: explicitly reading a denied path is rejected; in a whole read the denied subtree shows as `⟦denied:path⟧`; search / history / diff / query exclude its values.
+- **Sub-agents** (predeclared and `spawn_agent`) are bound by the same rules.
 
 ### 3.5 Focus: narrow the AI's view
 
@@ -462,7 +466,7 @@ A read-only retrieval sub-agent: the main AI asks via `use_rag`, and it searches
 - `maxParallelTools: 2` (or more) lets several tool calls run in parallel in one turn, so several sub-agents can run at once.
 - `subagent: { enabled: false }` turns it off; `maxDepth` (default 1) limits whether sub-agents may spawn their own; `timeoutMs` limits the total duration of one delegation.
 
-Sub-agents cannot modify the main data by default (write tools are stripped); to allow writes, give `writablePaths`.
+Sub-agents cannot modify the main data by default (write tools are stripped); to allow writes, give `writablePaths` — data writes, `move` targets and vfs working-copy writes are then all confined to those path prefixes.
 
 ---
 

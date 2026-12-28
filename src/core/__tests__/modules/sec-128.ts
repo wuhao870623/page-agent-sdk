@@ -9,6 +9,7 @@ import { validateDomPatches, createDomEditTools, type DomPatch } from '../../too
 import { makeDomInspectSkill, makePageAnalysisSkill } from '../../tools/domTool'
 import { createUsageHintsMiddleware } from '../../harness/usageHints'
 import { resolveCapabilities, CAPABILITIES } from '../../capabilities'
+import { describeToolEffect, isWriteCapableTool } from '../../harness/toolEffect'
 import { isZeroEffectiveWrite, buildTurnFactSheet, type TurnToolUsage } from '../../harness/actionGate'
 import { effectiveWritePaths, EXCLUDED_WRITE_TOOLS } from '../../harness/readInvalidation'
 import { isSuccessfulWriteResult } from '../../harness/writeGate'
@@ -330,8 +331,8 @@ export async function run(ctx: { assert: (cond: boolean, msg: string) => void })
   {
     const [domEditTool, domRestoreTool] = createDomEditTools({ getDocument: () => null })
     // ① writeCapable 标注(单一真相源:zero-tool 门禁计等效写 / 子 agent 授权剥离 / isSuccessfulWriteResult)
-    assert((domEditTool as { writeCapable?: unknown }).writeCapable === true, '✓ dom_edit 标 writeCapable(zero-tool 门禁认它为「真干了活」)')
-    assert((domRestoreTool as { writeCapable?: unknown }).writeCapable === true, '✓ dom_restore 标 writeCapable(同口径)')
+    assert(describeToolEffect(domEditTool, {}).kind === 'write', '✓ dom_edit 标效果 write(zero-tool 门禁认它为「真干了活」)')
+    assert(describeToolEffect(domRestoreTool, {}).kind === 'write', '✓ dom_restore 标效果 write(同口径)')
 
     // ② stale-read 排除:selector 非数据 jsonPath,不排除会落 ROOT 误失效全部数据读
     assert(EXCLUDED_WRITE_TOOLS.has('dom_edit') && EXCLUDED_WRITE_TOOLS.has('dom_restore'), '✓ dom_edit/dom_restore 在 EXCLUDED_WRITE_TOOLS(与 resource_* 同构)')
@@ -339,11 +340,10 @@ export async function run(ctx: { assert: (cond: boolean, msg: string) => void })
     assert(eff === null, '✓ effectiveWritePaths(dom_edit) → null(不落 ROOT,不污染 stale-read 失效面 / evidence 审计基线)')
 
     // ③ zero-tool 门禁:dom_edit 计「等效写」→ 不误判「零等效写」回灌(修前「把配置表格高亮」类指令被误判谎报)
-    const tools = [domEditTool, domRestoreTool] as Array<{ name: string; writeCapable?: unknown }>
+    const tools = [domEditTool, domRestoreTool]
     const isWriteTool = (name: string): boolean => {
       const t = tools.find((x) => x.name === name)
-      if (t && 'writeCapable' in t) return typeof t.writeCapable === 'function' ? true : t.writeCapable === true
-      return false
+      return t ? isWriteCapableTool(t) : false
     }
     const usage: TurnToolUsage = { counts: { dom_edit: 1 }, writePaths: [], failures: 0 }
     assert(isZeroEffectiveWrite(usage, isWriteTool) === false, '✓ dom_edit×1 → 非零等效写(zero-tool 门禁不误触发)')

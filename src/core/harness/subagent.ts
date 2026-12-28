@@ -32,6 +32,8 @@ import { normalizeUsage } from '../utils/contentParts'
 import { constructLlmFromConfig, applyThinkingMode, resolveEffectiveThinkingMode } from '../llm/constructLlm'
 import type { ComponentLock, ResolveComponentsResult } from '../sdk/componentLock'
 import { toolError } from '../tools/toolError'
+import { getByPath } from '../tools/jsonUtils'
+import { describeToolEffect, isWriteCapableTool as isWriteCapableEffect } from './toolEffect'
 
 /** 子 agent 转发到主 UI 的进度(tool_call/tool_result 工具级 + reasoning 思考过程增量;text 不转发:是生成内容,经 vfs/data 落地,不进进度) */
 type SubProgress = Extract<StreamEvent, { type: 'tool_call' | 'tool_result' | 'reasoning' }>
@@ -175,6 +177,11 @@ export interface SubagentOptions {
   guardMiddleware?: Middleware[]
   /** 主 vfs files getter(fix-authorization-surface P1-15:子 offload 大结果桥接进主 vfs 共享池,子 vfs_* 回读不 404)。不传=无桥接 */
   getVfsFiles?: () => Record<string, VfsFile>
+  /**
+   * code-asset 工作副本映射(enforce-write-authorization D5:子 agent 的 vfs 写范围由数据侧 writablePaths 推出)。
+   * 返回各 code-asset 配置的(可扫数组, vfs 前缀);不传/空 = 不做 vfs 范围映射(vfs 写不拦)。
+   */
+  getCodeAssetMap?: () => Array<{ writablePaths: string[]; codeVfsPrefix: string }>
   /** 进入数据 scope(fix-main-sub-isolation P1-13:子 agent 委派期间 autoLock 基线归属切到子 scope,防子 read 污染主基线)。返回恢复函数;不传=无隔离(零回归) */
   enterDataScope?: (scopeId: string) => () => void
   /** 退出数据 scope(委派结束清子 scope 基线条目) */
@@ -258,19 +265,12 @@ export function buildChildTools(
 }
 
 /**
- * 判定工具是否为写能力(单一真相源:按工具定义点 writeCapable 标注)。
+ * 判定工具是否为写能力(统一效果描述 describeToolEffect;旧 writeCapable 标注经兼容折算保留)。
  * 用于子 agent 授权面过滤与 spawn 自授剥离。
- * 保守策略:函数形态标注(条件写)在「无法确定 args」时按可能为写处理(宁误拦不漏放)。
+ * 保守策略:条件写(kind 函数,如 eval_script)在「无法确定 args」时按可能为写处理(宁误拦不漏放)。
  */
 export function isWriteCapableTool(t: StructuredToolInterface | string, args?: unknown): boolean {
-  const tool = typeof t === 'string' ? undefined : t
-  const wc = tool && ('writeCapable' in tool) ? (tool as any).writeCapable : undefined
-  if (typeof wc === 'boolean') return wc
-  if (typeof wc === 'function') {
-    // 条件写:有 args 时判定,无 args 时保守按写(子 agent 装配期无 args → 剥离防漏放)
-    return args !== undefined ? wc(args) : true
-  }
-  return false
+  return isWriteCapableEffect(t, args)
 }
 
 /**
@@ -278,7 +278,8 @@ export function isWriteCapableTool(t: StructuredToolInterface | string, args?: u
  * 原缺陷:filter 对工具名字符串调 isWriteCapableTool(字符串形态恒 false)→ 剥离纯 no-op,
  * 子 agent 经 spawn_agent({tools:['write']}) 拿到主池裸 write(无 path guard)。
  * 未知名保留(主池不存在 → 不在此剥,后续调用自然报「工具不存在」,与框架工具同语义);
- * 条件写工具(eval_script)无 args 时保守按写剥离(宁误拦不漏放)。
+ * 条件写工具(eval_script)无 args 时保守按写剥离(宁误拦不漏放);
+ * vfs 写工具(带效果标注,域 vfs)与数据写工具同等对待(#37:修前只认 writeCapable,自授 vfs_write 漏网)。
  */
 export function stripSelfGrantedWriteTools(names: string[], pool: StructuredToolInterface[]): string[] {
   const byName = new Map(pool.map((t) => [t.name, t]))
@@ -288,42 +289,55 @@ export function stripSelfGrantedWriteTools(names: string[], pool: StructuredTool
   })
 }
 
-/** 提取写工具 args 的所有 jsonPath(jsonPath / patch.jsonPath / patches[].jsonPath / path) */
-export function extractWritePaths(args: any): string[] {
-  const paths: string[] = []
-  if (typeof args.jsonPath === 'string' && args.jsonPath) paths.push(args.jsonPath)
-  if (typeof args.path === 'string' && args.path) paths.push(args.path)
-  if (args.patch && typeof args.patch.jsonPath === 'string') paths.push(args.patch.jsonPath)
-  if (Array.isArray(args.patches)) for (const p of args.patches) { if (p && typeof p.jsonPath === 'string') paths.push(p.jsonPath) }
-  return paths
-}
-
 /** 写路径前缀校验:精确相等 / startsWith(p + '.') / startsWith(p + '[') */
 export function isPathWritable(jsonPath: string, prefixes: string[]): boolean {
   return prefixes.some((p) => jsonPath === p || jsonPath.startsWith(p + '.') || jsonPath.startsWith(p + '['))
 }
 
-/** 包写工具一层 path guard:args 所有 jsonPath 必须在 writablePaths 前缀内;越界 → PATH_OUT_OF_SCOPE;整体 set(无 jsonPath)禁。 */
-export function wrapWithPathGuard(t: StructuredToolInterface, prefixes: string[]): StructuredToolInterface {
+export interface PathGuardOptions {
+  /**
+   * vfs 工作副本路径 → 组件数据路径(设计 D5:子 agent 的 vfs 写范围由数据侧 writablePaths 推出)。
+   * 映射不到组件(未检出/非代码文件)返回 null → 不拦(它不会被 code-asset 提交进任何组件)。
+   */
+  resolveVfsPath?: (vfsPath: string) => string | null
+}
+
+/**
+ * 包写工具一层 path guard:经统一效果描述取 scopes(move 目标与 vfs 工作副本计入,#38);
+ * 越界 → PATH_OUT_OF_SCOPE;整体操作(whole:无 jsonPath / 含作用于根的 patch)禁。
+ */
+export function wrapWithPathGuard(t: StructuredToolInterface, prefixes: string[], guardOpts?: PathGuardOptions): StructuredToolInterface {
   const orig = t.invoke.bind(t)
   // 第二参 config 透传(rv-verify A2 同族):丢弃会让子栈写工具失去 per-call __pgDataScope,
   // 退回 ambient 兜底 —— 并行两子 scope 交错时子写基线可串 scope(A2 主栈同款窗口)
+  const pass = (args: unknown, config?: unknown) =>
+    config !== undefined ? (orig as unknown as (a: unknown, c?: unknown) => unknown)(args, config) : orig(args)
   const guarded = async (args: any, config?: unknown) => {
-    // P1-18(fix-authorization-surface):patches 含无 jsonPath 项 = 作用于根 → 拒绝。
-    // 修原 extractWritePaths 只收集有 path 项 → 混合批量「收集到的合法即整体放行」的越界口子
-    if (Array.isArray(args?.patches) && args.patches.some((p: any) => !p || typeof p.jsonPath !== 'string' || !p.jsonPath)) {
+    const eff = describeToolEffect(t, args)
+    if (eff.kind !== 'write') return pass(args, config)  // 非写工具不进 path guard(防御)
+    if (eff.domain === 'vfs') {
+      // D5:vfs 写工具 —— 文件路径经映射成组件路径后按 writablePaths 判
+      for (const p of eff.scopes) {
+        const mapped = guardOpts?.resolveVfsPath?.(p)
+        if (mapped && !isPathWritable(mapped, prefixes)) {
+          return `PATH_OUT_OF_SCOPE:子 agent 写 vfs 工作副本 "${p}"(对应组件 ${mapped})越界(仅可写 ${prefixes.join(', ')})。`
+        }
+      }
+      return pass(args, config)
+    }
+    const hasRootPatch = Array.isArray(args?.patches) && args.patches.some((p: any) => !p || typeof p.jsonPath !== 'string' || !p.jsonPath)
+    if (hasRootPatch) {
       return `PATH_OUT_OF_SCOPE:patches 含无 jsonPath 项(作用于根),子 agent 仅可写 ${prefixes.join(', ')} 范围内子路径。请为每个 patch 指定 jsonPath。`
     }
-    const paths = extractWritePaths(args)
-    if (!paths.length) {
+    if (eff.whole || eff.scopes.length === 0) {
       return `PATH_OUT_OF_SCOPE:子 agent 仅可增量 patch(writablePaths: ${prefixes.join(', ')}),不能整体替换(无 jsonPath)。用 write({patch:{jsonPath,...}}) 增量改。`
     }
-    for (const p of paths) {
+    for (const p of eff.scopes) {
       if (!isPathWritable(p, prefixes)) {
         return `PATH_OUT_OF_SCOPE:子 agent 写 "${p}" 越界(仅可写 ${prefixes.join(', ')})。`
       }
     }
-    return config !== undefined ? (orig as unknown as (a: unknown, c?: unknown) => unknown)(args, config) : orig(args)
+    return pass(args, config)
   }
   return new Proxy(t, {
     get(target, prop, receiver) {
@@ -376,6 +390,33 @@ export function decorateSubagentResult(result: string, state: unknown): string {
  * 过程隔离:独立 state/messages;signal 继承(主停则子停);
  * 工具调用进度经 forward 转发到主 UI(不进入主 LLM 上下文)。
  */
+/** D5:构造 vfs 工作副本路径 → 组件数据路径的映射(经 __pgId 扫 bind 的 code-asset 数组) */
+function buildVfsGuardOptions(opts: SubagentOptions): PathGuardOptions | undefined {
+  const maps = opts.getCodeAssetMap?.() ?? []
+  if (!maps.length || !opts.getBind) return undefined
+  return {
+    resolveVfsPath: (vfsPath: string): string | null => {
+      const bind = opts.getBind!()
+      for (const m of maps) {
+        if (!vfsPath.startsWith(m.codeVfsPrefix)) continue
+        const rest = vfsPath.slice(m.codeVfsPrefix.length)
+        const dot = rest.lastIndexOf('.')
+        const pgId = dot > 0 ? rest.slice(0, dot) : null
+        if (!pgId) continue
+        for (const wp of m.writablePaths) {
+          const arr = getByPath(bind, wp)
+          if (!Array.isArray(arr)) continue
+          for (let i = 0; i < arr.length; i++) {
+            const el = arr[i] as Record<string, unknown> | null
+            if (el && typeof el === 'object' && el.__pgId === pgId) return `${wp}.${i}`
+          }
+        }
+      }
+      return null
+    },
+  }
+}
+
 async function runSubagent(
   task: { prompt: string; role?: string; model?: string },
   opts: SubagentOptions,
@@ -399,7 +440,7 @@ async function runSubagent(
     childTools = childTools.filter((t) => !isWriteCapableTool(t)) // A2 移除写工具(按标注单一真相源,防重复)
     const guardedWrites = getAllTools()
       .filter((t) => isWriteCapableTool(t) && !isReservedFrameworkTool(t.name))
-      .map((t) => wrapWithPathGuard(t, opts.writablePaths!))
+      .map((t) => wrapWithPathGuard(t, opts.writablePaths!, buildVfsGuardOptions(opts)))
     childTools = [...childTools, ...guardedWrites]
   }
   // per-scope 乐观锁基线(P1-13):dataOps 工具(带 __dataOpsScoped marker,含 path guard Proxy 透传)包一层 scope proxy ——
@@ -681,7 +722,7 @@ export function createSubagentMiddleware(opts: SubagentOptions): Middleware {
         },
         call.signal,
       )
-      return results
+      const body = results
         .map((r, i) =>
           r === undefined
             ? `【子任务 ${i + 1}】(未完成:已中止/未启动)`
@@ -690,6 +731,18 @@ export function createSubagentMiddleware(opts: SubagentOptions): Middleware {
               : `【子任务 ${i + 1}】✗ 失败:${r.error}`,
         )
         .join('\n\n')
+      // structure-tool-outcomes:全部子任务失败 → 结构化 ERROR 回执(修前是无前缀的普通文本:零工具门禁按
+      // 「委派 = 等效写」计,两个子任务全失败后零成功写却声称完成也不回灌)。现在 outcome.ok=false →
+      // createAgent 计入 rejectedDelegations → 不再算等效写。部分成功(或已中止未跑完)保持原聚合文本。
+      const allFailed = results.length > 0 && results.every((r) => r !== undefined && !r.ok)
+      if (allFailed) {
+        return toolError({
+          code: 'SPAWN_ALL_FAILED',
+          message: `全部 ${results.length} 个子任务失败:\n${body}`,
+          hint: '不要原样重派同一批任务(大概率仍失败);按各条错误原因收窄任务 / 换方式 / 改为自己做,或向用户如实说明困难',
+        })
+      }
+      return body
     },
     {
       name: 'spawn_agents',
@@ -795,6 +848,8 @@ export interface SubagentsMiddlewareOptions {
   guardMiddleware?: Middleware[]
   /** 主 vfs files getter(fix-authorization-surface P1-15 子 offload 桥接)。configToSubOpts 透传 */
   getVfsFiles?: () => Record<string, VfsFile>
+  /** code-asset 工作副本映射(D5 vfs 写范围;configToSubOpts 透传) */
+  getCodeAssetMap?: () => Array<{ writablePaths: string[]; codeVfsPrefix: string }>
   /** 进入数据 scope(fix-main-sub-isolation P1-13)。configToSubOpts 透传 */
   enterDataScope?: (scopeId: string) => () => void
   /** 退出数据 scope(P1-13)。configToSubOpts 透传 */
@@ -846,6 +901,12 @@ function configToSubOpts(config: SubagentConfig, main: SubagentsMiddlewareOption
     // fix-authorization-surface:透传把关中间件(P1-16)+ vfs 桥接(P1-15)
     ...(main.guardMiddleware?.length ? { guardMiddleware: main.guardMiddleware } : {}),
     ...(main.getVfsFiles ? { getVfsFiles: main.getVfsFiles } : {}),
+    ...(main.getBind ? { getBind: main.getBind } : {}),
+    ...(config._codeAsset
+      ? { getCodeAssetMap: () => [{ writablePaths: config._codeAsset!.writablePaths, codeVfsPrefix: config._codeAsset!.codeVfsPrefix }] }
+      : main.getCodeAssetMap
+        ? { getCodeAssetMap: main.getCodeAssetMap }
+        : {}),
     // fix-main-sub-isolation:per-scope 基线(P1-13)+ 子 usage 回传(P1-17a)+ 子执行超时(P1-17b)
     ...(main.enterDataScope ? { enterDataScope: main.enterDataScope } : {}),
     ...(main.exitDataScope ? { exitDataScope: main.exitDataScope } : {}),
@@ -954,7 +1015,7 @@ export function createSubagentsMiddleware(
                 if (!acq.ok) {
                   logLock('conflict', { heldBy: acq.heldBy })
                   // toolError 化(B1,2026-09-09 六路审计 P1):修前裸串无 ERROR: 前缀且 status='done',
-                  // createAgent 的 rejectedDelegations 计数(startsWith('ERROR:'))恒不命中 → 4.9.1「被拒委派
+                  // createAgent 的 rejectedDelegations 计数(现读 outcome.ok)恒不命中 → 4.9.1「被拒委派
                   // 不算等效写」对真实锁路径失明,被拒后谎报完成照旧溜过零工具门禁(stub 桩自带前缀所以测试全绿)
                   return toolError({
                     code: 'COMPONENT_BUSY',

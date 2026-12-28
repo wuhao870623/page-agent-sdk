@@ -13,6 +13,7 @@ import type { Middleware } from '../harness/middleware'
 import type { VfsFile } from '../harness/state'
 import { toolError } from '../tools/toolError'
 import { getByPath, applyPatchToClone, deepClone } from '../tools/jsonUtils'
+import { annotateToolEffect, BUILTIN_TOOL_EFFECTS } from '../harness/toolEffect'
 
 /** 持久化钩子(可选):由 createChatSdk 注入,工具层无感 */
 export interface VfsPersist {
@@ -568,7 +569,11 @@ export function createVfsTools(store: VfsStore): StructuredToolInterface[] {
     },
   )
 
-  return [vfsRead, vfsWrite, vfsEdit, vfsLs, vfsGlob, vfsGrep, vfsJsonRead, vfsJsonPatch, vfsRm]
+  // 效果标注(enforce-write-authorization):vfs 读写工具在定义处声明(域 vfs;写工具补写标注后,
+  // spawn 自授剥离与 writablePaths 守卫才认得出它们)
+  const all = [vfsRead, vfsWrite, vfsEdit, vfsLs, vfsGlob, vfsGrep, vfsJsonRead, vfsJsonPatch, vfsRm]
+  for (const t of all) { const eff = BUILTIN_TOOL_EFFECTS[t.name]; if (eff) annotateToolEffect(t, eff) }
+  return all
 }
 
 /** vfs 中间件:beforeAgent 把 store.files 注入 state(共享引用,工具改即 state 改) */

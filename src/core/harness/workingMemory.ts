@@ -14,7 +14,7 @@
  * 与 preserveLastToolResults 互补:preserve 保工具结果摘要(防字段描述丢),workingMemory 保 path/hash 结构化(防定位丢)。
  */
 import type { Middleware, ToolCallContext, ToolExecResult } from './middleware'
-import { extractWritePaths } from './subagent'
+import { extractEffectScopes } from './toolEffect'
 
 const MAX_ENTRIES = 10
 /** read/query/search 之外的工具不捕获(只 pin 定位类) */
@@ -22,7 +22,7 @@ const CAPTURE_TOOLS = new Set(['read', 'query_data', 'search_data'])
 /** 结果含「新 hash=」的写工具家族(stale-read-invalidation 联动:写成功刷新 lastHashes) */
 const WRITE_HASH_TOOLS = new Set(['write', 'draft_commit'])
 
-/** lastHashes 键归一(read 侧 args.jsonPath 与写侧 extractWritePaths 输出统一:剥 '$.'/'$' 前缀,防同路径两键并存) */
+/** lastHashes 键归一(read 侧 args.jsonPath 与写侧 extractEffectScopes 输出统一:剥 '$.'/'$' 前缀,防同路径两键并存) */
 function normalizeWmKey(p: string): string {
   let s = String(p)
   if (s.startsWith('$.') ) s = s.slice(2)
@@ -103,13 +103,13 @@ export function createWorkingMemoryMiddleware(): Middleware & {
         const content = typeof result.content === 'string' ? result.content : ''
         const hashMatch = content.match(/新 hash=([0-9a-z]{6,})/i)
         if (hashMatch) {
-          const paths = extractWritePaths(ctx.args).map(normalizeWmKey)
+          const paths = extractEffectScopes(ctx.args).scopes.map(normalizeWmKey)
           if (paths.length) paths.forEach((p) => captureHash(p, hashMatch[1]))
           else captureHash('(root)', hashMatch[1])
         } else if (content.startsWith('已删除')) {
           // 删除族成功(已删除主数据 @ path,无新 hash):清对应 path 及其后代的 lastHashes ——
           // 路径已不存在,留着旧 hash 就是 C5 要消的反向指令(code review P2:删除族无新值可刷)
-          for (const p of extractWritePaths(ctx.args).map(normalizeWmKey)) {
+          for (const p of extractEffectScopes(ctx.args).scopes.map(normalizeWmKey)) {
             for (const k of Object.keys(lastHashes)) {
               if (k === p || k.startsWith(p + '.')) delete lastHashes[k]
             }

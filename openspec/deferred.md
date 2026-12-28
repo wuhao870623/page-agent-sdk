@@ -774,7 +774,7 @@ A3 曾写「116 个模块」,实测 sec-*.ts = **115**(runner import 同数)—�
 |---|---|---|---|
 | `single-write-commit-pipeline`(写路径提交单点) | ⏸ 排在两批修复之后 | dataOps 有 9 个 commit 位,每条写路径要记 6 项横切义务(取锁 / hash / `internalAfterWrite` / 基线 / `effectiveWritePaths` / 失效),4.9.1 与 4.11.2 两次「补齐」仍漏;eval 整体替换手抄了提交逻辑(#16) | `fix-silent-data-loss` 与 `fix-common-path-failures` 合入后(同动 `dataOps.ts`),顺带修 #15 #16 #17 |
 | `runtime-reconfig-consistency`(重配置后派生状态重算) | ⏸ | `setTools` 会清掉 proposals 通道的两个工具,提示词与裁决通道仍在教它(#57);`subagent.enabled:false` 关不掉预声明与自动装配的子 agent(#56);引用计数与 `unmount` 非幂等(#55) | 可随时(S–M、无前置);动到 `createChatSdk.ts` 的重配置入口时 |
-| `subagent-stack-isolation`(子栈挂载物按委派实例化) | 🟡 落地中(todos 实例按委派实例化:2026-12-24 曾记为已修,评审核实**未落地**,改由 `fix-silent-data-loss-followups` 4.1 补做 —— 中间件数组接受工厂条目;hostWatcher 链 #22 与 signal 监听器残留仍开放) | 同左 | 下次动 `htmlSubagent.ts` / `hostWatcher.ts` 时 |
+| `subagent-stack-isolation`(子栈挂载物按委派实例化) | 🟡 部分落地(todos 实例按委派实例化:**✅ 已随 4.30.0 落地**〔`fix-silent-data-loss-followups` 4.1,中间件数组接受工厂条目〕;hostWatcher 链 #22 与 signal 监听器残留仍开放 ⏸) | 同左 | 下次动 `hostWatcher.ts` / 流收口清理时 |
 | `assemble-by-feature`(`createChatSdk.ts` 按特性装配) | ⏸ 不按行数拆 | `buildCore` 约 2100 行单函数;4.14.0 拆分后回涨约 530 行 —— 问题在「新特性默认内联」的扩展方式,不在行数 | 动到某块时迁某块(dom-edit、skill 持久化先);此后新特性一律外迁 |
 | `align-engineering-truth-sources`(CI / 主 spec / 测试类型) | ⏸ | CI 只构建两个产物却要跑全套门禁、只在 master 触发、步骤名还是远古计数;legacy 主 spec 65 条 requirement、0 个 scenario,还规定着已移除的工具;`__tests__` 约 113 处松动类型 | 先定 CI 的消费者是谁;主 spec 改为标「历史」并触碰哪条迁哪条 |
 | `design-skill-lazy-load` | ⏸ | 只对 ESM / UMD / headless 有收益(约 128K);IIFE 与 legacy 是单文件契约;4.7.0 已拍板全量内置 | headless 体积阈值余量吃紧时(现约 9%) |
@@ -796,9 +796,9 @@ A3 曾写「116 个模块」,实测 sec-*.ts = **115**(runner import 同数)—�
 
 | 编号 | 问题 | 建议归属 |
 |---|---|---|
-| #19 | 零工具门禁按工具名计等效写(dryRun、失败写都算);引用块前置致带引用恒非祈使 | `structure-tool-outcomes` 顺风(改读 `outcome`;引用块窗口在 `actionGate` 调) |
-| #24 | actions 返回值序列化失败被报成「执行失败」,模型重跑致双执行 | `structure-tool-outcomes` 顺风 |
-| #48 | 焦点调序后 `remove_focus` 按提示词所示路径移除恒失败 | `enforce-write-authorization` 顺风(同动 `focus.ts`) |
+| #19 | 零工具门禁按工具名计等效写(dryRun、失败写都算);引用块前置致带引用恒非祈使 | ⏳ 仍开放:`structure-tool-outcomes` 已落地但未顺手做(零工具门禁 `isZeroEffectiveWrite` 仍按工具名计);改读 `outcome` 前置已就绪,可并入「小修批」或下次动 `actionGate.ts` 时 |
+| #24 | actions 返回值序列化失败被报成「执行失败」,模型重跑致双执行 | ⏳ 仍开放:`structure-tool-outcomes` 已落地但未顺手做(`sdk/actions.ts` 仍在同一 try 里 `JSON.stringify`);可与 #19 并入「小修批」 |
+| #48 | 焦点调序后 `remove_focus` 按提示词所示路径移除恒失败 | ⏳ 仍开放:`enforce-write-authorization` 已落地但未顺手做(此次未动 `remove_focus` 匹配);同动 `focus.ts` 时可一并修 |
 | #50 | verify 否决后恰逢轮次耗尽,返回被否决的旧答案 | `fix-common-path-failures` 顺风(`createAgent.ts` 收口) |
 | #55 | 引用计数只在构造时加一、`unmount` 非幂等 | `runtime-reconfig-consistency` |
 | #18 #20 #21 #22 #25 #26 | readSkillDoc 正文无超时;第 0 轮叙述门禁对示例问答误伤;`approval.timeoutMs: Infinity` 立即自动拒;hostWatcher 链被后装实例跳过;裁决段被无条件清空;字符串替换展开 `$&` 等(`vfs_edit` 与提案 replace) | 各是一处条件,合成一个「小修批」 |
@@ -847,4 +847,20 @@ A3 曾写「116 个模块」,实测 sec-*.ts = **115**(runner import 同数)—�
 - **验证回灌与门禁自身回灌仍会被当成「用户最新指令」**:⏸ 暂缓。本次只给 SDK 的四处**格式自纠**回灌(非法参数 / DSML 文本 / 截断 / 思考耗尽)打了 `__pgSdkFeedback` 标记,`gateChain` 定位用户指令时跳过;`beforeReturn` 的「⚠️ 验证未通过,请修正」与 gateChain 自己的回灌消息没有标记 —— 读码推断:问句场景里 verify 否决后模型纯文本作答,零工具门禁可能同样误触发(未写探针实证)。门禁自身回灌的预算与连环防护是既有行为,改动面比格式回灌大,需连同既有门禁用例一起评估。重启触发条件:下一次动 `gateChain.ts` 或 verify 回灌;动手前先用探针确认是否真的误触发。
 - **乱码工具调用重试耗尽时对话框显示原始 DSML 文本**:⏸ 暂缓。`GARBLED_TOOL_CALL_EXHAUSTED` 收口时 `done` 里的净化文案不进 UI(占位已有内容,useChat 新加的 `done` 兜底不接管),用户看到的是乱码。重启触发条件:下一次动 garbled 收口或 useChat 的 `done` 分支(与上一条同批)。
 - **新用例里的弱断言**:⏸。评审 B 核出 8 条「修前也通过」的断言(文案写修复效果但与修复无关,如混合形态下模型第二轮固定回复),核心断言均为真红,修复有效性不受影响;已收紧其中 4 条(1.4 轮次角色序列、4.1 索引对齐拿到自己的图、1.1 调用次数恰为 3、门禁零触发)。重启触发条件:下次改这些用例时顺手。
+
+## 2026-12-27(4.30.0 / 4.30.1 发布过程中发现、此前未登记的项)
+
+> 输入 = 2026-12-25 随 4.30.0 重录真 LLM 回归基线、2026-12-27 发布 4.30.1 时的观察。每项格式:结论 / 核心理由 / 重启触发条件。
+
+### 真 LLM 回归套件(`tests/runtime/`)
+
+- **统一入口:单个套件抛异常会拖垮后面的套件**:⏸ 暂缓。`rag` 套件切到 C 模式时,`.env` 没配 `VITE_RAG_MCP_URL` → 按钮禁用 → `switchMode` 点击超时抛错,统一入口的循环没有隔离,后面的 D 模式与 `parallel` / `docs-qa` / `proposals` 全不跑(全量 `npm run test:real` 在 rag 处中断,退出码 1)。应做:入口循环按套件 try/catch + 留痕;C 模式未配置时场景标 skip 而不是硬点。重启触发条件:下一次动 `tests/runtime/real-llm.mjs`,或本机配了 `VITE_RAG_MCP_URL` 之后。
+- **rag 的 C / D 两个场景的基线仍是 2026-09-29 的值**:⏸。4.30.0 重录时本机没配 MCP 地址,只重录了 A / B;这两个场景的代码(MCP 连接、RAG 子 agent)在 4.30 两版里没动,对回归判断无影响。重启触发条件:有 `VITE_RAG_MCP_URL` 的环境里单跑 `rag` 后按场景合并进基线。
+- **两条模型行为类断言的口径已跟不上当前模型**:⏸。`uispec` S9「不存在的组件」:模型查证后改走 `request_human_confirmation` 如实说明,套件对该场景不自动应答 → 最终回复为空 → 断言失败(复跑仍失败;4.29.2 → 4.30.0 对照过主 agent 的提示词 / 工具描述 / 相关回执未变,属模型侧行为变化);`docs-qa` S6「根据你的经验」:回复有明确观点和学习路线,但不含「我认为 / 我建议」这类第一人称措辞 → `first_person_stance` 失败(复跑仍失败)。应做:断言口径改为判定「如实告知 / 给出先验观点」的实质,而不是措辞形态。重启触发条件:下一次动这两个套件,或再出现同类失败需要定性时。
+- **基线写入是套件级合并**:`--baseline-update` 用本次报告整段替换套件,单跑部分场景会把其余场景的基线抹掉;`loadReport(OUT, only)` 也会把报告过滤成 only 的场景。4.30.0 重录时是用 `local/write-baseline-4.30.mjs` 做场景级合并绕过的。重启触发条件:与第一条同批。
+
+### 回执与发布
+
+- **`write` 追加元素被拒时,错误里的路径用的是批内序号**:⏸。`append` 的新元素含 schema 未声明的字段时,`SCHEMA_STRIP` 的路径形如 `components.0.props.subtitle` —— `0` 是本批新增元素的序号,不是追加后的实际下标(模型要追加的是第 26 个元素)。4.30.0 真 LLM 回归 `uispec` S5 实测出现一次:模型没被误导(提示里写明了是哪个字段),但路径不实。位置 `tools/dataOps.ts` 的 append 分支(`findStrippedKeys(undefined, elems[ei], parsed, jp ? `${jp}.${ei}` : String(ei)`)。重启触发条件:下一次动 `dataOps` 的 append 校验 / 回执(与 `appendLanded` 同族)。
+- **`npm publish` 时 package.json 被自动规范化**:⏸( cosmetic)。`repository.url` 写的是 `https://github.com/…`,npm 发布时规范成 `git+https://github.com/…` 并给一条 warn(4.30.0、4.30.1 都有,无实质影响)。修法:`npm pkg fix` 或手改 `repository.url`。重启触发条件:下次动 `package.json`。
 

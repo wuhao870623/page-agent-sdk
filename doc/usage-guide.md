@@ -56,7 +56,7 @@ npm install page-agent-sdk zod @langchain/openai @langchain/core
 | CDN · IIFE | `<script src="https://unpkg.com/page-agent-sdk"></script>` → `ChatSdk.createChatSdk({...})` | 零配置,单文件 |
 | 无 UI 子路径 | `import { createChatSdk } from 'page-agent-sdk/headless'` | 自建界面或 Node 运行,体积最小 |
 
-**headless 子路径**是独立打包的精简产物(`dist/page-agent-sdk.headless.js`,ESM ~820KB / gzip ~280KB,主包 ESM ~1.3MB):去掉 markdown 渲染、代码高亮、对话框等 UI 依赖。`createChatSdk` 签名与主包完全一致,只换 `import` 来源,配 `ui: false` 使用。
+**headless 子路径**是独立打包的精简产物(`dist/page-agent-sdk.headless.js`,ESM ~830KB / gzip ~280KB,主包 ESM ~1.3MB):去掉 markdown 渲染、代码高亮、对话框等 UI 依赖。`createChatSdk` 签名与主包完全一致,只换 `import` 来源,配 `ui: false` 使用。
 
 **legacy 子路径**(webpack ≤ 4 / vue-cli 2-3 的老工程):es2017 全量打包产物(`dist/page-agent-sdk.legacy.js`,~3.3MB,`await import()` 懒加载不进首屏),写法是 `const { createChatSdk } = await import('page-agent-sdk/legacy')`。
 
@@ -186,7 +186,11 @@ data: {
 }
 ```
 
-**路径权限**(进阶)—— `permissions: [{ operations: ['read', 'write'], scopes: ['secret'], mode: 'deny' }]` 按路径放行或拒绝读写。
+**路径权限**(进阶)—— `permissions: [{ operations: ['read', 'write'], scopes: ['secrets.*'], mode: 'deny' }]`(单星单段、双星跨段,先匹配先生效)。规则按**实际触达的路径**生效:
+
+- **写**:整体 `write({value})` 与 `merge` 会枚举实际写入的键路径(含祖先),任一命中 deny 即拒;`restore_data({ path })` 按该路径判;存在写 deny 规则时,整体回退 `restore_data({})` 与无法枚举的整体写会被拒(错误里有整改提示);`resource_update` 同受约束。
+- **读**:显式读取被 deny 的路径会被拒;整体读里被 deny 的子树显示为 `⟦denied:路径⟧`;检索 / 历史 / 差异 / 查询不返回其下的值。
+- **子 agent**(预声明与 `spawn_agent`)的读写同样受同一套规则约束。
 
 ### 3.5 聚焦:让 AI 只看一部分
 
@@ -462,7 +466,7 @@ subagents: [createRagSubagent({
 - `maxParallelTools: 2`(或更大)允许同一轮并行执行多个工具调用,多个子 agent 可同时跑。
 - `subagent: { enabled: false }` 关闭;`maxDepth`(默认 1)限制子 agent 能否再派子 agent;`timeoutMs` 限制单次委派的总时长。
 
-子 agent 默认不能修改主数据(写工具会被剥离),要写必须给 `writablePaths`。
+子 agent 默认不能修改主数据(写工具会被剥离),要写必须给 `writablePaths`;给了之后,数据写、`move` 的目标路径与 vfs 工作副本写都只允许落在这些路径前缀内。
 
 ---
 

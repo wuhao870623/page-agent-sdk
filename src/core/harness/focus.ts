@@ -27,37 +27,7 @@ import type { ZodType } from 'zod'
 import { getSchemaAtPath } from '../tools/schemaUtils'
 import { getByPath } from '../tools/jsonUtils'
 import { extractSchemaHint } from '../presets'
-
-/**
- * 写工具集合(聚焦时其 jsonPath 必须在任一 focus 子树内;读工具不限制,用户仍需看全量上下文)。
- * fix-authorization-surface(P1-21/22):
- *  - 增 draft_commit(整体写 bind,同 write(set) 语义);增 eval_script(transform 模式,wrapToolCall 内单独判 mode)
- *  - 移除 vfs_write/vfs_edit:vfs path 是工作区文件路径(如 html/x.vue)非数据 jsonPath,
- *    与焦点前缀比较恒不匹配 → 聚焦下误拦合法 vfs 写(html 子 agent 代码文件);vfs 工作区不属焦点数据范围
- */
-const WRITE_TOOLS = new Set([
-  'write',
-  'draft_commit',
-])
-
-/**
- * 提取一次工具调用涉及的所有 jsonPath scope(点号路径)。
- * 兼容 write 高层工具的嵌套:jsonPath 可能在 `patch.jsonPath` / `patches[].jsonPath`(批量逐条独立判断)。
- * 整体操作(write({value}) / draft_commit 无 jsonPath)返回空数组 → 由 wrapToolCall 按「整体写 = 越界」拒绝(P1-22)。
- */
-function extractScopes(args: unknown): string[] {
-  const a = (args ?? {}) as Record<string, any>
-  const scopes = new Set<string>()
-  if (typeof a.jsonPath === 'string' && a.jsonPath) scopes.add(a.jsonPath)
-  if (typeof a.path === 'string' && a.path) scopes.add(a.path)
-  if (a.patch && typeof a.patch.jsonPath === 'string' && a.patch.jsonPath) scopes.add(a.patch.jsonPath)
-  if (Array.isArray(a.patches)) {
-    for (const p of a.patches) {
-      if (p && typeof p.jsonPath === 'string' && p.jsonPath) scopes.add(p.jsonPath)
-    }
-  }
-  return [...scopes]
-}
+import { describeToolEffect } from './toolEffect'
 
 /** scope 是否在 focusPath 子树内(=== 焦点本身,或以 `focusPath.` 为前缀的子路径) */
 function isUnderFocus(scope: string, focusPath: string): boolean {
@@ -317,23 +287,14 @@ export function createFocusMiddleware(opts: FocusMiddlewareOptions): Middleware 
           content: `PATH_DENIED · 聚焦越界:当前聚焦 [${labels}],不可操作「${scope}」。${denyHint(example)}`,
           status: 'error' as const,
         })
-        // P1-21(fix-authorization-surface):eval_script transform 可改写任意路径/整体数据(原不在 WRITE_TOOLS → 绕过)。
-        // query 模式只读放行;transform 无 jsonPath = 整体/patches 增量(必无 jsonPath)= 越界
-        if (ctx.name === 'eval_script') {
-          if ((ctx.args as Record<string, any> | undefined)?.mode !== 'transform') return next(ctx)
-          const scopes = extractScopes(ctx.args)
-          if (!scopes.length) return deny('(整体数据)')
-          for (const scope of scopes) {
-            if (!foci.some((f) => isUnderFocus(scope, f.path)) && !isTailAppend(scope, opts.getBind?.())) return deny(scope)
-          }
-          return next(ctx)
-        }
-        if (WRITE_TOOLS.has(ctx.name)) {
-          const scopes = extractScopes(ctx.args)
-          // P1-22(fix-authorization-surface):无 jsonPath 整体写(write({value})/draft_commit/edit 无 path merge-append)
-          // 原「空 scopes 放行」与 strict 承诺冲突 —— 整体写无法校验子树归属 = 越界
-          if (!scopes.length) return deny('(整体数据)')
-          for (const scope of scopes) {
+        // 所有写通道受焦点约束(#47,enforce-write-authorization):经统一效果描述取 kind/scopes ——
+        // 覆盖 write / draft_commit / restore_data / resource_update / resource_delete / eval_script transform;
+        // 数据域与资源域(路径是数据 jsonPath / 受保护字段路径);vfs 工作副本由 codeAsset 的 focus 白名单管,
+        // dom 不属焦点数据范围。整体操作(whole:无 jsonPath / 整体回退 / 整体 set)= 越界。
+        const eff = describeToolEffect(ctx.tool ?? ctx.name, ctx.args)
+        if (eff.kind === 'write' && (eff.domain === 'data' || eff.domain === 'resource')) {
+          if (eff.whole || !eff.scopes.length) return deny('(整体数据)')
+          for (const scope of eff.scopes) {
             if (!foci.some((f) => isUnderFocus(scope, f.path)) && !isTailAppend(scope, opts.getBind?.())) return deny(scope)
           }
         }

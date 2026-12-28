@@ -6,7 +6,7 @@
 
 [![npm](https://img.shields.io/npm/v/page-agent-sdk.svg)](https://www.npmjs.com/package/page-agent-sdk)
 [![license](https://img.shields.io/badge/license-ISC-blue.svg)](https://github.com/wuhao870623/page-agent-sdk/blob/master/LICENSE)
-[![tests](https://img.shields.io/badge/self%20tests-4241%20asserts-brightgreen.svg)](#self-tests)
+[![tests](https://img.shields.io/badge/self%20tests-4424%20asserts-brightgreen.svg)](#self-tests)
 
 ---
 
@@ -236,7 +236,7 @@ Its `references/` folder holds per-topic references (quickstart / API / options 
 | ESM (bundled, peer external) | `dist/page-agent-sdk.js` | `import` via npm or esm.sh — recommended for module hosts | ~1.3 MB |
 | UMD | `dist/page-agent-sdk.umd.cjs` | `require()` in Node/legacy bundlers | ~1.1 MB |
 | IIFE (all-inlined, single file) | `dist/page-agent-sdk.iife.js` | `<script src>` CDN direct include, zero config | ~2.2 MB |
-| **headless ESM** (no UI layer) | `dist/page-agent-sdk.headless.js` | `page-agent-sdk/headless` — pure core for `ui:false` custom UI | **~820 KB** |
+| **headless ESM** (no UI layer) | `dist/page-agent-sdk.headless.js` | `page-agent-sdk/headless` — pure core for `ui:false` custom UI | **~830 KB** |
 | **legacy ESM** (es2017, all-inlined) | `dist/page-agent-sdk.legacy.js` | `page-agent-sdk/legacy` — **webpack ≤4 / vue-cli 2-3 hosts**: `await import('page-agent-sdk/legacy')` lazy chunk, zero transpile/peers | **~3.3 MB** |
 
 Subpath entry points:
@@ -248,7 +248,7 @@ Subpath entry points:
 | `page-agent-sdk/query` | `jpEval` / `searchJson` / sandbox and other pure functions | JSON query and path utilities only |
 | `page-agent-sdk/llm` | `createProxyLlm` | Proxy LLM connection only |
 
-- **Headless (`ui:false`)**: skip the built-in dialog and render `agent.messages` yourself. For the leanest bundle, import from the **headless subpath** — `import { createChatSdk } from 'page-agent-sdk/headless'` (~820 KB ESM vs ~1.3 MB main; drops marked/highlight.js/dompurify/ChatDialog).
+- **Headless (`ui:false`)**: skip the built-in dialog and render `agent.messages` yourself. For the leanest bundle, import from the **headless subpath** — `import { createChatSdk } from 'page-agent-sdk/headless'` (~830 KB ESM vs ~1.3 MB main; drops marked/highlight.js/dompurify/ChatDialog).
 - **Turn off unused capabilities**: `capabilities:{ dataOps:false, fetch:false, planning:false, skills:false, vfs:false, summarization:false, memory:false, subagent:false }` — removes the matching tool schemas and middleware (saves tokens).
 - **CDN via esm.sh**: `import { createChatSdk } from 'https://esm.sh/page-agent-sdk'` — peers are resolved and deduplicated by esm.sh.
 - **Dependencies**: `@langchain/openai`, `@langchain/core` and `zod` are required peers; `@langchain/anthropic` and `@modelcontextprotocol/sdk` are loaded dynamically only when used.
@@ -256,8 +256,8 @@ Subpath entry points:
 ## Self-tests
 
 ```bash
-npm test             # unit/integration self-tests (4241 assertions, no LLM needed)
-npm run test:e2e     # integration e2e (node, built dist; 1436 assertions)
+npm test             # unit/integration self-tests (4424 assertions, no LLM needed)
+npm run test:e2e     # integration e2e (node, built dist; 1439 assertions)
 npm run test:browser # browser e2e (Playwright + mock LLM; 198 tests)
 ```
 

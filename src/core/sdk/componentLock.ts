@@ -13,7 +13,8 @@
  * 纯内存会话级状态,不持久化;全部纯函数可白盒自测。
  */
 import type { Middleware } from '../harness/middleware'
-import { EXCLUDED_WRITE_TOOLS } from '../harness/readInvalidation'
+import { describeToolEffect } from '../harness/toolEffect'
+import { getByPath, maybeParseValue } from '../tools/jsonUtils'
 import type { StructuredToolInterface } from '@langchain/core/tools'
 
 /** 组件锁接口(acquire 多组件原子:任一被占全失败且已取得的释放) */
@@ -169,17 +170,48 @@ export function codeFieldIndexPaths(bind: unknown, specs: Array<{ writablePaths:
 
 // ===== 主 agent 写检查中间件(Q3b:与 focus strict 同一拦截模式)=====
 
-/** 提取写工具 args 的全部 jsonPath(write 高层嵌套:patch.jsonPath / patches[].jsonPath 同 focus extractScopes) */
-function extractWriteScopes(args: unknown): string[] {
-  const a = (args ?? {}) as Record<string, any>
-  const scopes = new Set<string>()
-  if (typeof a.jsonPath === 'string' && a.jsonPath) scopes.add(a.jsonPath)
-  if (typeof a.path === 'string' && a.path) scopes.add(a.path)
-  if (a.patch && typeof a.patch.jsonPath === 'string' && a.patch.jsonPath) scopes.add(a.patch.jsonPath)
-  if (Array.isArray(a.patches)) {
-    for (const p of a.patches) { if (p && typeof p.jsonPath === 'string' && p.jsonPath) scopes.add(p.jsonPath) }
+
+/** scope 是否为「只新建、不改已有元素」的写:append 目标(数组容器)或尾部追加下标(>= 数组长度) */
+function isCreateOnlyScope(scope: string, args: unknown, bind: unknown): boolean {
+  const a = (args ?? {}) as Record<string, unknown>
+  const list = Array.isArray(a.patches) ? a.patches : a.patch ? [a.patch] : []
+  for (const item of list) {
+    const it = item as { op?: unknown; jsonPath?: unknown } | null
+    if (it && it.op === 'append' && (it.jsonPath === scope || !it.jsonPath)) return true
   }
-  return [...scopes]
+  const dot = scope.lastIndexOf('.')
+  if (dot < 0) return false
+  const idxStr = scope.slice(dot + 1)
+  if (!/^\d+$/.test(idxStr)) return false
+  const arr = getByPath(bind, scope.slice(0, dot))
+  return Array.isArray(arr) && Number(idxStr) >= arr.length
+}
+
+/** scope 是否「触及」代码字段:写 code 本身/其子路径,或写包含它的祖先元素(D6) */
+function touchesCodeField(scope: string, codePaths: string[]): boolean {
+  return hitsLockedPath(scope, codePaths) || codePaths.some((cp) => hitsLockedPath(cp, [scope]))
+}
+
+/** 取整体写可枚举的顶层键(含 jsonPath 前缀);不可枚举(restore/draft/eval/原始值)→ null */
+function enumerableWriteKeys(args: unknown): string[] | null {
+  const a = (args ?? {}) as Record<string, unknown>
+  const topKeys = (v: unknown): string[] | null => {
+    let val = v
+    if (typeof val === 'string') { const pr = maybeParseValue(val); if (!pr.parseError) val = pr.parsed }
+    return val && typeof val === 'object' && !Array.isArray(val) ? Object.keys(val as Record<string, unknown>) : null
+  }
+  if (!Array.isArray(a.patches) && !a.patch && a.del !== true && a.value !== undefined) return topKeys(a.value)
+  const list: unknown[] = Array.isArray(a.patches) ? a.patches : a.patch ? [a.patch] : []
+  const out: string[] = []
+  for (const item of list) {
+    const it = item as { op?: unknown; jsonPath?: unknown; value?: unknown } | null
+    if (!it || it.value === undefined || (it.op !== undefined && it.op !== 'merge' && it.op !== 'set')) continue
+    const ks = topKeys(it.value)
+    if (ks === null) return null
+    const base = typeof it.jsonPath === 'string' ? it.jsonPath : ''
+    for (const k of ks) out.push(base ? `${base}.${k}` : k)
+  }
+  return out.length ? out : null
 }
 
 export interface ComponentWriteGuardOptions {
@@ -213,45 +245,31 @@ export function createComponentWriteGuardMiddleware(opts: ComponentWriteGuardOpt
   return {
     name: 'component-write-guard',
     wrapToolCall: async (ctx, next) => {
-      // A3 按标注判定写能力
+      // 写能力与触达路径统一走效果描述(单源;旧 writeCapable 标注经兼容折算;按 domain 分流取代排除名单)
       const tool = opts.tools?.find((t) => t.name === ctx.name)
-      const isWrite = tool && ('writeCapable' in (tool as any)) ? (
-        typeof (tool as any).writeCapable === 'function'
-          ? (tool as any).writeCapable(ctx.args)
-          : (tool as any).writeCapable === true
-      ) : false
-      if (!isWrite) return next(ctx)
-
-      // 写面但「路径非数据 jsonPath」的工具(资源池 resource_update/delete、宿主页面 DOM dom_edit/dom_restore)
-      // 不受组件锁约束 —— 它们不写 data.components 子树,extractWriteScopes 恒空,若继续走下面「整体 set」
-      // 分支会被误判 COMPONENT_LOCKED 拒掉(修前:codeAsset+domEdit 混合场景委派在途时每次 dom_edit 被误拒;
-      // resource_* 同构潜伏)。与 readInvalidation EXCLUDED_WRITE_TOOLS 单源对齐。
-      if (EXCLUDED_WRITE_TOOLS.has(ctx.name)) return next(ctx)
+      const eff = describeToolEffect(tool ?? ctx.name, ctx.args)
+      if (eff.kind !== 'write' || eff.domain !== 'data') return next(ctx)
 
       const args = (ctx.args ?? {}) as Record<string, unknown>
       if (args.dryRun === true) return next(ctx)  // 试运行无写入,不拦
 
-      // A3 restore_data 锁内拒(回退会覆盖被锁组件)
-      if (ctx.name === 'restore_data') {
-        const locked = opts.getLocked()
-        const names = Object.keys(locked)
-        if (names.length) {
-          opts.onReject?.({ paths: ['(快照回退)'], lockedPrefixes: [], owner: names.join(',') })
-          return {
-            content: `COMPONENT_LOCKED · 组件 [${names.join(', ')}] 正在被修改,快照回退会覆盖它们。请等本轮委派完成后再回退,或用增量操作只回退未锁定组件。`,
-            status: 'error' as const,
-          }
-        }
-      }
-
       const locked = opts.getLocked()
       const names = Object.keys(locked)
-      // 主写恒守卫(m4-real-llm):已存在代码组件的 code 字段恒拒(改代码必经委派 → vfs 工作副本 + verify 门禁)。
-      // 独立于在途锁跑(无在途锁也要拦);与锁共用 extractWriteScopes
+      // 主写恒守卫(m4-real-llm + D6):已存在代码组件的 code 字段恒拒(改代码必经委派 → vfs 工作副本 + verify 门禁)。
+      // 按「触及」判定:写 code 本身/子路径/包含它的祖先元素;整体写(whole)一律拒;新建元素(append / 尾部下标)不拦。
       const codePaths = opts.getCodeFieldPaths?.() ?? []
-      const scopes = extractWriteScopes(args)
+      const scopes = eff.scopes
       if (codePaths.length) {
-        const hitCode = scopes.filter((p) => hitsLockedPath(p, codePaths))
+        const bind = opts.getBind()
+        let hitCode: string[]
+        if (eff.whole) {
+          // 整体写:能枚举顶层键时只判被触及的键(write({value:{title:x}}) 不碰 components → 放行);
+          // 不可枚举的整体写(restore_data({}) / draft_commit / 整体 eval transform)→ 一律拒(D6)
+          const keys = enumerableWriteKeys(ctx.args)
+          hitCode = keys === null ? ['(整体数据)'] : keys.filter((k) => touchesCodeField(k, codePaths))
+        } else {
+          hitCode = scopes.filter((sc) => touchesCodeField(sc, codePaths) && !isCreateOnlyScope(sc, ctx.args, bind))
+        }
         if (hitCode.length) {
           opts.onReject?.({ paths: hitCode, lockedPrefixes: codePaths, owner: '(codeField 恒守卫)' })
           return {
@@ -260,18 +278,35 @@ export function createComponentWriteGuardMiddleware(opts: ComponentWriteGuardOpt
           }
         }
       }
+
+      // restore_data 锁内拒(回退会覆盖被锁组件):整体回退有锁即拒;带路径回退按路径判定
+      if (ctx.name === 'restore_data') {
+        if (names.length) {
+          const prefixesForRestore = lockedIndexPaths(opts.getBind(), opts.writablePaths, names)
+          const hitRestore = eff.whole || scopes.some((sc) => prefixesForRestore.length > 0 && hitsLockedPath(sc, prefixesForRestore))
+          if (hitRestore) {
+            opts.onReject?.({ paths: ['(快照回退)'], lockedPrefixes: [], owner: names.join(',') })
+            return {
+              content: `COMPONENT_LOCKED · 组件 [${names.join(', ')}] 正在被修改,快照回退会覆盖它们。请等本轮委派完成后再回退,或用增量操作只回退未锁定组件。`,
+              status: 'error' as const,
+            }
+          }
+        }
+        if (!names.length) return next(ctx)
+      }
+
       if (!names.length) return next(ctx)
       const prefixes = lockedIndexPaths(opts.getBind(), opts.writablePaths, names)
       if (!prefixes.length) return next(ctx)  // 锁的组件已不在 data(如人工删除)→ 名字解析不出前缀,放行(写会自然按 schema 处理)
-      if (!scopes.length) {
-        // 整体 set(merge 语义触碰全部组件)且有在途锁 → 拒
+      if (eff.whole || !scopes.length) {
+        // 整体操作(merge 语义触碰全部组件)且有在途锁 → 拒
         opts.onReject?.({ paths: ['(整体 set)'], lockedPrefixes: prefixes, owner: names.join(',') })
         return {
           content: `COMPONENT_LOCKED · 组件 [${names.join(', ')}] 正在被子 agent 修改,整体写入会触碰它们。请改用增量 patch(write({patch:{jsonPath,...}}))只写未锁定组件,或等委派结束后再整体操作。`,
           status: 'error' as const,
         }
       }
-      const hit = scopes.filter((p) => hitsLockedPath(p, prefixes))
+      const hit = scopes.filter((sc) => hitsLockedPath(sc, prefixes))
       if (hit.length) {
         opts.onReject?.({ paths: hit, lockedPrefixes: prefixes, owner: names.join(',') })
         return {

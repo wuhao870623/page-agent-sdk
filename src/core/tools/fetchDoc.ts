@@ -9,6 +9,7 @@
 import { tool } from '@langchain/core/tools'
 import { z } from 'zod'
 import { CONTENT_TELEMETRY_MARK, reportSuspicion, scanInjectionHints, wrapUntrustedContent, type ContentTelemetryDeps } from './untrustedContent'
+import { toolError } from './toolError'
 
 /** fetch 超时(ms):防止慢响应/挂起的服务阻塞 agent 循环 */
 const FETCH_TIMEOUT_MS = 30000
@@ -23,7 +24,11 @@ export const fetchDocumentTool = tool(
     try {
       const res = await fetch(url, { method: 'GET', signal: controller.signal })
       if (!res.ok) {
-        return `请求失败:HTTP ${res.status} ${res.statusText}(${url})`
+        return toolError({
+          code: 'FETCH_HTTP_ERROR',
+          message: `请求失败:HTTP ${res.status} ${res.statusText}(${url})`,
+          hint: '核对 URL 是否正确、资源是否公开可访问(404=地址不存在,403=无权限);换其他来源,或请用户提供内容,不要原样重试同一地址',
+        })
       }
       const text = await res.text()
       const fmt = as === 'markdown' ? 'markdown' : 'text'
@@ -35,13 +40,21 @@ export const fetchDocumentTool = tool(
     } catch (e) {
       const msg = (e as Error)?.message || String(e)
       if (controller.signal.aborted) {
-        return `获取失败:请求超时(${FETCH_TIMEOUT_MS}ms,${url})。`
+        return toolError({
+          code: 'FETCH_TIMEOUT',
+          message: `获取失败:请求超时(${FETCH_TIMEOUT_MS}ms,${url})。`,
+          hint: '目标响应过慢或不可达;可换其他来源,或请用户提供内容后继续,不要原样重试',
+        })
       }
       // 浏览器跨域/网络错误通常表现为 "Failed to fetch" / "NetworkError"
       if (/Failed to fetch|NetworkError|CORS|blocked/i.test(msg)) {
-        return `获取失败:可能是 CORS 跨域拦截或网络错误(${msg})。浏览器仅能 GET 同源或服务端已配置 CORS 的资源;跨域抓取需后端代理。`
+        return toolError({
+          code: 'FETCH_CORS_OR_NETWORK',
+          message: `获取失败:可能是 CORS 跨域拦截或网络错误(${msg})。浏览器仅能 GET 同源或服务端已配置 CORS 的资源;跨域抓取需后端代理。`,
+          hint: '改用同源地址、让集成方配置 CORS 或后端代理;也可换其他来源或请用户提供内容',
+        })
       }
-      return `获取失败:${msg}`
+      return toolError({ code: 'FETCH_FAILED', message: `获取失败:${msg}`, hint: '看错误详情判断原因;不要原样重试同一请求' })
     } finally {
       clearTimeout(timer)
     }

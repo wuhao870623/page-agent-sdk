@@ -4,6 +4,62 @@
 
 ## [Unreleased]
 
+## [4.31.0] - 2026-12-28
+
+> 定级 **minor**:两个 OpenSpec change 同版发布 —— `structure-tool-outcomes`(工具结果结构化成败 `outcome` + 统一错误入口 + 四处纠偏)与 `enforce-write-authorization`(统一工具效果描述 + 权限写按实际触达面/读侧过滤 + 五条授权纠偏);均为公共类型加法 + 行为收紧,不新增配置项。
+
+> 定级 **minor**(OpenSpec change `structure-tool-outcomes`):对外类型 `ToolExecResult` 新增可选字段 `outcome` 属加法;框架内成败判定迁移到结构字段后修正三处嗅探错判(评审 #46 #49 与 `spawn_agents` 全失败)并统一错误产出入口。不新增配置项。
+
+### Added
+
+- **工具结果携带结构化成败 `outcome`**(`harness/middleware.ts` / `tools/toolError.ts`):`ToolExecResult` 新增可选字段 `outcome: { ok: boolean; code?: string; written?: boolean }`(对外公共面唯一新增;内部助手未对外导出)。执行器收口处与中间件洋葱每层统一补全(`ensureToolOutcome`):工具显式上报优先,缺省按 `status === 'error'` 或回执以 `ERROR:` 开头派生失败并取结构化错误码,`其余派生成功;抛错、看门狗超时、工具不存在分别带码 `TOOL_ERROR` / `TOOL_TIMEOUT` / `TOOL_NOT_FOUND`。`status` 与 `content` 的既有语义不变(ERROR 回执的 `status` 仍是 `done`)。
+
+### Changed
+
+- **框架内成败判定只读 `outcome`,不再对回执文本做前缀/子串/关键词匹配**:`writeGate`(写是否生效)、连续写失败计数(#49)、被拒委派计数、`subtreeGuard`、`data_change` 事件(失败写不发)、`dataOps` 批量查询逐条判定、`delegateNudge`(改为复用 `writeGate` 的同一函数)、`verify` 写后读回验证(删除 13 词关键词正则,经 `ToolMessage.additional_kwargs.__pgOutcome` 读 outcome)。
+- **写工具的 `written` 口径**:dataOps 写返回点显式上报 —— 成功写 `written: true`;dryRun、冲突保留外部修改、no-op 删除(路径不存在)`written: false`;没有上报 `written` 的写工具(如 `defineTool` 集成方工具)按 `ok` 推定。`writeGate` 以 `written` 判定写是否生效。
+- **产出侧错误回执统一入口**:`screenshot.ts` / `domEdit.ts` / `domTool.ts` 的手拼 `ERROR: ` 前缀改走共享助手的裸文案出口 `toolErrorText()` —— 模型看到的文本逐字不变(selftest 冻结 16 条回执)。以下原先返回裸中文串的失败改带机器可读错误码与修正提示(LLM 可见文本变化,是有意的):`fetch_document`(`FETCH_HTTP_ERROR` / `FETCH_TIMEOUT` / `FETCH_CORS_OR_NETWORK` / `FETCH_FAILED`)、`propose_content`(`BASE_HASH_MISMATCH` / `PROPOSAL_OPS_INVALID` / `PROPOSAL_PANEL_ERROR`)、MCP 工具错误(`MCP_TOOL_ERROR`)、`spawn_agents` 全部子任务失败(`SPAWN_ALL_FAILED`;部分成功保持原聚合文本)、`dom_info` 读取失败(`DOM_INFO_FAILED`)。
+
+### Fixed
+
+- **同一路径连续写失败时「已连续写失败」提醒不触发**(评审 #49,`harness/createAgent.ts`):dataOps 的业务失败(校验失败 / 路径拒绝 / 版本冲突)返回 `ERROR:` 字符串且 `status` 仍为 `done`,旧判定只认 `status === 'error'`(仅抛错路径)→ 最常见的失败形态永不计数。现按 `!outcome.ok` 计。
+- **数据字段里含「未写入」时成功写被判为未写**(评审 #46,`harness/writeGate.ts`):旧判定用 `content.includes('未写入')` / `includes('无需删除')` 识别「成功但没写」,业务数据本身含这些字眼即误判(dryRun、冲突保留外部等不算写的判定改由 dataOps 显式上报 `written: false` 承担)。
+- **全部失败的 `spawn_agents` 仍被当作等效写**(评审子 agent 域,`harness/subagent.ts`):全部子任务失败的回执原是无前缀聚合文本,零工具门禁按「委派 = 等效写」放行,两个子任务全失败后零成功写却声称完成也不回灌。现回执改为 `ERROR: {error:"SPAWN_ALL_FAILED",…}` → 计入被拒委派、不计等效写,零工具门禁照常回灌事实清单。
+- **写后读回验证靠 13 个关键词识别「写被合法拒绝」**(`harness/verify.ts`):回执里恰好含「不存在」等词的成功写会被误放行(读回为空也不报),守卫族拒绝文案不含关键词又会误报「未生效」。现读 `outcome`(ToolMessage 的 `additional_kwargs.__pgOutcome`;外部自建消息无 outcome 时按同一派生规则从 `ERROR:` 前缀派生)。
+
+### 测试计数
+
+- selftest 4241 → **4320**(新增 `sec-147` 79 条:派生规则 / 归一点 / 旧新判定等价基线 / 16 条文本冻结快照 / 产出带码 / `written` 口径 / 四处纠偏回归);e2e 1436、browser 198 不变。
+
+> 定级 **minor**(OpenSpec change `enforce-write-authorization`):新增 `harness/toolEffect.ts` 作为「这次工具调用读还是写、触及哪些路径」的单一真相源,守卫迁移后修正五条授权与守卫类缺陷(评审 #2 #37 #38 #47 #54);对外公共类型加法(`ToolCallContext.tool` 可选、`SubagentOptions.getCodeAssetMap` 可选),`restore_data` 新增可选参数 `path`;行为变化均为收紧(见 Changed),不新增配置项。
+
+### Added
+
+- **统一工具效果描述**(`harness/toolEffect.ts`):`describeToolEffect(tool, args)` 返回 `{ kind, scopes, whole, domain }`(domain: data/vfs/resource/dom)。写/读类别与触及路径由工具定义点 `annotateToolEffect(tool, BUILTIN_TOOL_EFFECTS[name])` 声明(条件写如 eval_script 用 kind 函数;读工具也标注);`extractEffectScopes` 是唯一一份路径提取(四种 jsonPath + move 目标 + path);旧 `writeCapable` 保留为集成方兼容入口(内部折算 kind)。框架守卫(permissions / 聚焦 strict / 组件锁写与代码字段守卫 / 子 agent `writablePaths` / `writeGate`)全部改为只读它。
+- **`restore_data` 支持带路径回退**(`restore_data({ path })` 只回退该子树;不传仍为整体回退)。
+
+### Changed
+
+- **授权收紧(过去能通过、现在被拒的形态)**:
+  - permissions 写规则按**实际触达面**判定:整体 `write({value})` 与根 `merge` 枚举实际写入的键路径(含祖先;深度上限 8 / 数量上限 4000,超限保守拒绝并引导增量 patch);整体回退 `restore_data({})` 与不可枚举的整体写(`draft_commit` / 整体 eval transform)在存在任何写 deny 规则时拒绝;`resource_update` / `resource_delete` 纳入写规则。
+  - permissions 读侧过滤:显式读取被 deny 的路径(含祖先被 deny)在中间件层拒绝;整体读里被 deny 的子树显示为 `⟦denied:路径⟧`;检索 / 历史 / 差异 / 查询 / eval query 不返回 deny 路径下的值。未配置读 deny 规则时回执逐字节不变。
+  - 子 agent `spawn_agent` 自授清单中的 vfs 写工具(`vfs_write` / `vfs_edit` / `vfs_json_patch` / `vfs_rm`)与数据写工具同等被剥离;`writablePaths` 同时约束 `move` 的目标路径与 vfs 工作副本(按 `__pgId` 映射成组件路径判定)。
+  - 聚焦 strict 覆盖 `restore_data`(整体回退拒、带路径按路径)与 `resource_update` / `resource_delete`。
+  - 代码字段恒守卫按「触及」判定:整元素 set / del / 带路径 `restore_data` / 整体 eval transform 均以 `CUSTOM_CODE_DELEGATION` 拒;整体 `write({value})` 仅当顶层键触及代码路径时拒(只改 `title` 等不受影响);新建元素(尾部下标 / append)照常放行。
+- **`delegateNudge` / `workingMemory` / `createAgent` 写标注判定**改用效果描述(删掉各自读取 `writeCapable` 与路径提取的重复实现)。
+
+### Fixed
+
+- **permissions 路径级 deny 对多数写和读不生效**(评审 #2):规则只按 args 里的 `jsonPath` 匹配,整体 set / 根 merge 只按根 scope 判(只有 `**` 拦得住),`restore_data` / `history_data` / `search_data` / `diff_data` 不在名单,读侧无任何过滤。
+- **`spawn_agent` 自授的 vfs 写工具不被剥离**(评审 #37):剥离只认 `writeCapable`,vfs 写工具没有标注 → 无写授权的子 agent 可改共享工作副本并被执行下一次委派提交进 `data.code`。
+- **`move` 的目标路径不受 `writablePaths` 约束**(评审 #38):受限写的子 agent 可把任意元素移进授权范围之外的数组。
+- **聚焦 strict 守卫漏 `restore_data` / `resource_update`**(评审 #47):任一焦点生效时整体回退照常落地、资源更新可写焦点外路径。
+- **代码字段恒守卫只匹配 code 路径本身**(评审 #54):整元素 set、del、带路径 `restore_data`、eval transform 均可绕过「改代码必经委派」。
+
+### 测试计数
+
+- selftest 4320 → **4424**(新增 `sec-148` 98 条:效果描述 / 守卫迁移基线 / 五条纠偏 / permissions 写触达面与读侧过滤 / 子 agent 栈约束 / 带路径回退;旧测试适配 `sec-44` / `sec-78` / `sec-128` / `sec-147` / `sec-06`〔新增「整体 set 触及 secret 被拒」用例〕);e2e 1436 → **1439**(authorization-surface 新增 3 条 createChatSdk 装配回归);browser 198 → **198**(不变)。
+
 ## [4.30.1] - 2026-12-27
 
 > 定级 **patch**:全部为缺陷修复(OpenSpec change `fix-common-path-failures`,评审 #5 #6 #7 #8 #9 #10 #11 #41 #42 #43 #44 #45)。新增的只有可观测面(见 Added)—— 加法、不影响既有消费者,按 4.11.2 的先例(门禁 observable 在 patch 版加入)随 patch 发布。

@@ -8,6 +8,7 @@
 import { z } from 'zod'
 import { createDataOps } from '../../tools/dataOps'
 import { createVfs } from '../../backends/vfs'
+import { describeToolEffect, hasToolEffectAnnotation } from '../../harness/toolEffect'
 import type { TestCtx } from './_ctx'
 
 /** 文档枚举的写语义工具(新增写路径工具须同步进此集与 dataOps markWrite,漏标即下方断言红) */
@@ -29,12 +30,12 @@ export async function run(ctx: TestCtx): Promise<void> {
   // ===== A4:标注完整性(单一真相源) =====
   {
     const tools = makeOps({ title: 't', components: [{ name: 'a', code: 'x' }] })
-    const annotated = new Set(tools.filter((t) => 'writeCapable' in (t as any)).map((t) => t.name))
+    const annotated = new Set(tools.filter((t) => hasToolEffectAnnotation(t) && describeToolEffect(t, {}).kind === 'write').map((t) => t.name))
     const present = new Set(tools.map((t) => t.name))
     for (const name of WRITE_TOOL_NAMES) {
       // draft_commit 需 vfsStore、resource_update/delete 需 resources 才装配;装配了就必须带标注
       if (!present.has(name)) continue
-      assert(annotated.has(name), `✓ A4 写工具 ${name} 带 writeCapable 标注(漏标即授权面/锁面判定失效)`)
+      assert(annotated.has(name), `✓ A4 写工具 ${name} 带效果标注 kind=write(漏标即授权面/锁面判定失效)`)
     }
     // vfs+resources 全开的工具面:补齐 draft/resource 写标注断言
     const full = createDataOps({
@@ -43,18 +44,22 @@ export async function run(ctx: TestCtx): Promise<void> {
       description: '测试',
       resources: [{ path: 'secrets.k', mode: 'freeze' }],
     }, { pgIdPaths: ['components'], vfsStore: createVfs() } as any)
-    const fullAnnotated = new Set(full.filter((t) => 'writeCapable' in (t as any)).map((t) => t.name))
+    const fullAnnotated = new Set(full.filter((t) => hasToolEffectAnnotation(t) && describeToolEffect(t, {}).kind === 'write').map((t) => t.name))
     for (const name of ['draft_commit', 'resource_update', 'resource_delete']) {
-      assert(fullAnnotated.has(name), `✓ A4 写工具 ${name}(vfs/resources 装配面)带 writeCapable 标注`)
+      assert(fullAnnotated.has(name), `✓ A4 写工具 ${name}(vfs/resources 装配面)带效果标注 kind=write`)
     }
     // eval_script 条件写:函数形态标注
-    const ev = tools.find((t) => t.name === 'eval_script') as any
-    assert(typeof ev?.writeCapable === 'function', '✓ A4 eval_script 条件写标注(函数形态)')
-    assert(ev.writeCapable({ mode: 'transform' }) === true && ev.writeCapable({ mode: 'query' }) === false && ev.writeCapable({}) === false,
-      '✓ A4 eval_script 标注:transform=true / query 与缺省=false')
+    const ev = tools.find((t) => t.name === 'eval_script')
+    assert(hasToolEffectAnnotation(ev), '✓ A4 eval_script 条件写标注(kind 函数形态)')
+    assert(describeToolEffect(ev, { mode: 'transform' }).kind === 'write' && describeToolEffect(ev, { mode: 'query' }).kind === 'none' && describeToolEffect(ev, {}).kind === 'none',
+      '✓ A4 eval_script 标注:transform=write / query 与缺省=none')
     // 只读工具无标注(不该被误拦)
     for (const ro of ['read', 'query_data', 'search_data', 'history_data', 'schema_data']) {
-      assert(!annotated.has(ro), `✓ A4 只读工具 ${ro} 无写标注(不误拦)`)
+      assert(describeToolEffect(tools.find((t) => t.name === ro), {}).kind !== 'write', `✓ A4 只读工具 ${ro} 非写(不误拦)`)
+    }
+    // D1:读工具也要标注(read/query_data/search_data/history_data 标 read),不再靠 permissions 手工名单
+    for (const ro of ['read', 'query_data', 'search_data', 'history_data', 'diff_data']) {
+      assert(describeToolEffect(tools.find((t) => t.name === ro), {}).kind === 'read', `✓ A4 读工具 ${ro} 标 read`)
     }
   }
 

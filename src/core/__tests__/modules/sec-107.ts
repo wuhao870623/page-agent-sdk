@@ -109,9 +109,10 @@ export async function run(ctx: TestCtx): Promise<void> {
       const bind: any = mk(20)
       const mw: any = createDelegateNudgeMiddleware({ getBind: () => bind })
       mw.beforeAgent(state)
-      const fakeNext = async (_c: unknown): Promise<{ content: string; status: 'done' }> => ({
+      const fakeNext = async (_c: unknown): Promise<{ content: string; status: 'done'; outcome: { ok: boolean; written: boolean } }> => ({
         content: '冲突:字段已被外部修改,已保留外部修改(未写入)。当前值:xxx',
         status: 'done',
+        outcome: { ok: true, written: false },   // dataOps 显式上报:操作没失败但数据零变化
       })
       for (let i = 0; i < DELEGATE_NUDGE_THRESHOLD + 2; i++) {
         const r = await mw.wrapToolCall(
@@ -120,7 +121,7 @@ export async function run(ctx: TestCtx): Promise<void> {
         )
         assert(!/委派提示/.test(r.content), `✓ keep_external(未写入)第 ${i + 1} 次不计量、不触发 nudge`)
       }
-      const noopNext = async (_c: unknown): Promise<{ content: string; status: 'done' }> => ({ content: '无需删除:路径不存在', status: 'done' })
+      const noopNext = async (_c: unknown): Promise<{ content: string; status: 'done'; outcome: { ok: boolean; written: boolean } }> => ({ content: '无需删除:路径不存在', status: 'done', outcome: { ok: true, written: false } })
       const rNoop = await mw.wrapToolCall(
         { id: 'x', name: 'write', args: { patch: { jsonPath: 'components.0', del: true } }, state, callConfig: undefined },
         noopNext,

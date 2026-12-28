@@ -19,6 +19,7 @@ import type { HarnessState } from './state'
 import type { SubagentLlmConfig } from './subagent'
 import { createAgent } from './createAgent'
 import { expandWriteOps, type WriteOpPair } from './readInvalidation'
+import { deriveToolOutcome } from '../tools/toolError'
 
 /** verify check 上下文:与 beforeReturn 底层一致(BaseMessage[],含 system 头 + agent 最新回复 + 历史 tool_result) */
 export interface VerifyCheckContext {
@@ -93,12 +94,6 @@ export function createVerifyMiddleware(opts: VerifyMiddlewareOptions): Middlewar
 /** 写数据的工具名(write 唯一入口;set_data/edit_data/delete_data 已随 legacy-crud-dedup 移除) */
 const WRITE_DATA_TOOLS = new Set(['write'])
 
-/** dataOps 写工具的拒绝文案(校验失败/范围拒绝/不存在等);ToolMessage content 命中则视为合法拒绝,读回无值是预期。
- * 含守卫族拒绝码(NEED_NARROW_READ=subtreeGuard 凭占位印象写拦截 / PLACEHOLDER_LEAK=占位夹带值拒收 /
- * CUSTOM_CODE_DELEGATION=codeField 恒守卫 / COMPONENT_LOCKED=委派在途主写守卫)—— 这些写按设计不该生效,
- * verify 不应把它们当「疑似未生效」回灌(否则与守卫 hint 的自救指引互相打架)。 */
-const WRITE_REJECTED_RE = /校验失败|SCHEMA_INVALID|未注册|不存在|仅支持|必须是|NOT_OBJECT|PATH_UNSAFE|VERSION_CONFLICT|WRITE_INTERCEPT|NEED_NARROW_READ|PLACEHOLDER_LEAK|CUSTOM_CODE_DELEGATION|COMPONENT_LOCKED/
-
 /** 会话里的一次 write 调用(order = 按出现顺序的序号;pairs = 展开后的 (path, op),由 expandWriteOps 统一解析) */
 interface WriteCall {
   order: number
@@ -144,13 +139,21 @@ function isShiftCall(c: WriteCall, root: unknown): boolean {
   return !!c.pairs?.some((p) => p.op === 'move' || (p.op === 'remove' && underArrayIndex(p.path, root)))
 }
 
-/** 收集所有 ToolMessage 的 callId → content(供判断写是否被 dataOps 合法拒绝) */
-function collectToolResults(messages: BaseMessage[]): Map<string, string> {
-  const results = new Map<string, string>()
+/**
+ * 收集所有 ToolMessage 的 callId → { content, ok }(判断该次调用成功与否)。
+ * 成败读 ToolMessage 携带的 outcome(createAgent 写入 additional_kwargs.__pgOutcome);
+ * 外部自建的消息没有 outcome 时按同一派生规则从 content 派生(ERROR: 前缀 → 失败)。
+ * (structure-tool-outcomes:修前这里用 13 个词的正则猜「写被拒绝」,回执里恰好含「不存在」等词的成功写会被误放行)
+ */
+function collectToolResults(messages: BaseMessage[]): Map<string, { content: string; ok: boolean }> {
+  const results = new Map<string, { content: string; ok: boolean }>()
   for (const m of messages) {
     const id = (m as any)?.tool_call_id
     const content = (m as any)?.content
-    if (typeof id === 'string' && typeof content === 'string') results.set(id, content)
+    if (typeof id === 'string' && typeof content === 'string') {
+      const out = (m as any)?.additional_kwargs?.__pgOutcome
+      results.set(id, { content, ok: typeof out?.ok === 'boolean' ? out.ok : deriveToolOutcome(content, 'done').ok })
+    }
   }
   return results
 }
@@ -184,7 +187,7 @@ export interface WriteBackCheckOptions {
 /**
  * 写后读回验证 —— 机械验证「写入生效 + 符合 schema」,不做语义判断。
  * - 无写操作 → 放行(ok)
- * - 写被 dataOps 合法拒绝(ToolMessage content 命中 WRITE_REJECTED_RE,如校验失败/范围拒绝)→ 跳过(读回无值是预期,不误报)
+ * - 写调用失败(outcome.ok 为假:业务拒绝如校验失败/范围拒绝,或抛错)→ 跳过(读回无值是预期,不误报)
  * - set/edit 后读回为空 → 未生效
  * - set/edit 后读回不符合 schema → 校验失败
  * - delete 后读回仍有值 → 未删干净(读回空 = 删除成功,放行)
@@ -213,9 +216,9 @@ export function createWriteBackCheck(opts: WriteBackCheckOptions = {}): VerifyCh
     const root = rootRef()  // 每次 check 取最新 root(适配 sdk.setData 动态替换 bind)
     const issues: string[] = []
     const rejected = (callId?: string) => {
-      // 写被 dataOps 合法拒绝 → 读回无值是预期,跳过(避免误报"未生效"误导 agent 去修一个本就该失败的写)
-      const content = callId ? toolResults.get(callId) : undefined
-      return !!content && WRITE_REJECTED_RE.test(content)
+      // 写调用失败(ok=false:业务拒绝 / 抛错 / 守卫拦截)→ 读回无值是预期,跳过(避免误报"未生效"误导 agent 去修一个本就该失败的写)
+      const r = callId ? toolResults.get(callId) : undefined
+      return !!r && !r.ok
     }
     const shiftOrders = calls.filter((c) => !rejected(c.callId) && isShiftCall(c, root)).map((c) => c.order)
     // 按 path 去重:保留每个 path 的最后一次操作(后写覆盖先写,如 set 后 delete 以 delete 为准);order 记最后一次写的序号

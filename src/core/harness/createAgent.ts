@@ -21,7 +21,8 @@ import {
 import type { StructuredToolInterface } from '@langchain/core/tools'
 import type { BaseChatModel } from '@langchain/core/language_models/chat_models'
 import type { AgentMessage, StreamHandler } from '../types'
-import { asAgentError, toolError } from '../tools/toolError'
+import { asAgentError, toolError, TOOL_OUTCOME_KEY, ensureToolOutcome, outcomeOf, type ToolOutcome } from '../tools/toolError'
+import { describeToolEffect, isWriteCapableTool, hasToolEffectAnnotation } from './toolEffect'
 import { buildImageContentParts, appendImageDescriptions } from '../tools/imageInput'
 import { appendQuoteContext } from '../tools/quoteInput'
 import { offloadLargeResult } from '../utils/offload'
@@ -42,6 +43,7 @@ import {
   type ModelRequest,
   type ModelResponse,
   type ToolCallContext,
+  type ToolExecResult,
   runBeforeAgent,
   runBeforeModel,
   runAfterModel,
@@ -322,7 +324,7 @@ export function trimContextIfNeededImpl(messages: BaseMessage[], maxTokens: numb
     if (c.length <= 400) return m // 太短不值得压
     const summary = `…[已自动压缩 ${c.length} 字符,保留首 ${keep}]\n` + c.slice(0, keep)
     trimmed += estimateTokens(c) - estimateTokens(summary) // token 口径计量裁剪量
-    return new ToolMessage({ tool_call_id: (m as any).tool_call_id, content: summary })
+    return new ToolMessage({ tool_call_id: (m as any).tool_call_id, content: summary, ...((m as any).additional_kwargs?.__pgOutcome ? { additional_kwargs: { __pgOutcome: (m as any).additional_kwargs.__pgOutcome } } : {}) })
   })
   // H1 over-window 复查:裁完仍超(system/history/不可裁部分超预算)→ observable warn(Phase 5 系统段截断 / P3 反应性重试兜底)
   const afterTotal = result.reduce((s, m) => s + msgTokens(m), 0)
@@ -831,13 +833,13 @@ export function createAgent(options: CreateAgentOptions) {
   }
 
   /** 核心工具执行(洋葱最内层):find + invoke */
-  async function coreExecTool(ctx: ToolCallContext): Promise<{ content: string; status: 'done' | 'error' }> {
+  async function coreExecTool(ctx: ToolCallContext): Promise<ToolExecResult> {
     const target = allTools.find((t) => t.name === ctx.name)
     if (!target) {
       // C2 错误即向导(2026-08-23 补漏):幻觉工具名/子 agent 白名单外工具 → 附当前可用工具清单,
       // 模型一眼改用正确工具(省「猜名再试」轮;子栈委派 task 提到组件时 flash 常幻觉 list_components)
       const names = allTools.map((t) => t.name).filter((n) => !n.startsWith('__'))
-      return { content: `工具 "${ctx.name}" 不存在(当前上下文可用工具:${names.join(', ')})`, status: 'error' }
+      return { content: `工具 "${ctx.name}" 不存在(当前上下文可用工具:${names.join(', ')})`, status: 'error', outcome: { ok: false, code: 'TOOL_NOT_FOUND' } }
     }
     try {
       // per-call config 通道(CA 并发修复):中间件经 ctx.callConfig 注入的键值透传到工具 fn 第二参
@@ -862,12 +864,20 @@ export function createAgent(options: CreateAgentOptions) {
             return {
               content: `工具执行超时：${ctx.name} 超过 ${wdMs}ms 未返回,已放弃等待。该工具可能卡住(底层调用无法取消,或仍在后台执行),请勿原样重试;请改用其他方式完成,或向用户如实说明该工具当前不可用。`,
               status: 'error',
+              outcome: { ok: false, code: 'TOOL_TIMEOUT' },
             }
           }
           throw terr
         }
       } else {
         result = await (target.invoke as any)(ctx.args, { configurable: callConfig })
+      }
+      // 显式上报形态(structure-tool-outcomes / design D2):工具返回 { __pgToolOutcome, content } → 取出正文与 outcome
+      let reported: ToolOutcome | undefined
+      if (result && typeof result === 'object' && !Array.isArray(result) && TOOL_OUTCOME_KEY in (result as object)) {
+        reported = (result as Record<string, unknown>)[TOOL_OUTCOME_KEY] as ToolOutcome
+        // 上报形态是挂了键的 String 对象 → 正文用 String(result);兼容普通对象 { content }
+        result = (result as { content?: unknown }).content !== undefined ? (result as { content?: unknown }).content : String(result)
       }
       let content = typeof result === 'string' ? result : JSON.stringify(result)
       // 大结果外存:经 ctx.state.files(vfs 中间件注入的共享引用),超阈值转存 vfs 只留预览+引用
@@ -881,10 +891,11 @@ export function createAgent(options: CreateAgentOptions) {
         threshold: offloadThreshold,
         passThroughChars: offloadPassThrough,
       }).content
-      return { content, status: 'done' }
+      // 没上报 → 由收口处的 ensureToolOutcome 按 content 派生(ERROR: 前缀 → ok:false + 错误码)
+      return { content, status: 'done', ...(reported ? { outcome: reported } : {}) }
     } catch (err) {
       // 工具执行错 = recoverable(回灌 LLM 自纠);asAgentError 归一化提取 message(已是 AgentError 不覆盖)
-      return { content: `工具执行出错：${asAgentError(err, 'recoverable').message}`, status: 'error' }
+      return { content: `工具执行出错：${asAgentError(err, 'recoverable').message}`, status: 'error', outcome: { ok: false, code: 'TOOL_ERROR' } }
     }
   }
 
@@ -1008,10 +1019,10 @@ export function createAgent(options: CreateAgentOptions) {
       // read 多路径引导(read-multi-path-nudge):同 invoke 单路径 read 连读计数,≥2 起成功结果尾附
       // jsonPaths 批量引导(治「多次调用 read」烧轮次;真 LLM 实测高频);jsonPaths 批量读清零。
       let singleReadCount = 0
-      /** writeCapable 标注判定(单一真相源;componentLock 同口径;标注缺失退 WRITE_TOOL_NAMES 名单) */
+      /** 写能力判定(统一效果描述;条件写无 args 保守计写;无标注/未知名退 WRITE_TOOL_NAMES 名单) */
       const isWriteToolByName = (name: string): boolean => {
-        const t = allTools.find((x) => x.name === name) as { writeCapable?: boolean | ((args: Record<string, unknown>) => boolean) } | undefined
-        if (t && 'writeCapable' in t) return typeof t.writeCapable === 'function' ? true : t.writeCapable === true  // 条件写(eval_script transform)按保守口径计写
+        const t = allTools.find((x) => x.name === name)
+        if (t && (hasToolEffectAnnotation(t) || typeof (t as unknown as Record<string, unknown>).writeCapable !== 'undefined')) return isWriteCapableTool(t)
         return WRITE_TOOL_NAMES.has(name)
       }
 
@@ -1266,7 +1277,7 @@ export function createAgent(options: CreateAgentOptions) {
         const calls = response.toolCalls
         const ctxs = calls.map((call) => {
           const id = call.id || `call_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`
-          return { id, call, ctx: { id, name: call.name, args: call.args, state, signal, emit: onEvent, logSink: pushLog } as ToolCallContext }
+          return { id, call, ctx: { id, name: call.name, args: call.args, tool: allTools.find((t) => t.name === call.name), state, signal, emit: onEvent, logSink: pushLog } as ToolCallContext }
         })
         // flow-robustness P1#9:provider 不回 tool_call id 时,兜底 id 回写 AIMessage.tool_calls(照 DSML 解析路径同款)。
         // 原实现只回填 ToolMessage(tool_call_id=ctxs[i].id):下轮请求带「无 id 的 tool_call + 有 id 的 ToolMessage」
@@ -1299,11 +1310,11 @@ export function createAgent(options: CreateAgentOptions) {
               log('tool_call', { round: rounds + 1, name: c.call.name, args: { invalidArgs: badArgs.raw.slice(0, 200) }, id: c.id })
               log('tool_result', { round: rounds + 1, name: c.call.name, result: content, status: 'error', durationMs: 0 })
               onEvent({ type: 'tool_result', name: c.call.name, result: content, status: 'error', durationMs: 0, id: c.id })
-              return { content, status: 'error' as const }
+              return { content, status: 'error' as const, outcome: { ok: false, code: 'INVALID_TOOL_ARGS', written: false } }
             }
             onEvent({ type: 'tool_call', name: c.call.name, args: c.call.args, id: c.id })
             log('tool_call', { round: rounds + 1, name: c.call.name, args: c.call.args, id: c.id })
-            let result: { content: string; status: 'done' | 'error' }
+            let result: ToolExecResult
             try {
               result = await toolHandler(c.ctx)
             } catch (err) {
@@ -1312,8 +1323,10 @@ export function createAgent(options: CreateAgentOptions) {
               // abort 保留语义:不吞,直接抛(让外层 abort 检查处理)
               if (isAbort(err, signal)) throw err
               const agentErr = asAgentError(err, 'recoverable')
-              result = { content: `工具执行出错：${agentErr.message}`, status: 'error' }
+              result = { content: `工具执行出错：${agentErr.message}`, status: 'error', outcome: { ok: false, code: 'TOOL_ERROR' } }
             }
+            // 执行器收口:结果缺 outcome 时按 status 与 ERROR: 前缀派生(中间件洋葱每层已补,这里兜底)
+            result = ensureToolOutcome(result)
             const durationMs = Date.now() - t0
             onEvent({ type: 'tool_result', name: c.call.name, result: result.content, status: result.status, durationMs, id: c.id })
             log('tool_result', { round: rounds + 1, name: c.call.name, result: result.content, status: result.status, durationMs })
@@ -1335,7 +1348,7 @@ export function createAgent(options: CreateAgentOptions) {
               ? Object.fromEntries(Object.keys(v as Record<string, unknown>).sort().map((k) => [k, _canonArgs((v as Record<string, unknown>)[k])]))
               : v
           const _streakKey = `${ctxs[i].call.name}|${JSON.stringify(_canonArgs(ctxs[i].call.args ?? {}))}`
-          const _failed = r.status === 'error' || (typeof r.content === 'string' && r.content.startsWith('ERROR:'))
+          const _failed = !outcomeOf(r).ok  // 成败只读 outcome(读回验证见 verify;不再对文本嗅探)
           let _content = r.content
           if (_failed) {
             // 组件锁忙拒(B1 显式决策):COMPONENT_BUSY 的正确动作恰是「等锁释放后原样重试」,
@@ -1356,14 +1369,19 @@ export function createAgent(options: CreateAgentOptions) {
               if (singleReadCount >= 2) _content = `${_content}\n(提示:还需读多个路径时,用 read({jsonPaths:["路径1","路径2",…]}) 一次取回省轮次;多路径单项标错不整批失败)`
             } else if (_ra.jsonPaths?.length) singleReadCount = 0
           }
-          currentMessages.push(new ToolMessage({ tool_call_id: ctxs[i].id, content: _content }))
+          // outcome 随 ToolMessage 带下去(写后读回验证读它判「写被合法拒绝」,不再对文本做关键词匹配)
+          // 放 additional_kwargs(两种协议的消息转换器都不会把它序列化进请求)
+          currentMessages.push(new ToolMessage({ tool_call_id: ctxs[i].id, content: _content, additional_kwargs: { __pgOutcome: outcomeOf(r) } }))
         }
-        // C2 写失败计数:写工具同路径连续 error +1 / 成功清零(达 ≥2 由 usageHints 注入提醒;纯确定性,零 LLM 成本)
+        // C2 写失败计数:写工具同路径连续失败 +1 / 成功清零(达 ≥2 由 usageHints 注入提醒;纯确定性,零 LLM 成本)
+        // 成败只读 outcome(structure-tool-outcomes,评审 #49):修前只认 status==='error'(仅 throw 路径),
+        // dataOps 的业务失败(SCHEMA_INVALID / PATH_DENIED / VERSION_CONFLICT… 是 return ERROR: 字符串、status 仍
+        // 为 done)永不计数 → 「同一路径已连续写失败」提醒对最常见的失败形态永不触发
         for (let i = 0; i < ctxs.length; i++) {
           const r = results[i]
           if (!r || !WRITE_TOOL_NAMES.has(ctxs[i].call.name)) continue
           const key = extractWriteTargetPath(ctxs[i].call.args)
-          if (r.status === 'error') progress.writeFailures[key] = (progress.writeFailures[key] ?? 0) + 1
+          if (!outcomeOf(r).ok) progress.writeFailures[key] = (progress.writeFailures[key] ?? 0) + 1
           else delete progress.writeFailures[key]
         }
         // imperative-zero-tool-gate:本轮工具用量捕获(事实清单原料 —— 按名计数/成功写路径/失败数)
@@ -1377,7 +1395,7 @@ export function createAgent(options: CreateAgentOptions) {
           if (r.status === 'error') turnUsage.failures += 1
           // 被拒委派计数(4.9.1 ③):委派工具返回 ERROR: 回灌(COMPONENT_BUSY/COMPONENT_LOCKED 组件锁等)
           // —— 不 throw、status 非 error,但实际零写入;记数供零工具门禁等效写判定与事实清单如实呈现
-          if (DELEGATION_TOOL_RE.test(name) && String(r.content || '').startsWith('ERROR:')) {
+          if (DELEGATION_TOOL_RE.test(name) && !outcomeOf(r).ok) {
             turnUsage.rejectedDelegations = turnUsage.rejectedDelegations ?? {}
             turnUsage.rejectedDelegations[name] = (turnUsage.rejectedDelegations[name] ?? 0) + 1
           }
