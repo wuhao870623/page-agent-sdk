@@ -1,6 +1,6 @@
 /**
  * sec-38:跨压缩工作记忆(revive-cross-round-working-memory Phase 1)
- * - read 捕获 path(无 jsonPath→root)+ hash;query/search 捕获 path(结果 @ xxx);其他工具不捕获
+ * - read 捕获 path(无 jsonPath→root)+ hash;query/search 捕获 path(JSON 结果 results[].path);其他工具不捕获
  * - LRU ≤10 去重(重复 path 提前,超 10 淘汰最旧);augmentPrompt 注入段 / 空 undefined;getWorkingMemory 快照
  */
 import { createWorkingMemoryMiddleware } from '../../harness/workingMemory'
@@ -32,11 +32,10 @@ export async function run(ctx: TestCtx): Promise<void> {
   assert(wm.locatedPaths.includes('components.0.props'), '✓ read(jsonPath)→ locatedPaths 含 path')
   assert(wm.lastHashes['components.0.props'] === 'fff000', '✓ read jsonPath 的 hash → lastHashes[path]')
 
-  // ✓ query/search 捕获:args.jsonPath + 结果中 @ xxx 命中多条
-  await call('query_data', { jsonPath: 'components' }, '命中 2 条:\n组件 @ components.0\n组件 @ components.5')
+  // ✓ query_data 捕获:真实 JSON 结果 results[].path 命中多条(memory-architecture-fixes D2;修前期望不存在的 @ path 文本恒空)
+  await call('query_data', { expr: '$.components[?(@.type=="card")]' }, '{"matched":2,"returned":2,"truncated":false,"results":[{"path":"components.0","index":null,"value":{}},{"path":"components.5","index":null,"value":{}}]}')
   wm = mw.getWorkingMemory()!
-  assert(wm.locatedPaths.includes('components'), '✓ query_data jsonPath → locatedPaths')
-  assert(wm.locatedPaths.includes('components.0') && wm.locatedPaths.includes('components.5'), '✓ query 结果 @ xxx → locatedPaths(多条)')
+  assert(wm.locatedPaths.includes('components.0') && wm.locatedPaths.includes('components.5'), '✓ query_data JSON results[].path → locatedPaths(多条)')
 
   // ✓ 其他工具(write)不捕获(即使结果含 hash=)
   const beforeKeys = Object.keys(mw.getWorkingMemory()!.lastHashes)

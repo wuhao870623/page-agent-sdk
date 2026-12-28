@@ -28,20 +28,28 @@ export function createMemoryMiddleware(
   let source: MemorySource = memory
   // 字符串直接缓存;函数延迟到首次 beforeAgent / refresh 求值
   let resolved: string | undefined = typeof memory === 'string' ? memory : undefined
+  // 求值代次(memory-architecture-fixes):reset()/新的 resolve 递增;在飞旧 source 晚到的结果不得覆盖新值
+  // (修前:慢函数 A 在飞 → setMemory 快函数 B/字符串 → A 晚到把 resolved 写回旧文本,持久化也会跟着写旧值)
+  let gen = 0
 
   async function resolve(): Promise<string> {
+    const my = ++gen
     if (typeof source === 'string') {
       resolved = source
       return source
     }
     try {
-      resolved = await source()
+      const text = await source()
+      if (my === gen) resolved = text
+      return my === gen ? text : (resolved ?? '')
     } catch (e) {
-      // 求值失败降级为空串,避免阻塞 agent;debug 时可观察
-      console.warn('[page-agent-sdk][memory] 异步求值失败,降级为空:', e)
-      resolved = ''
+      if (my === gen) {
+        // 求值失败降级为空串,避免阻塞 agent;debug 时可观察
+        console.warn('[page-agent-sdk][memory] 异步求值失败,降级为空:', e)
+        resolved = ''
+      }
+      return my === gen ? '' : (resolved ?? '')
     }
-    return resolved
   }
 
   const mw: Middleware & {
@@ -56,7 +64,9 @@ export function createMemoryMiddleware(
     },
     augmentPrompt: (state) => (state.memory ? `## 持久指令(Memory)\n${state.memory}` : undefined),
     // 运行期重置(持久化恢复时由 createChatSdk 注入:options.memory 优先,snap.memory 兜底;setMemory 也用此)
+    // gen++ 让在飞的旧 source 求值作废(晚到结果被 resolve 的 my !== gen 守卫丢弃)
     reset: (m: MemorySource) => {
+      gen++
       source = m
       resolved = typeof m === 'string' ? m : undefined
     },

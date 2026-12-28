@@ -114,13 +114,16 @@ export function useContextManager(opts: Partial<ContextManagerOptions> = {}) {
   const roundKey = (r: Round): string =>
     `${String(r.userMsg?.content ?? '').slice(0, 120)}\u0000${r.assistantMsgs.map((m) => String(m.content ?? '').slice(0, 120)).join('\u0001')}`
 
-  /** 缓存对「仍存在于 older 里的那些被覆盖轮次」逐位吻合才可用;有一位对不上即丢弃缓存(返回 false) */
+  /** 缓存对「被覆盖的全部轮次」逐位吻合才可用;否则丢弃缓存(返回 false)。
+   *  边界(memory-architecture-fixes D1):coveredCount > older.length 时(editAndResend 删轮 / 宿主改 sdk.messages 缩短历史),
+   *  多出来的覆盖轮已不存在,旧摘要会描述被删内容 → 一律丢弃(不校验「仍存在的部分」就复用是修前的越界漏洞);
+   *  keys 少于覆盖数同样不可信,丢弃按首次触发重建。 */
   function cacheCovers(older: Round[]): boolean {
     if (!llmCache) return false
     const keys = llmCache.keys
-    if (!keys || !keys.length) return true // 无签名的缓存(防御):保持既有计数口径
-    const upto = Math.min(llmCache.coveredCount, keys.length, older.length)
-    for (let i = 0; i < upto; i++) {
+    const covered = llmCache.coveredCount
+    if (!keys || keys.length < covered || covered > older.length) { llmCache = null; return false }
+    for (let i = 0; i < covered; i++) {
       if (keys[i] !== roundKey(older[i])) { llmCache = null; return false }
     }
     return true

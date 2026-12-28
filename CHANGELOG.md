@@ -4,6 +4,18 @@
 
 ## [Unreleased]
 
+## [4.33.1] - 2026-12-28
+
+> 定级 **patch**:全部为缺陷修复(OpenSpec change `memory-architecture-fixes`);无新增配置项/公共类型变化。
+
+### Fixed
+
+- **长短期记忆架构修复(memory-architecture-fixes)**:① 跨轮摘要 LLM 缓存只复用与当前历史完全匹配的覆盖前缀(`coveredCount <= older.length` 且签名逐位匹配;历史截断后不再复用描述已删轮次的旧摘要);② workingMemory 捕获修复(`query_data`/`search_data` 从 JSON 结果解析命中路径、多路径 `read` 逐路径记录、hash 取尾部真实标记防载荷伪值、`restore` 的 `lastHashes` 受 LRU ≤10 约束;`setData`/`importData` 整体替换清空、checkpoint 回退清 `lastHashes`;空工作记忆写显式空标记覆盖旧快照,防刷新复活);③ memory 中间件异步 source 求值代次守卫(晚到旧求值不覆盖新 setMemory/字符串);会话级 `memory` 持久化闭环(`persistRuntime`/切会话/`setMemory`/`refreshMemory` 写入快照,切会话/刷新恢复,`options.memory` 优先不变);④ 中文关键词召回按字二元组分词;⑤ `memory` 段纳入系统段 PIN(超预算不被 drop);文档 `maxMemoryRounds` 默认 30 与 `memory` 写入时机对齐。
+
+### Test Counts
+
+- selftest 4632 → **4664**(新 `sec-151` 33 条:摘要缓存边界 / workingMemory 捕获与失效 / 中文召回 / memory PIN / checkpoint 钩子 + 既有模块适配); e2e 1449 → **1473**(新 `memory-architecture` 24 条:memory 持久化往返 / setData·importData·checkpoint 失效 / memory PIN);browser 204 → **204**(不变)。
+
 ## [4.33.0] - 2026-12-28
 
 > 定级 **minor**:`model-text-i18n`(模型可见文本目录跟随 `i18n.locale`,新增 capability `model-text-locale`)+ 三项 deferred 小修(#19 / #24 / #48);无新增配置项,zh-CN 缺省逐字不变。

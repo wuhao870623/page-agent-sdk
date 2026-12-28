@@ -13,13 +13,24 @@ export const STOP_WORDS = new Set([
   '一下', '需要', '想要', 'the', 'a', 'an', 'is', 'are', 'of', 'to', 'in', 'on',
 ])
 
-/** 分词：按非字母数字字符切分，保留长度>=2 且非停用词的 token */
+/** 分词:拉丁/数字按词切分(长度 ≥2);连续汉字串拆字二元组(长度 ≤2 保留整串、>2 滑窗 bigram)。
+ *  修前连续汉字整段成一个 token(无标点中文查询恒不命中 → 关键词召回对默认 locale 空转);
+ *  bigram 让「导航栏颜色是什么」与「把导航栏的颜色改成蓝色」按共有片段命中(recallTopK 限流 + prompt「可能」兜底)。 */
 export function tokenize(text: string): string[] {
-  return text
-    .toLowerCase()
-    .split(/[^a-z0-9一-龥]+/i)
-    .map((t) => t.trim())
-    .filter((t) => t.length >= 2 && !STOP_WORDS.has(t))
+  const out = new Set<string>()
+  const lower = String(text || '').toLowerCase()
+  for (const run of lower.match(/[a-z0-9]+|[一-龥]+/g) ?? []) {
+    if (/^[一-龥]+$/.test(run)) {
+      if (run.length === 2) out.add(run)
+      else if (run.length > 2) {
+        for (let i = 0; i < run.length - 1; i++) out.add(run.slice(i, i + 2))
+      }
+      // 单字汉字:长度 <2,按既有短 token 过滤规则丢弃
+    } else if (run.length >= 2) {
+      out.add(run)
+    }
+  }
+  return [...out].filter((t) => t.length >= 2 && !STOP_WORDS.has(t))
 }
 
 /** 估算单条消息 token(content + reasoning + 工具步骤的 args/result;消息对象体量口径,存储/内存预算参考。压缩路径勿用 —— 见 wire 变体) */

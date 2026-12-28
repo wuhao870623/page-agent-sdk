@@ -604,6 +604,8 @@ function buildCore(options: ChatSdkOptions, agentId: string, hostWatchState?: { 
         messages,
         maxCheckpoints:
           checkpointOpts && typeof checkpointOpts === 'object' ? checkpointOpts.maxCheckpoints : undefined,
+        // 回滚后 bind 已回退:workingMemory 的 lastHashes 是回退前的 hash,清掉(dropped 定位 path 可保留)
+        onRestore: () => workingMemoryMw.clearHashes(),
       })
     : null
   const checkpointAuto = !checkpointOpts || typeof checkpointOpts !== 'object' || checkpointOpts.auto !== false
@@ -1995,15 +1997,22 @@ function buildCore(options: ChatSdkOptions, agentId: string, hostWatchState?: { 
       core.infoTick.value++
       if (options.debug) console.log('[page-agent-sdk][setLlm] 重解析 modelCaps + 回灌:', modelCaps)
     },
-    /** 运行时更新 memory;支持 string 与同步/异步函数(异步函数后台求值,下一轮 beforeAgent 前就绪)*/
+    /** 运行时更新 memory;支持 string 与同步/异步函数(异步函数后台求值,下一轮 beforeAgent 前就绪)。同步落盘会话快照(memory-architecture-fixes D3)*/
     setMemory(source: string | (() => string | Promise<string>)): void {
       memoryMw.reset(source)
-      if (typeof source === 'function') void memoryMw.refresh()
+      if (typeof source === 'function') {
+        // 异步函数:求值完成再落盘(resolve 失败内部降级 '',照常落盘)
+        void memoryMw.refresh().then((text) => { if (useMemory) sl.persistSave({ memory: text }) })
+      } else if (useMemory) {
+        sl.persistSave({ memory: memoryMw.get() })
+      }
       core.infoTick.value++
     },
-    /** 重新求值当前 memory 函数 source(用于 RAG 文档更新后强制刷新);返回最新文本 */
+    /** 重新求值当前 memory 函数 source(用于 RAG 文档更新后强制刷新);返回最新文本(更新后落盘快照) */
     refreshMemory(): Promise<string> {
-      return memoryMw.refresh()
+      const p = memoryMw.refresh()
+      if (useMemory) void p.then((text) => sl.persistSave({ memory: text }))
+      return p
     },
     /** 运行时替换预声明子 agent 列表(重新生成委派工具 + rebind) */
     setSubagents(configs: SubagentConfig[]): void {
@@ -2374,9 +2383,9 @@ function buildCore(options: ChatSdkOptions, agentId: string, hostWatchState?: { 
     } else {
       core.sessionId = await store.createSession(agentId, sessOpts.title)
     }
-    // options.memory 落盘(每次启动确保持久化;加载时 options 优先已在 applySnapshot 处理)
-    // 函数 source 落盘已解析的文本(函数本身不可序列化,且 reload 时 options.memory 仍是函数会重新求值)
-    if (options.memory) sl.persistSave({ memory: memoryMw.get() || (typeof options.memory === 'string' ? options.memory : '') })
+    // memory 落盘(memory-architecture-fixes D3):每次启动确保持久化(options.memory 或 applySnapshot 恢复的值/预挂载 setMemory 的值;
+    // 空则跳过省一次写)。加载时 options.memory 优先已在 applySnapshot 处理;函数 source 落盘已解析文本
+    if (useMemory && (options.memory || memoryMw.get())) sl.persistSave({ memory: memoryMw.get() || (typeof options.memory === 'string' ? options.memory : '') })
     void sl.refreshSessions()  // session-history Phase 6:init 载入会话后刷新历史列表(内部已吞错)
   }
 
@@ -2484,7 +2493,7 @@ function buildCore(options: ChatSdkOptions, agentId: string, hostWatchState?: { 
     sessionVars,
     messages,
     getUsage: () => usage,
-    mw: { todosMw, memoryMw, missionMw, workingMemoryMw, focusMw, summarizationMw, resumeNoticeMw, useMission, useWorkingMemory, useFocus, useAutomation },
+    mw: { todosMw, memoryMw, missionMw, workingMemoryMw, focusMw, summarizationMw, resumeNoticeMw, useMemory, useMission, useWorkingMemory, useFocus, useAutomation },
     vfsStore,
     checkpointMgr,
     conflictResolve: (a) => conflictMgr.resolve(a),
@@ -2874,6 +2883,7 @@ export function _createChatSdk(options: ChatSdkOptions, mounter?: DialogMounter)
         return
       }
       core.dataOpsController.set(config)
+      core.workingMemoryMw.reset()  // 主数据整体替换:旧定位路径/hash 已失效,清工作记忆(memory-architecture-fixes D2)
       core.infoTick.value++  // 触发 DebugDrawer 的 Agent 信息重新拉取(实时反映 data 变更)
       // 整体替换 bind 的对外通知(非 reactive bind 宿主靠 data_change 驱动重渲染;与 importData/整体 set 同口径,
       // 修前两 API 不一致 —— team-audit P2「setData 不发 data_change 而 importData 发」)
@@ -2946,6 +2956,7 @@ export function _createChatSdk(options: ChatSdkOptions, mounter?: DialogMounter)
       }
       restoreInPlace(bind as Record<string, unknown> | unknown[], json)
       core.dataOpsController?.markDataDirty?.()  // 整体替换 bind → 标脏(下次 checkpoint save 必 clone 新基线,防复用旧 bind clone)
+      core.workingMemoryMw.reset()  // 整体替换主数据:旧定位路径/hash 已失效(memory-architecture-fixes D2)
       if (opts?.emit !== false) core.emit({ type: 'data_change', operation: 'set', value: bind })
       return { ok: true }
     },

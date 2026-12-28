@@ -60,6 +60,7 @@ export interface SessionMwBundle {
   focusMw: { reset(): void; getFocuses(): Focus[] }
   summarizationMw?: { reset(): void } | null
   resumeNoticeMw: { reset(): void }
+  useMemory: boolean
   useMission: boolean
   useWorkingMemory: boolean
   useFocus: boolean
@@ -140,17 +141,22 @@ export function createSessionLifecycle(ctx: SessionLifecycleCtx) {
     // storage 仍残留旧清单 → 刷新恢复出遗留的已完成 todos。代价:未用过 todos 的会话多写一条空记录(可忽略)。
     const todos = core.agent?.getState?.()?.todos ?? []
     persistSave({ todos })
+    // 长期指令 memory(memory-architecture-fixes D3):每轮落盘当前解析文本(空串也写,覆盖旧值);
+    // 修前 persistRuntime 不写 memory,仅带 options.memory 的启动/切会话写 → 运行期 setMemory 切会话/刷新丢失
+    if (mw.useMemory) persistSave({ memory: mw.memoryMw.get() })
     // 方案确认留痕(save-and-plan-gates 3c):确认即时 persistSave 已存,此处兜底覆盖
     // (确认后未发消息即刷新的场景由即时写覆盖;重置后写 undefined 清除残留防旧值复活)
     persistSave({ planConfirmation: sessionVars.lastPlanConfirmation })
-    // context-persist-resilience 功能A:持久化 mission/workingMemory(刷新/切会话后长任务目标 + 工作记忆不丢;非空才写省 IDB 写)
+    // context-persist-resilience 功能A:持久化 mission/workingMemory(刷新/切会话后长任务目标 + 工作记忆不丢)
     if (mw.useMission) {
       const m = mw.missionMw.getMission()
       if (m) persistSave({ mission: m } as Partial<SessionSnapshot>)
     }
     if (mw.useWorkingMemory) {
+      // workingMemory 为空也要写显式空标记(类似 todos 空数组覆写):setData/importData 整体替换/checkpoint 回退清空后,
+      // 旧快照里的工作记忆必须被覆盖,否则刷新/切回会复活过期的路径/hash(memory-architecture-fixes 补充)
       const wm = mw.workingMemoryMw.getWorkingMemory()
-      if (wm) persistSave({ workingMemory: wm } as Partial<SessionSnapshot>)
+      persistSave({ workingMemory: wm ?? { locatedPaths: [], lastHashes: {} } } as Partial<SessionSnapshot>)
     }
     // focus-auto-switch:持久化 focus(有值存值;clearFocus 后存 null 覆盖清除,防旧值残留被下次 restore)
     if (mw.useFocus) {
@@ -203,9 +209,15 @@ export function createSessionLifecycle(ctx: SessionLifecycleCtx) {
     // context-persist-resilience:切走前 persist 当前会话的 mission/workingMemory(防 setMission / 工作记忆积累后切走丢失;persistRuntime 仅 afterRound 触发,setMission 后未发消息即切会话会漏存)
     if (core.sessionId && store) {
       if (mw.useMission) { const m = mw.missionMw.getMission(); if (m) persistSave({ mission: m } as Partial<SessionSnapshot>) }
-      if (mw.useWorkingMemory) { const wm = mw.workingMemoryMw.getWorkingMemory(); if (wm) persistSave({ workingMemory: wm } as Partial<SessionSnapshot>) }
+      if (mw.useWorkingMemory) {
+        // 空也写显式空标记(覆盖旧值;同上):切走前清空/回退的状态必须落盘
+        const wm = mw.workingMemoryMw.getWorkingMemory()
+        persistSave({ workingMemory: wm ?? { locatedPaths: [], lastHashes: {} } } as Partial<SessionSnapshot>)
+      }
       // focus-auto-switch:切走前 persist focus(有值存值;clearFocus 后存 null 覆盖清除)
       if (mw.useFocus) { const fs = mw.focusMw.getFocuses(); persistSave({ focus: fs.length ? fs : null } as Partial<SessionSnapshot>) }
+      // memory-architecture-fixes D3:切走前落盘当前会话 memory(不再只在 options.memory 时写);options.memory 存在时恢复侧仍以选项为准
+      if (mw.useMemory) persistSave({ memory: mw.memoryMw.get() })
     }
     ctx.vfsStore.flush?.()
     await store.flush()
@@ -246,7 +258,8 @@ export function createSessionLifecycle(ctx: SessionLifecycleCtx) {
       core.applySnapshot(snap)
       emit({ type: 'session_restored', sessionId: target, rounds: snap.messages?.length ?? 0 })
     }
-    if (options.memory) persistSave({ memory: mw.memoryMw.get() || (typeof options.memory === 'string' ? options.memory : '') })
+    // memory-architecture-fixes D3:切完落盘当前 memory(applySnapshot 恢复后的值 / options.memory 文本)
+    if (mw.useMemory) persistSave({ memory: mw.memoryMw.get() })
     void refreshSessions()  // session-history Phase 6:切会话后刷新历史列表(响应式 sessions 自动更新;内部已吞错)
     sessionVars.lastTitle = undefined; sessionVars.titleLLMDone = false   // 切会话:重置 title 缓存 + LLM 标志,新会话重新生成
     core.infoTick.value++ // 同 resetSession:focus 重置/快照恢复后 bump,防输入框聚焦 chip 残留旧焦点

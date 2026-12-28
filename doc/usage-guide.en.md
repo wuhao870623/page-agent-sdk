@@ -56,7 +56,7 @@ npm install page-agent-sdk zod @langchain/openai @langchain/core
 | CDN · IIFE | `<script src="https://unpkg.com/page-agent-sdk"></script>` → `ChatSdk.createChatSdk({...})` | Zero config, single file |
 | No-UI subpath | `import { createChatSdk } from 'page-agent-sdk/headless'` | Custom UI or Node, smallest bundle |
 
-The **headless subpath** is a separately built lean bundle (`dist/page-agent-sdk.headless.js`, ESM ~920KB / gzip ~310KB vs main ESM ~1.4MB): it drops UI-only dependencies (markdown rendering, code highlighting, the chat dialog). The `createChatSdk` signature is identical to the main package — only the import source changes. Use it with `ui: false`.
+The **headless subpath** is a separately built lean bundle (`dist/page-agent-sdk.headless.js`, ESM ~930KB / gzip ~310KB vs main ESM ~1.4MB): it drops UI-only dependencies (markdown rendering, code highlighting, the chat dialog). The `createChatSdk` signature is identical to the main package — only the import source changes. Use it with `ui: false`.
 
 The **legacy subpath** (for webpack ≤ 4 / vue-cli 2-3 projects): an es2017 fully-bundled artifact (`dist/page-agent-sdk.legacy.js`, ~3.4MB, lazy-loaded via `await import()` so it never enters your first-screen bundle). Write `const { createChatSdk } = await import('page-agent-sdk/legacy')`.
 
@@ -293,7 +293,7 @@ skills: [
 memory: 'Always reply in English; show prices with ¥; explain what you plan to change before changing it.'
 ```
 
-Present in every turn — good for global constraints. Use a function to update it at runtime: `memory: () => rulesText`, together with `sdk.setMemory(source)`.
+Present in every turn — good for global constraints. Use a function to update it at runtime: `memory: () => rulesText`, together with `sdk.setMemory(source)`. Values set via `setMemory` persist with the session snapshot (restored across session switches / reloads); when `options.memory` is given it takes precedence, and `setMemory('')` clears it.
 
 ### 4.4 Host actions
 

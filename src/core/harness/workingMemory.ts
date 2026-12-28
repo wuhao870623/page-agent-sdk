@@ -30,10 +30,52 @@ function normalizeWmKey(p: string): string {
   return s || '(root)'
 }
 
+/** 取内容里「最后一个」hash 标记值(memory-architecture-fixes D2):
+ *  结果尾部恒为 `(hash=…)` / `(新 hash=…)`,数据载荷里可能出现伪 `hash=` 文本 —— 只认最后一个匹配,
+ *  不被载荷抢先(修前 content.match 取首个 → 载荷含 `hash=decoy` 时记错 hash)。 */
+function extractLastHash(content: string, re: RegExp): string | undefined {
+  const g = new RegExp(re.source, re.flags.includes('g') ? re.flags : re.flags + 'g')
+  let last: string | undefined
+  let m: RegExpExecArray | null
+  while ((m = g.exec(content))) last = m[1]
+  return last
+}
+
+/** 从 query_data / search_data 的 JSON 结果解析命中路径(memory-architecture-fixes D2):
+ *  - query_data 单条: { matched, returned, truncated, results: [{ path, index, value }] }
+ *  - query_data 批量: { batch: true, results: [{ expr, ok: true, matched, results: [...] } | { expr, ok: false, error }] }
+ *  - search_data: { matched, results: [{ path, value }] }
+ *  非 JSON(旧文本形态/解析失败)→ 空数组(不猜)。 */
+function extractResultPaths(content: string): string[] {
+  let obj: unknown
+  try { obj = JSON.parse(content) } catch { return [] }
+  if (!obj || typeof obj !== 'object') return []
+  const out: string[] = []
+  const push = (v: unknown): void => { if (typeof v === 'string' && v) out.push(v) }
+  const collectResults = (results: unknown): void => {
+    if (!Array.isArray(results)) return
+    for (const item of results) {
+      if (!item || typeof item !== 'object') continue
+      const it = item as Record<string, unknown>
+      push(it.path)
+      // 批量 query_data:外层 results[] 的项本身带 results[](ok:true 的求值结果)
+      if (Array.isArray(it.results)) {
+        for (const sub of it.results) {
+          if (sub && typeof sub === 'object') push((sub as Record<string, unknown>).path)
+        }
+      }
+    }
+  }
+  collectResults((obj as Record<string, unknown>).results)
+  return out
+}
+
 export function createWorkingMemoryMiddleware(): Middleware & {
   getWorkingMemory: () => import('./state').WorkingMemory | undefined
   /** 重置为初始态(切会话/清空聊天):清 locatedPaths + lastHashes,防旧会话 path/hash 污染新会话(P1-5) */
   reset: () => void
+  /** 清 hash 条目(主数据被 setData/importData 整体替换或 checkpoint 回退后失效;locatedPaths 保留) */
+  clearHashes: () => void
   /** 从快照恢复(刷新/切会话加载时):把持久化的 locatedPaths/lastHashes 写回闭包(context-persist-resilience 功能A) */
   restore: (wm: import('./state').WorkingMemory) => void
 } {
@@ -70,6 +112,7 @@ export function createWorkingMemoryMiddleware(): Middleware & {
   const mw: Middleware & {
     getWorkingMemory: () => import('./state').WorkingMemory | undefined
     reset: () => void
+    clearHashes: () => void
     restore: (wm: import('./state').WorkingMemory) => void
   } = {
     name: 'workingMemory',
@@ -81,19 +124,19 @@ export function createWorkingMemoryMiddleware(): Middleware & {
       if (result.status === 'done' && CAPTURE_TOOLS.has(ctx.name)) {
         const content = typeof result.content === 'string' ? result.content : ''
         if (ctx.name === 'read') {
-          // read:jsonPath 参数为 path(无则 root);结果含 hash=xxx(乐观锁用)
-          // hash 为 base36(cyrb53.toString(36))→ 字符集 [0-9a-z];原 [0-9a-f] 对含 g-z 的 hash 恒失配(预存缺陷顺手修)
+          // read:单路径 jsonPath / 多路径 jsonPaths 逐路径记录(修前多路径全记成 (root))
+          const jpList = Array.isArray(ctx.args?.jsonPaths)
+            ? (ctx.args.jsonPaths as unknown[]).filter((p): p is string => typeof p === 'string' && !!p)
+            : []
           const jp = (ctx.args?.jsonPath as string) || ''
-          const path = normalizeWmKey(jp) || '(root)'
-          capturePath(path)
-          const hashMatch = content.match(/hash=([0-9a-z]{6,})/i)
-          if (hashMatch) captureHash(path, hashMatch[1])
+          const paths = jpList.length ? jpList.map((p) => normalizeWmKey(p)) : [normalizeWmKey(jp) || '(root)']
+          for (const p of paths) capturePath(p)
+          // hash 为 base36(cyrb53.toString(36))→ 字符集 [0-9a-z];取尾部最后一个标记,防数据载荷里的伪 hash=
+          const hash = extractLastHash(content, /hash=([0-9a-z]{6,})/i)
+          if (hash) for (const p of paths) captureHash(p, hash)
         } else {
-          // query/search:args.jsonPath + 结果中 @ xxx 命中路径(多条)
-          const jp = (ctx.args?.jsonPath as string) || ''
-          if (jp) capturePath(jp)
-          const hits = content.match(/@\s([a-zA-Z0-9_.[\]]+)/g)
-          if (hits) hits.forEach((m) => capturePath(m.replace(/^@\s/, '')))
+          // query_data / search_data:真实结果是 JSON(含 results[].path;批量 queries 逐条展开)
+          for (const p of extractResultPaths(content)) capturePath(p)
         }
       }
       // stale-read-invalidation 联动(C5/A3):写成功从结果「新 hash=」捕获覆盖同 path lastHashes ——
@@ -101,11 +144,11 @@ export function createWorkingMemoryMiddleware(): Middleware & {
       // 门自然收窄:成功写结果才含「新 hash=」(dryRun/ERROR: 字符串/挂起裁决都不含);path 用写工具口径(整体 = '(root)')
       if (result.status === 'done' && WRITE_HASH_TOOLS.has(ctx.name)) {
         const content = typeof result.content === 'string' ? result.content : ''
-        const hashMatch = content.match(/新 hash=([0-9a-z]{6,})/i)
-        if (hashMatch) {
+        const hash = extractLastHash(content, /新 hash=([0-9a-z]{6,})/i)
+        if (hash) {
           const paths = extractEffectScopes(ctx.args).scopes.map(normalizeWmKey)
-          if (paths.length) paths.forEach((p) => captureHash(p, hashMatch[1]))
-          else captureHash('(root)', hashMatch[1])
+          if (paths.length) paths.forEach((p) => captureHash(p, hash))
+          else captureHash('(root)', hash)
         } else if (content.startsWith('已删除')) {
           // 删除族成功(已删除主数据 @ path,无新 hash):清对应 path 及其后代的 lastHashes ——
           // 路径已不存在,留着旧 hash 就是 C5 要消的反向指令(code review P2:删除族无新值可刷)
@@ -134,6 +177,10 @@ export function createWorkingMemoryMiddleware(): Middleware & {
       locatedPaths.length = 0
       for (const k of Object.keys(lastHashes)) delete lastHashes[k]
     },
+    /** 清 hash 条目(主数据被整体替换/回退后失效):locatedPaths 保留,只清 lastHashes */
+    clearHashes: () => {
+      for (const k of Object.keys(lastHashes)) delete lastHashes[k]
+    },
     /** 从快照恢复(刷新/切会话加载):把持久化的 locatedPaths/lastHashes 写回闭包(context-persist-resilience 功能A) */
     restore: (wm) => {
       locatedPaths.length = 0
@@ -143,7 +190,12 @@ export function createWorkingMemoryMiddleware(): Middleware & {
       // Array/Object 守卫降级为空,单 kind 失败不阻塞其余灌入
       if (Array.isArray(wm?.locatedPaths)) locatedPaths.push(...wm.locatedPaths.slice(0, MAX_ENTRIES))
       for (const k of Object.keys(lastHashes)) delete lastHashes[k]
-      if (wm?.lastHashes && typeof wm.lastHashes === 'object') Object.assign(lastHashes, wm.lastHashes)
+      // lastHashes 走 captureHash 重建(同口径 LRU ≤MAX_ENTRIES;防旧快照/篡改超 10 条)
+      if (wm?.lastHashes && typeof wm.lastHashes === 'object') {
+        for (const [k, v] of Object.entries(wm.lastHashes)) {
+          if (typeof v === 'string' && v) captureHash(normalizeWmKey(k), v)
+        }
+      }
     },
   }
   return mw

@@ -388,10 +388,11 @@ export function extractWriteTargetPath(args: unknown): string {
   return ''
 }
 
-/** 跨压缩锚定段:系统段超预算时永不 drop(目标/工作记忆丢了 agent 跑偏;裁决结局段 proposalNotice/
- *  actionNotice 同族保活 —— 「以此为准」的裁决覆盖被裁掉即失效,两者不得区别对待〔4.28 修 actionNotice 缺席的不对称〕)。
+/** 跨压缩锚定段:系统段超预算时永不 drop(目标/工作记忆/长期指令 memory 丢了 agent 跑偏;裁决结局段 proposalNotice/
+ *  actionNotice 同族保活 —— 「以此为准」的裁决覆盖被裁掉即失效,两者不得区别对待〔4.28 修 actionNotice 缺席的不对称〕;
+ *  memory 于 memory-architecture-fixes D5 并入)。
  *  模块级导出供测试断言(不经 src/core/index.ts,非公共面) */
-export const PIN_SEGMENT_NAMES = new Set(['mission', 'workingMemory', 'intentGuard', 'resumeNotice', 'pageContext', 'hostNotice', 'proposalNotice', 'actionNotice'])
+export const PIN_SEGMENT_NAMES = new Set(['memory', 'mission', 'workingMemory', 'intentGuard', 'resumeNotice', 'pageContext', 'hostNotice', 'proposalNotice', 'actionNotice'])
 
 export function createAgent(options: CreateAgentOptions) {
   const {

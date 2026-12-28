@@ -234,7 +234,7 @@ base systemPrompt(集成方注入的身份/规则 + 自动追加的 reliableWrit
 
 | 参数 | 默认 | 说明 |
 |---|---|---|
-| `maxMemoryRounds` | 50 | 内存保留的对话轮数上限;超限压缩最旧轮为摘要;`0` 关闭 |
+| `maxMemoryRounds` | 30 | 内存保留的对话轮数上限;超限压缩最旧轮为摘要;`0` 关闭 |
 
 ### 边界
 
@@ -363,7 +363,7 @@ flowchart TB
 
 ### 内存/回退上限
 
-- `maxMemoryRounds`(默认 50):超限压缩为摘要 system;`0` 关闭层③
+- `maxMemoryRounds`(默认 30):超限压缩为摘要 system;`0` 关闭层③
 - `vfs.maxBytes`(默认 4MB):超限 LRU 淘汰最旧文件
 - `maxSnapshots`(默认 20):dataOps per-path 快照栈
 - `checkpoint.maxCheckpoints`(默认 5):会话级回滚档

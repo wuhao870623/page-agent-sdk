@@ -56,7 +56,7 @@ npm install page-agent-sdk zod @langchain/openai @langchain/core
 | CDN · IIFE | `<script src="https://unpkg.com/page-agent-sdk"></script>` → `ChatSdk.createChatSdk({...})` | 零配置,单文件 |
 | 无 UI 子路径 | `import { createChatSdk } from 'page-agent-sdk/headless'` | 自建界面或 Node 运行,体积最小 |
 
-**headless 子路径**是独立打包的精简产物(`dist/page-agent-sdk.headless.js`,ESM ~920KB / gzip ~310KB,主包 ESM ~1.4MB):去掉 markdown 渲染、代码高亮、对话框等 UI 依赖。`createChatSdk` 签名与主包完全一致,只换 `import` 来源,配 `ui: false` 使用。
+**headless 子路径**是独立打包的精简产物(`dist/page-agent-sdk.headless.js`,ESM ~930KB / gzip ~310KB,主包 ESM ~1.4MB):去掉 markdown 渲染、代码高亮、对话框等 UI 依赖。`createChatSdk` 签名与主包完全一致,只换 `import` 来源,配 `ui: false` 使用。
 
 **legacy 子路径**(webpack ≤ 4 / vue-cli 2-3 的老工程):es2017 全量打包产物(`dist/page-agent-sdk.legacy.js`,~3.4MB,`await import()` 懒加载不进首屏),写法是 `const { createChatSdk } = await import('page-agent-sdk/legacy')`。
 
@@ -293,7 +293,7 @@ skills: [
 memory: '始终用简体中文回复;价格显示为 ¥;修改前先说明打算改什么。'
 ```
 
-每轮都在 AI 的上下文里,适合放全局约束。用函数可在运行时更新:`memory: () => rulesText`,配合 `sdk.setMemory(source)`。
+每轮都在 AI 的上下文里,适合放全局约束。用函数可在运行时更新:`memory: () => rulesText`,配合 `sdk.setMemory(source)`。`setMemory` 的新值随会话快照持久化(切会话/刷新后恢复);传了 `options.memory` 时以选项为准,`setMemory('')` 清空。
 
 ### 4.4 宿主动作(actions)
 

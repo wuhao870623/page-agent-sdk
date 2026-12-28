@@ -226,7 +226,7 @@ It also performs **keyword recall**: from old rounds, retrieve the Top-K most re
 
 | Param | Default | Notes |
 |---|---|---|
-| `maxMemoryRounds` | 50 | In-memory kept round cap; over this compresses oldest to summary; `0` disables |
+| `maxMemoryRounds` | 30 | In-memory kept round cap; over this compresses oldest to summary; `0` disables |
 
 ### Boundaries
 
@@ -355,7 +355,7 @@ Override individual fields on top of a preset: `contextWindow` / `windowRounds` 
 
 ### Memory / backstop limits
 
-- `maxMemoryRounds` (default 50): over this compresses to summary system; `0` disables Layer ③
+- `maxMemoryRounds` (default 30): over this compresses to summary system; `0` disables Layer ③
 - `vfs.maxBytes` (default 4MB): over this LRU evicts oldest files
 - `maxSnapshots` (default 20): dataOps per-path snapshot stack
 - `checkpoint.maxCheckpoints` (default 5): session-level rollback points

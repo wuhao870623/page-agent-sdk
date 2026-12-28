@@ -68,6 +68,8 @@ export interface CheckpointDeps {
   messages: AgentMessage[]
   /** 保留 checkpoint 数(默认 5) */
   maxCheckpoints?: number
+  /** 回滚成功后的失效钩子(如 workingMemory 清 lastHashes):bind 已回退,旧 hash 失配。内部可选钩子,不进公共类型语义 */
+  onRestore?: () => void
 }
 
 /** 深拷贝(structuredClone 优先,降级 JSON)。
@@ -256,6 +258,8 @@ export function createCheckpointManager(deps: CheckpointDeps): CheckpointManager
       //   重置 lastXxxClone 强制下次 save 重建基线(防 restore 后 save 复用旧基线 → 静默错乱;跨轮 restore 测试驱动发现)
       lastBindClone = undefined
       lastVfsClone = undefined
+      // 6. 失效钩子:如 workingMemory 清 lastHashes(回退后 bind 已变,旧 hash 不再可信);钩子异常不影响回滚结果
+      try { deps.onRestore?.() } catch { /* ignore */ }
       return true
     },
 
