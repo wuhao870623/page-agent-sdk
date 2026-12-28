@@ -128,6 +128,27 @@ export function createSessionLifecycle(ctx: SessionLifecycleCtx) {
     store.updateTitle(agentId, sid, title).catch((e: unknown) => notePersistFailure('updateTitle', e))
   }
 
+  /** 运行态软状态 kind 采集(memory/mission/workingMemory/focus;persistRuntime 与 switchSession 切走前共用) */
+  function persistRuntimeStateKinds(): void {
+    // 长期指令 memory(memory-architecture-fixes D3):每轮/切走前落盘当前解析文本(空串也写,覆盖旧值)
+    if (mw.useMemory) persistSave({ memory: mw.memoryMw.get() })
+    // context-persist-resilience 功能A:mission/workingMemory(刷新/切会话后长任务目标 + 工作记忆不丢)
+    if (mw.useMission) {
+      const m = mw.missionMw.getMission()
+      if (m) persistSave({ mission: m } as Partial<SessionSnapshot>)
+    }
+    if (mw.useWorkingMemory) {
+      // 空也写显式空标记(覆盖旧值):setData/importData 整体替换/checkpoint 回退清空后旧快照不得复活
+      const wm = mw.workingMemoryMw.getWorkingMemory()
+      persistSave({ workingMemory: wm ?? { locatedPaths: [], lastHashes: {} } } as Partial<SessionSnapshot>)
+    }
+    // focus-auto-switch:有值存值;clearFocus 后存 null 覆盖清除,防旧值残留被下次 restore
+    if (mw.useFocus) {
+      const fs = mw.focusMw.getFocuses()
+      persistSave({ focus: fs.length ? fs : null } as Partial<SessionSnapshot>)
+    }
+  }
+
   /** 持久化当前会话的 messages + todos(一轮结束 / send 后调用) */
   function persistRuntime(): void {
     const store = getStore()
@@ -141,28 +162,10 @@ export function createSessionLifecycle(ctx: SessionLifecycleCtx) {
     // storage 仍残留旧清单 → 刷新恢复出遗留的已完成 todos。代价:未用过 todos 的会话多写一条空记录(可忽略)。
     const todos = core.agent?.getState?.()?.todos ?? []
     persistSave({ todos })
-    // 长期指令 memory(memory-architecture-fixes D3):每轮落盘当前解析文本(空串也写,覆盖旧值);
-    // 修前 persistRuntime 不写 memory,仅带 options.memory 的启动/切会话写 → 运行期 setMemory 切会话/刷新丢失
-    if (mw.useMemory) persistSave({ memory: mw.memoryMw.get() })
+    persistRuntimeStateKinds()
     // 方案确认留痕(save-and-plan-gates 3c):确认即时 persistSave 已存,此处兜底覆盖
     // (确认后未发消息即刷新的场景由即时写覆盖;重置后写 undefined 清除残留防旧值复活)
     persistSave({ planConfirmation: sessionVars.lastPlanConfirmation })
-    // context-persist-resilience 功能A:持久化 mission/workingMemory(刷新/切会话后长任务目标 + 工作记忆不丢)
-    if (mw.useMission) {
-      const m = mw.missionMw.getMission()
-      if (m) persistSave({ mission: m } as Partial<SessionSnapshot>)
-    }
-    if (mw.useWorkingMemory) {
-      // workingMemory 为空也要写显式空标记(类似 todos 空数组覆写):setData/importData 整体替换/checkpoint 回退清空后,
-      // 旧快照里的工作记忆必须被覆盖,否则刷新/切回会复活过期的路径/hash(memory-architecture-fixes 补充)
-      const wm = mw.workingMemoryMw.getWorkingMemory()
-      persistSave({ workingMemory: wm ?? { locatedPaths: [], lastHashes: {} } } as Partial<SessionSnapshot>)
-    }
-    // focus-auto-switch:持久化 focus(有值存值;clearFocus 后存 null 覆盖清除,防旧值残留被下次 restore)
-    if (mw.useFocus) {
-      const fs = mw.focusMw.getFocuses()
-      persistSave({ focus: fs.length ? fs : null } as Partial<SessionSnapshot>)
-    }
     // automation 断点续跑:持久化 checkpoint 栈 + 累计 usage(刷新/崩溃后恢复,长任务可续跑;仅 automation 开启时写,省空间)
     if (mw.useAutomation && ctx.checkpointMgr) {
       persistSave({ checkpoints: ctx.checkpointMgr.exportStack() } as Partial<SessionSnapshot>)
@@ -206,18 +209,9 @@ export function createSessionLifecycle(ctx: SessionLifecycleCtx) {
     if (!store) throw new Error('page-agent-sdk: storage 未开启,无法切换会话(请传 storage 选项)')
     // 收口挂起的冲突(按「保留外部」),防切会话后旧 conflict Promise 永久挂起
     ctx.conflictResolve('keep_external')
-    // context-persist-resilience:切走前 persist 当前会话的 mission/workingMemory(防 setMission / 工作记忆积累后切走丢失;persistRuntime 仅 afterRound 触发,setMission 后未发消息即切会话会漏存)
+    // context-persist-resilience / memory-architecture-fixes:切走前落盘当前会话运行态软状态
     if (core.sessionId && store) {
-      if (mw.useMission) { const m = mw.missionMw.getMission(); if (m) persistSave({ mission: m } as Partial<SessionSnapshot>) }
-      if (mw.useWorkingMemory) {
-        // 空也写显式空标记(覆盖旧值;同上):切走前清空/回退的状态必须落盘
-        const wm = mw.workingMemoryMw.getWorkingMemory()
-        persistSave({ workingMemory: wm ?? { locatedPaths: [], lastHashes: {} } } as Partial<SessionSnapshot>)
-      }
-      // focus-auto-switch:切走前 persist focus(有值存值;clearFocus 后存 null 覆盖清除)
-      if (mw.useFocus) { const fs = mw.focusMw.getFocuses(); persistSave({ focus: fs.length ? fs : null } as Partial<SessionSnapshot>) }
-      // memory-architecture-fixes D3:切走前落盘当前会话 memory(不再只在 options.memory 时写);options.memory 存在时恢复侧仍以选项为准
-      if (mw.useMemory) persistSave({ memory: mw.memoryMw.get() })
+      persistRuntimeStateKinds()
     }
     ctx.vfsStore.flush?.()
     await store.flush()

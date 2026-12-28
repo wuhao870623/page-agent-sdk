@@ -802,7 +802,8 @@ A3 曾写「116 个模块」,实测 sec-*.ts = **115**(runner import 同数)—�
 | #50 | verify 否决后恰逢轮次耗尽,返回被否决的旧答案 | `fix-common-path-failures` 顺风(`createAgent.ts` 收口) |
 | #55 | 引用计数只在构造时加一、`unmount` 非幂等 | `runtime-reconfig-consistency` |
 | #18 #20 #21 #22 #25 #26 | readSkillDoc 正文无超时;第 0 轮叙述门禁对示例问答误伤;`approval.timeoutMs: Infinity` 立即自动拒;hostWatcher 链被后装实例跳过;裁决段被无条件清空;字符串替换展开 `$&` 等(`vfs_edit` 与提案 replace) | 各是一处条件,合成一个「小修批」 |
-| #27 #28 #29 #30 | flush 超时后卡死的提交占着串行链;IDB 事务出错时以 null 拒绝致配额分支不可达;HTML 工作副本与用户图片共池;导入会话不校验 checkpoints | 持久化一批,动到 `storage.ts` / `vfs.ts` 时 |
+| #27 #28 | flush 超时后卡死的提交占着串行链;IDB 事务出错时以 null 拒绝致配额分支不可达 | ✅ 已由 `storage-backend-hardening`(4.34.0)处理:in-flight commit/flush 等待 pending+in-flight+逻辑操作超时;IDB 错误归一化 `normalizeIdbError` |
+| #29 #30 | HTML 工作副本与用户图片共池;导入会话不校验 checkpoints | 持久化/导入一批,动到 `vfs.ts` / `importSession` 时 |
 | #31 #32 #33 | 并行确认条单槽;回退按钮滞后一轮;清空对话后排队任务自动开跑 | 界面一批 |
 | #51 #52 | softCap 死区致压缩不生效;`contextOptions:false` 被当成空对象 | 上下文一批 |
 | #15 #16 #17 | restore 按字面路径回填冻结值;eval 整体替换漏 `mergeMode` 与重锚定;`protectedCtx` 是创建期常量 | `single-write-commit-pipeline` |

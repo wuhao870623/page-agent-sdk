@@ -211,7 +211,9 @@ flowchart LR
   I -->|否| H
 ```
 
-> 详细压缩策略见 [`context-management.md`](./context-management.md);持久化配额/淘汰/降级见 [`usage-guide.md`](./usage-guide.md)「存储」段与上方流程图。
+ > 详细压缩策略见 [`context-management.md`](./context-management.md);持久化配额/淘汰/降级见 [`usage-guide.md`](./usage-guide.md)「存储」段与上方流程图。
+
+4.34+ `storage-backend-hardening`:逻辑操作级超时(`opTimeoutMs`,commit/load/createSession/updateTitle/deleteSession/scan 共享截止+AbortSignal)、in-flight commit 与 `flush`/`flushStorage`(等待 pending+in-flight 不重复提交;`sync:true` 独立有界等远端镜像)、写失败可观察(`write_failed{target:'primary'|'sync',kind}` 去重 + 启动期 `initLogs` 缓冲 + `SdkEvent storage` + `inspect().storage` 状态 O(1) 读)、`SessionStore` 单层签名去重;组合后端 `createSyncedBackend({primary,mirror})` 实现本地优先 + 远端镜像(轻量队列/墓碑/按会话回退恢复/配额仅降级 primary),`storage` 仍是唯一持久化配置面。细节见 `doc/persistence-schema.md` §1.3-1.4 与 `doc/usage-guide.md` §10。
 
 ---
 
@@ -548,7 +550,7 @@ flowchart LR
 | **数据操作** | 单主对象 `data:{schema,bind}`;schema 校验 + 增量编辑(jsonPath)+ 按路径读 + 快照回退 + **乐观锁(expectedHash)+ 冲突人工介入** + **schema 形状自动白名单**(ZodObject 顶层声明字段隐藏未声明项)+ 高层 `read`(fields/depth 裁剪)+ `write`(批量 patches 原子)+ 大结果外存 vfs |
 | **能力扩展** | 中间件(todos/skills/vfs/summarization/memory/permissions/verify/subagent/usageHints)+ 工具(`defineTool`)+ 技能(`defineSkill` 渐进披露) |
 | **记忆** | 纯内存会话级;summarization 复用 `useContextManager`(滑动窗口 + 摘要 + 关键词召回);`maxMemoryRounds` 防长会话 OOM |
-| **持久化** | 多后端(IndexedDB/WebStorage/Memory)+ 多 agent 隔离 + 全局配额 LRU 淘汰 + 降级内存 |
+| **持久化** | 多后端(IndexedDB/WebStorage/Memory)+ 多 agent 隔离 + 全局配额 LRU 淘汰 + 降级内存;4.34+ 失败事件/超时/写去重/`flushStorage`/`inspect().storage` + `createSyncedBackend` 本地优先+远端镜像 |
 | **响应式** | `bind = reactive() 或普通对象`(工具直接读写 bind,不挂 window;普通对象经 `onEvent('data_change')` 或 `:key` 重渲染);set 子属性不替换引用 → 页面实时更新 |
 | **鲁棒性** | 模型调用重试(网络/429/5xx)+ 停止生成(abort 保留 partial)+ 出错重试 + 冲突挂起自动收口 |
 | **交付** | 框架无关 SDK(vue 打包进)+ 命令式 `mount` + headless(`ui:false`)+ 纯 HTML 集成(`demo/plain.html`) |

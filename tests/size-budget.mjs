@@ -30,16 +30,16 @@ const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..')
 
 /**
  * 构建产物与阈值(字节)。
- * 2026-12-28 重校(contain-untrusted-execution:dom_edit 复用 dompurify 共享净化白名单 → headless 830→872KB;策略同 实测×约 10% → 960KB)
+ * 2026-12-28 重校(storage-backend-hardening:storage 超时/事件/去重/组合后端 → 实测×约 10%:iife 2.6MB / esm 1.6MB / umd 1.3MB / headless 1.05MB / legacy 3.8MB;css 维持 98KB)
  * 2026-12-23 重校(策略:实测 × 约 10% 向上取整;重校前余量:headless 0.3KB / CSS 0.7KB /
  * ESM 10KB / UMD 11KB,legacy 的 e2e 断言另以 3350KB 与 size-check 的 3.55MB 双轨并存)。
  */
 export const PRODUCTS = [
-  { id: 'iife', file: 'dist/page-agent-sdk.iife.js', max: 2.45 * 1024 * 1024, label: 'IIFE 全量(CDN <script> 直引;含 dompurify + overlayscrollbars + design-skill)' },
-  { id: 'esm', file: 'dist/page-agent-sdk.js', max: 1.45 * 1024 * 1024, label: 'ESM(npm import;含 design-skill)' },
-  { id: 'umd', file: 'dist/page-agent-sdk.umd.cjs', max: 1.20 * 1024 * 1024, label: 'UMD(require;含 design-skill)' },
-  { id: 'headless', file: 'dist/page-agent-sdk.headless.js', max: 960 * 1024, label: 'headless ESM(/headless 子路径;纯核心不含 UI/overlayscrollbars,含 design-skill)' },
-  { id: 'legacy', file: 'dist/page-agent-sdk.legacy.js', max: 3.60 * 1024 * 1024, label: 'legacy ESM(/legacy 子路径;es2017 全量打包含 anthropic + design-skill)' },
+  { id: 'iife', file: 'dist/page-agent-sdk.iife.js', max: 2.6 * 1024 * 1024, label: 'IIFE 全量(CDN <script> 直引;含 dompurify + overlayscrollbars + design-skill)' },
+  { id: 'esm', file: 'dist/page-agent-sdk.js', max: 1.6 * 1024 * 1024, label: 'ESM(npm import;含 design-skill)' },
+  { id: 'umd', file: 'dist/page-agent-sdk.umd.cjs', max: 1.3 * 1024 * 1024, label: 'UMD(require;含 design-skill)' },
+  { id: 'headless', file: 'dist/page-agent-sdk.headless.js', max: 1.05 * 1024 * 1024, label: 'headless ESM(/headless 子路径;纯核心不含 UI/overlayscrollbars,含 design-skill)' },
+  { id: 'legacy', file: 'dist/page-agent-sdk.legacy.js', max: 3.8 * 1024 * 1024, label: 'legacy ESM(/legacy 子路径;es2017 全量打包含 anthropic + design-skill)' },
   { id: 'css', file: 'dist/style.css', max: 98 * 1024, label: 'CSS(overlayscrollbars 样式 + 对话框与消息样式)' },
 ]
 

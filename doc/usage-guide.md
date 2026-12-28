@@ -56,7 +56,7 @@ npm install page-agent-sdk zod @langchain/openai @langchain/core
 | CDN · IIFE | `<script src="https://unpkg.com/page-agent-sdk"></script>` → `ChatSdk.createChatSdk({...})` | 零配置,单文件 |
 | 无 UI 子路径 | `import { createChatSdk } from 'page-agent-sdk/headless'` | 自建界面或 Node 运行,体积最小 |
 
-**headless 子路径**是独立打包的精简产物(`dist/page-agent-sdk.headless.js`,ESM ~930KB / gzip ~310KB,主包 ESM ~1.4MB):去掉 markdown 渲染、代码高亮、对话框等 UI 依赖。`createChatSdk` 签名与主包完全一致,只换 `import` 来源,配 `ui: false` 使用。
+**headless 子路径**是独立打包的精简产物(`dist/page-agent-sdk.headless.js`,ESM ~950KB / gzip ~320KB,主包 ESM ~1.4MB):去掉 markdown 渲染、代码高亮、对话框等 UI 依赖。`createChatSdk` 签名与主包完全一致,只换 `import` 来源,配 `ui: false` 使用。
 
 **legacy 子路径**(webpack ≤ 4 / vue-cli 2-3 的老工程):es2017 全量打包产物(`dist/page-agent-sdk.legacy.js`,~3.4MB,`await import()` 懒加载不进首屏),写法是 `const { createChatSdk } = await import('page-agent-sdk/legacy')`。
 
@@ -631,6 +631,31 @@ sdk.resetSession()                   // 重置为全新会话
 
 **数据安全**:恢复会话时如果读不到已存内容(存储未就绪、记录损坏),SDK 会换一个新的会话 id 继续,原对话保持不动;等存储恢复后可用 `switchSession(原 id)` 切回。
 
+**存储可靠性(4.34+)**:
+
+- 选项:`storage: { backend, opTimeoutMs?, flushTimeoutMs?, maxBytes?, maxBytesPerSession?, debounceMs?, evictionWatermark? }`。`opTimeoutMs` 是每逻辑操作(commit/load/createSession/updateTitle/deleteSession/scan)超时,默认 10000(0 关闭);`flushTimeoutMs` 是 flush 调用方等待上界,默认 5000。
+- 等待落盘:`await sdk.flushStorage({ timeoutMs?, sync?, syncTimeoutMs? })`。默认等待本地 pending + 在飞 commit(不重复提交、不 reject,超时经事件留痕);`sync:true` 用独立有限预算等组合后端的远端镜像队列排空。headless `stream()` 后:`sdk.afterRound(); await sdk.flushStorage()`。
+- 状态与事件:`sdk.inspect().storage` → `{ backend, sync, degraded, pendingSync, lastError?, lastErrorAt?, lastSyncAt? }`(O(1));`sdk.on(cb)`/`onEvent` 收到 `{ type: 'storage', event }`(`write_failed` / `degraded` / `evicted` / `quota`,不含高频 `flush`);`debugLogs` 记 `storage_*` stage。
+- 本地优先 + 远端镜像:把组合后端放进 `storage.backend`(本地始终主,远端异步镜像;本地缺失仅按 `session.id`/`switchSession(id)` 回退恢复,`listSessions` 只读本地):
+
+```ts
+import { createChatSdk, createSyncedBackend } from 'page-agent-sdk'
+
+createChatSdk({
+  id: 'editor',
+  storage: {
+    dbName: 'my-app',
+    backend: createSyncedBackend({
+      primary: 'indexed',                 // 本地(内置类型或自定义 StorageBackend)
+      mirror: myRemoteBackend,            // 远端实现 get/set/del/scan/clearPrefix
+      dbName: 'my-app',
+      fallbackTimeoutMs: 3000,
+    }),
+    opTimeoutMs: 10000,
+  },
+})
+```
+
 **多个 AI 共存**:每个 `createChatSdk` 传不同的 `id` 即互相隔离(各自的数据、历史、工具)。想让同页多个对话框共享同一个 AI,用相同的 `id` 加 `shareContext: true`。
 
 **用户在对话框里创建的 skill** 单独持久化(默认 IndexedDB),与 `storage` 开关无关;用 `skillStorage: { id: 'shared' }` 可让多个页面共享,`skillStorage: false` 关闭。
@@ -716,7 +741,7 @@ i18n: {
 | 页面协作 | `notifyHostChange()` · `setQuote()` · `clearQuote()` · `resolveProposal()` · `resolveAction()` · `resolveConflict()` |
 | 观测调试 | `hook(handler)` · `inspect()` · `inspectContext()` · `debugLogs` · `exportDiagnostics()` |
 
-`stream()` 不自动落盘:自建界面用流式时,每轮结束后调一次 `sdk.afterRound()`(`send()` 会自动调)。
+`stream()` 不自动落盘:自建界面用流式时,每轮结束后调一次 `sdk.afterRound()`,需要确认落盘时再 `await sdk.flushStorage()`(`send()` 会自动调)。
 
 ---
 

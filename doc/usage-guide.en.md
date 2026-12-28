@@ -56,7 +56,7 @@ npm install page-agent-sdk zod @langchain/openai @langchain/core
 | CDN · IIFE | `<script src="https://unpkg.com/page-agent-sdk"></script>` → `ChatSdk.createChatSdk({...})` | Zero config, single file |
 | No-UI subpath | `import { createChatSdk } from 'page-agent-sdk/headless'` | Custom UI or Node, smallest bundle |
 
-The **headless subpath** is a separately built lean bundle (`dist/page-agent-sdk.headless.js`, ESM ~930KB / gzip ~310KB vs main ESM ~1.4MB): it drops UI-only dependencies (markdown rendering, code highlighting, the chat dialog). The `createChatSdk` signature is identical to the main package — only the import source changes. Use it with `ui: false`.
+The **headless subpath** is a separately built lean bundle (`dist/page-agent-sdk.headless.js`, ESM ~950KB / gzip ~320KB vs main ESM ~1.4MB): it drops UI-only dependencies (markdown rendering, code highlighting, the chat dialog). The `createChatSdk` signature is identical to the main package — only the import source changes. Use it with `ui: false`.
 
 The **legacy subpath** (for webpack ≤ 4 / vue-cli 2-3 projects): an es2017 fully-bundled artifact (`dist/page-agent-sdk.legacy.js`, ~3.4MB, lazy-loaded via `await import()` so it never enters your first-screen bundle). Write `const { createChatSdk } = await import('page-agent-sdk/legacy')`.
 
@@ -631,6 +631,31 @@ sdk.resetSession()                   // reset to a fresh session
 
 **Data safety**: if stored content can't be read while restoring a session (storage not ready, corrupted record), the SDK continues under a *new* session id and leaves the original conversation untouched; once storage recovers, `switchSession(originalId)` switches back.
 
+**Storage reliability (4.34+)**:
+
+- Options: `storage: { backend, opTimeoutMs?, flushTimeoutMs?, maxBytes?, maxBytesPerSession?, debounceMs?, evictionWatermark? }`. `opTimeoutMs` bounds each logical operation (`commit`/`load`/`createSession`/`updateTitle`/`deleteSession`/`scan`; default 10000, 0 disables); `flushTimeoutMs` is the caller wait cap for flush (default 5000).
+- Waiting for persistence: `await sdk.flushStorage({ timeoutMs?, sync?, syncTimeoutMs? })`. Default waits for local pending + in-flight commits (never re-submits, never rejects; timeouts are reported via events); `sync: true` uses a separate bounded budget to drain the composite backend's remote mirror queue. After headless `stream()`: `sdk.afterRound(); await sdk.flushStorage()`.
+- Status and events: `sdk.inspect().storage` → `{ backend, sync, degraded, pendingSync, lastError?, lastErrorAt?, lastSyncAt? }` (O(1)); `sdk.on(cb)`/`onEvent` receives `{ type: 'storage', event }` (`write_failed` / `degraded` / `evicted` / `quota`; high-frequency `flush` is not forwarded); `debugLogs` records `storage_*` stages.
+- Local-first with remote mirror: pass a composite backend as `storage.backend` (local stays primary and the mirror runs asynchronously; a missing local session is restored from the mirror only via explicit `session.id` / `switchSession(id)`; `listSessions` reads local only):
+
+```ts
+import { createChatSdk, createSyncedBackend } from 'page-agent-sdk'
+
+createChatSdk({
+  id: 'editor',
+  storage: {
+    dbName: 'my-app',
+    backend: createSyncedBackend({
+      primary: 'indexed',                 // built-in type or a custom StorageBackend
+      mirror: myRemoteBackend,            // implements get/set/del/scan/clearPrefix
+      dbName: 'my-app',
+      fallbackTimeoutMs: 3000,
+    }),
+    opTimeoutMs: 10000,
+  },
+})
+```
+
 **Several AIs on one page**: a different `id` per `createChatSdk` keeps them isolated (data, history, tools). To let several dialogs share one AI, use the same `id` plus `shareContext: true`.
 
 **Skills created by the user in the dialog** are persisted separately (IndexedDB by default), independent of `storage`: `skillStorage: { id: 'shared' }` shares them across pages, `skillStorage: false` turns it off.
@@ -716,7 +741,7 @@ i18n: {
 | Page cooperation | `notifyHostChange()` · `setQuote()` · `clearQuote()` · `resolveProposal()` · `resolveAction()` · `resolveConflict()` |
 | Observability | `hook(handler)` · `inspect()` · `inspectContext()` · `debugLogs` · `exportDiagnostics()` |
 
-`stream()` does not persist automatically: in a custom UI using streaming, call `sdk.afterRound()` after each turn (`send()` does it for you).
+`stream()` does not persist automatically: in a custom UI using streaming, call `sdk.afterRound()` after each turn and `await sdk.flushStorage()` when you need confirmation (`send()` does it for you).
 
 ---
 

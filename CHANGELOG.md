@@ -4,6 +4,18 @@
 
 ## [Unreleased]
 
+## [4.34.0] - 2026-12-28
+
+> 定级 **minor**:全部为公共面加法(OpenSpec change `storage-backend-hardening`):`StorageConfig.opTimeoutMs`、`StorageBackend` 可选 `ready?/meta?/signal?`、`StorageEvent.write_failed`、`StorageKind`/`StorageStatus`/`StorageBackendMeta`、`SessionStore.getStatus?()`/`flush(timeoutMs?)`、`ChatSdk.flushStorage`、`SdkEvent{type:'storage'}`、导出 `createSyncedBackend`;并修复 deferred #27(in-flight/flush)与 #28(IDB null 错误)。
+
+### Added
+
+- **存储后端可靠性 + 本地优先/远端镜像组合后端(storage-backend-hardening,4.34.0)**:① 写失败可观察:非配额写失败/超时、`createSession`/`updateTitle`、`deleteSession.clearPrefix` 与 mirror 失败发 `StorageEvent.write_failed{target:'primary'|'sync',kind:StorageKind,error,timeout?}`,按 `(target,agentId,sessionId,kind)` 连续失败去重、成功复位;`createChatSdk` 写 `debugLogs`(stage `storage_write_failed`/`storage_degraded`/`storage_evicted`/`storage_quota`,启动期入 `initLogs` 缓冲)并外发 `SdkEvent{type:'storage',event}`(不含高频 `flush`);② 逻辑操作级超时:`StorageConfig.opTimeoutMs`(默认 10000;commit/load/createSession/updateTitle/deleteSession/scan 共享单 deadline + `AbortSignal`,0 关闭),`StorageBackend` 五方法可选 `signal?`/`ready?`/`meta?`,残缺对象后端抛 `TypeError`;③ in-flight commit 跟踪与 `flush(timeoutMs?)` 等待 pending+in-flight 不重复提交;`deleteSession` 先等在途落定(有界);④ 写去重下沉 `SessionStore` 单层(每 fullKey 签名 len+hash,成功才更新,配额/失败不更新,`load` 播种,删除/淘汰/clearPrefix 清;空标记照常覆写);⑤ `SessionStore.getStatus?()` / `inspect().storage`(`backend/sync/degraded/pendingSync/lastError?/lastErrorAt?/lastSyncAt?`,O(1))与 `sdk.flushStorage({sync?,timeoutMs?,syncTimeoutMs?})`;⑥ 导出 `createSyncedBackend({primary,mirror,dbName?,fallbackRead?,fallbackTimeoutMs?,mirrorTimeoutMs?,onEvent?})`:本地优先写、mirror 后台会话串行轻量队列(仅 op 元数据,持久化保留前缀 `v:1::__pg_sync__::<dbName>::state` + 墓碑)、显式删除镜像/淘汰只清本地保留远端备份、`listSessions` 只读本地、显式 `session.id`/`switchSession(id)` 按会话回退恢复(超配额/损坏按既有语义)、primary 配额降级保留 mirror/队列;⑦ 并入 deferred #27(in-flight/flush)与 #28(IDB null 错误归一化)。
+
+### Test Counts
+
+- selftest 4664 → **4777**(新 `sec-152` 113 条:类型/残缺后端/IDB 错误归一化 / 逻辑超时 / in-flight & flush / delete 竞态 / 写去重 / 事件去重与状态 / 组合后端全链路);e2e 1473 → **1500**(新 `storage-sync` 27 条:flushStorage / inspect().storage / 启动期故障日志 / 组合后端本地优先·失败事件·恢复补同步·远端恢复·损坏不 fallback / 普通自定义后端回归);browser 204 → **204**(不变)。
+
 ## [4.33.1] - 2026-12-28
 
 > 定级 **patch**:全部为缺陷修复(OpenSpec change `memory-architecture-fixes`);无新增配置项/公共类型变化。

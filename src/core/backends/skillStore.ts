@@ -13,9 +13,8 @@
  *   便于单条增删改(无需读-改-写整集合)。
  */
 import {
-  createIdbBackend,
+  createBuiltinBackend,
   createMemoryBackend,
-  createWebStorageBackend,
   isQuotaError,
   type StorageBackend,
   type StorageBackendType,
@@ -86,26 +85,11 @@ export function createSkillStore(config: SkillStoreConfig = {}): SkillStore {
     readyResolve = r
   })
 
-  // 启动:按 backend 类型选后端;不可用降级 memory(永不冒泡)
+  // 启动:按 backend 类型选后端(共享 createBuiltinBackend);不可用降级 memory(永不冒泡)
   ;(async () => {
     try {
-      if (backendType === 'indexed') {
-        if (typeof indexedDB === 'undefined') throw new Error('indexedDB 不可用')
-        backend = await createIdbBackend(dbName)
-        readyResolve(true)
-      } else if (backendType === 'session') {
-        if (typeof sessionStorage === 'undefined') throw new Error('sessionStorage 不可用')
-        backend = createWebStorageBackend(sessionStorage)
-        readyResolve(true)
-      } else if (backendType === 'local') {
-        if (typeof localStorage === 'undefined') throw new Error('localStorage 不可用')
-        backend = createWebStorageBackend(localStorage)
-        readyResolve(true)
-      } else {
-        // 'memory':显式内存后端(非持久,ready=false)
-        backend = createMemoryBackend()
-        readyResolve(false)
-      }
+      backend = await createBuiltinBackend(backendType, dbName)
+      readyResolve(backendType !== 'memory')
     } catch {
       backend = createMemoryBackend()
       readyResolve(false)

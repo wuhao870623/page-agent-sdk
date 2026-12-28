@@ -6,7 +6,7 @@ import {
   createVerifyMiddleware, createWriteBackCheck,
   createApprovalMiddleware, createHumanConfirmTool, createHumanConfirmMiddleware,
   createCheckpointManager, createCheckpointMiddleware, createUsageHintsMiddleware, createVfs,
-  createSessionStore, createMemoryBackend, createWebStorageBackend, isQuotaError,
+  createSessionStore, createMemoryBackend, createWebStorageBackend, createSyncedBackend, isQuotaError,
   createDataOps, fetchDocTools, fetchTools, defineDataToolset, selectBuiltinTools,
   jpEval, searchJson, runSandboxedScript,
   toolError, zodError, jsonParseError, formatZodIssues,
@@ -25,6 +25,7 @@ import type {
   McpServerConfig, McpTransport, McpConnection,
   ContextPreset, ContextManagerOptions, CompressionStats,
   ModelCaps, StorageConfig, StorageBackendType, SessionStore, SessionMeta, SessionSnapshot, StorageEvent, StorageBackend,
+  StorageKind, StorageStatus, StorageBackendMeta, CreateSyncedBackendOptions,
   CreateAgentOptions, DebugLog, PermissionRule, PermissionOp,
   DialogIcons, DialogConfig,
 } from '../types/index'
@@ -37,7 +38,7 @@ export const _v = {
   createVerifyMiddleware, createWriteBackCheck, createApprovalMiddleware,
   createHumanConfirmTool, createHumanConfirmMiddleware,
   createCheckpointManager, createCheckpointMiddleware, createUsageHintsMiddleware, createVfs,
-  createSessionStore, createMemoryBackend, createWebStorageBackend, isQuotaError,
+  createSessionStore, createMemoryBackend, createWebStorageBackend, createSyncedBackend, isQuotaError,
   createDataOps, fetchDocTools, fetchTools, defineDataToolset, selectBuiltinTools,
   jpEval, searchJson, runSandboxedScript, toolError, zodError, jsonParseError, formatZodIssues,
   resolveModelCaps, estimateTokens, offloadThresholdChars, offloadPassThroughChars,
@@ -60,6 +61,7 @@ export type _T = {
   v2: ContextPreset; w2: ContextManagerOptions; x2: CompressionStats;
   y2: ModelCaps;
   z3: StorageConfig; a3: StorageBackendType; b3: SessionStore; c3: SessionMeta; d3: SessionSnapshot; e3: StorageEvent; f3: StorageBackend;
+  k3: StorageKind; l3: StorageStatus; m3: StorageBackendMeta; n3: CreateSyncedBackendOptions;
   g3: CreateAgentOptions; h3: DebugLog; i3: PermissionRule; j3: PermissionOp;
 }
 
@@ -102,7 +104,7 @@ export const _sbt2: StorageBackendType = 'memory'
 export const _sdkMethods: Pick<ChatSdk,
   | 'mount' | 'messages' | 'unmount' | 'hide' | 'show'
   | 'send' | 'switchSession' | 'stream' | 'inspect'
-  | 'getMission' | 'setMission' | 'restoreLastCheckpoint' | 'listCheckpoints' | 'batch'
+  | 'getMission' | 'setMission' | 'restoreLastCheckpoint' | 'listCheckpoints' | 'batch' | 'flushStorage'
   | 'hook' | 'setData' | 'getData'
   | 'setSkills' | 'addSkill' | 'removeSkill' | 'listUserSkills' | 'getUserSkill' | 'invalidateSkillCache'
   | 'exportData' | 'importData' | 'usage' | 'pendingConflict' | 'resolveConflict'

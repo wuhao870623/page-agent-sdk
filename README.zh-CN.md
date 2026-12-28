@@ -6,7 +6,7 @@
 
 [![npm](https://img.shields.io/npm/v/page-agent-sdk.svg)](https://www.npmjs.com/package/page-agent-sdk)
 [![license](https://img.shields.io/badge/license-ISC-blue.svg)](https://github.com/wuhao870623/page-agent-sdk/blob/master/LICENSE)
-[![tests](https://img.shields.io/badge/self%20tests-4664%20asserts-brightgreen.svg)](#自测)
+[![tests](https://img.shields.io/badge/self%20tests-4777%20asserts-brightgreen.svg)](#自测)
 
 ---
 
@@ -234,9 +234,9 @@ cp -R <仓库路径>/skills/page-agent-sdk-integrate ~/.claude/skills/
 | 产物 | 文件 | 适用场景 | 大小 |
 |---|---|---|---|
 | ESM(peer 外置) | `dist/page-agent-sdk.js` | npm 或 esm.sh `import`,模块化宿主推荐 | ~1.4 MB |
-| UMD | `dist/page-agent-sdk.umd.cjs` | Node/老 bundler `require` | ~1.1 MB |
+| UMD | `dist/page-agent-sdk.umd.cjs` | Node/老 bundler `require` | ~1.2 MB |
 | IIFE(全量单文件) | `dist/page-agent-sdk.iife.js` | CDN `<script>` 直引,零配置 | ~2.3 MB |
-| **headless ESM**(无 UI 层) | `dist/page-agent-sdk.headless.js` | `page-agent-sdk/headless` —— `ui:false` 自建 UI 纯核心 | **~930 KB** |
+| **headless ESM**(无 UI 层) | `dist/page-agent-sdk.headless.js` | `page-agent-sdk/headless` —— `ui:false` 自建 UI 纯核心 | **~950 KB** |
 | **legacy ESM**(es2017 全量打包) | `dist/page-agent-sdk.legacy.js` | `page-agent-sdk/legacy` —— **webpack ≤4 / vue-cli 2-3 老构建链宿主**:`await import('page-agent-sdk/legacy')` 懒加载 chunk,零 transpile/零 peer | **~3.4 MB** |
 
 子路径入口:
@@ -248,7 +248,7 @@ cp -R <仓库路径>/skills/page-agent-sdk-integrate ~/.claude/skills/
 | `page-agent-sdk/query` | `jpEval` / `searchJson` / 沙箱等纯函数 | 只要 JSON 查询与路径工具 |
 | `page-agent-sdk/llm` | `createProxyLlm` | 只要代理 LLM 连接 |
 
-- **headless(`ui:false`)**:不渲染内置对话框,自渲染 `agent.messages`。要最精简 bundle,从 **headless 子路径** 引入 —— `import { createChatSdk } from 'page-agent-sdk/headless'`(ESM ~930KB vs 主包 ~1.4MB;去掉运行时从不使用的 marked/highlight.js/overlayscrollbars/ChatDialog —— dompurify 保留给 dom_edit HTML 净化)。
+- **headless(`ui:false`)**:不渲染内置对话框,自渲染 `agent.messages`。要最精简 bundle,从 **headless 子路径** 引入 —— `import { createChatSdk } from 'page-agent-sdk/headless'`(ESM ~950KB vs 主包 ~1.4MB;去掉运行时从不使用的 marked/highlight.js/overlayscrollbars/ChatDialog —— dompurify 保留给 dom_edit HTML 净化)。
 - **关闭无用能力**:`capabilities:{ dataOps:false, fetch:false, planning:false, skills:false, vfs:false, summarization:false, memory:false, subagent:false }` —— 移除对应工具 schema 与中间件(省 token)。
 - **CDN 用 esm.sh**:`import { createChatSdk } from 'https://esm.sh/page-agent-sdk'` —— peer 由 esm.sh 自动解析去重。
 - **依赖说明**:`@langchain/openai`、`@langchain/core` 与 `zod` 为必需 peer;`@langchain/anthropic`、`@modelcontextprotocol/sdk` 仅在用到时动态加载。
@@ -256,8 +256,8 @@ cp -R <仓库路径>/skills/page-agent-sdk-integrate ~/.claude/skills/
 ## 自测
 
 ```bash
-npm test             # 单元/集成自测(4664 断言,不依赖 LLM)
-npm run test:e2e     # 集成层 e2e(node 跑构建产物 dist,1473 项)
+npm test             # 单元/集成自测(4777 断言,不依赖 LLM)
+npm run test:e2e     # 集成层 e2e(node 跑构建产物 dist,1500 项)
 npm run test:browser # 浏览器 E2E(Playwright + mock LLM,204 项)
 ```
 

@@ -262,7 +262,8 @@ export type SdkEvent =
    * 「允许并不再询问(本会话)」入口授权时出现(与 grants.add 同源);choice 为字符串形裁决
    * (RHC 选项文本)截 60 字符;授权直通(grants 命中免确认)不产本事件。
    */
-  | { type: 'approval_resolved'; toolName: string; approved: boolean; granted?: boolean; choice?: string; via: 'user' | 'timeout' | 'abort' };
+  | { type: 'approval_resolved'; toolName: string; approved: boolean; granted?: boolean; choice?: string; via: 'user' | 'timeout' | 'abort' }
+  | { type: 'storage'; event: StorageEvent };
 
 /** token 用量(OpenAI 协议字段名) */
 export interface TokenUsage {
@@ -803,6 +804,8 @@ export interface AgentInfo {
   };
   /** 会话级 checkpoint 装载状态(未开启 → undefined) */
   checkpoints?: { enabled: boolean; auto: boolean; list: CheckpointMeta[] };
+  /** 存储状态反射(backend/sync/degraded/pendingSync/lastError/lastErrorAt/lastSyncAt;storage:false → undefined) */
+  storage?: StorageStatus;
   /** 上下文构成快照(context-inspector;每轮 wrapModelCall 覆盖;capabilities.contextInspector:false → undefined) */
   context?: ContextSnapshot;
 }
@@ -1269,6 +1272,8 @@ export declare function createCheckpointMiddleware(mgr: CheckpointManager): any;
 
 // ===== 持久化存储 =====
 export type StorageBackendType = 'indexed' | 'session' | 'local' | 'memory';
+/** 快照 kind 与存储写入类型(故障事件/队列元数据用) */
+export type StorageKind = 'messages' | 'vfs' | 'todos' | 'memory' | 'checkpoints' | 'usage' | 'mission' | 'workingMemory' | 'focus' | 'planConfirmation' | '__meta__' | '__session__';
 export interface StorageConfig {
   /** 后端类型,默认 'indexed';也可传自定义 StorageBackend 实例(服务端持久化注入点:实现 get/set/del/scan/clearPrefix 指向 REST API) */
   backend?: StorageBackendType | StorageBackend;
@@ -1278,8 +1283,41 @@ export interface StorageConfig {
   maxBytesPerSession?: number;
   evictionWatermark?: number;
   debounceMs?: number;
-  /** flush 单项落盘超时 ms(默认 5000):IDB 事务卡死不拖死 flush 调用方,超时项留待后续 flush/pagehide 重试 */
+  /** flush 调用方等待上界 ms(默认 5000):超时先放行调用方,操作继续在途至 opTimeout */
   flushTimeoutMs?: number;
+  /** 每逻辑操作超时 ms(默认 10000;仅有限正数生效,0/负/NaN/Infinity=关闭,上界 2^31-1) */
+  opTimeoutMs?: number;
+}
+/** 组合后端(createSyncedBackend)选项 */
+export interface CreateSyncedBackendOptions {
+  /** 本地主后端:内置类型(经 dbName 创建)或 StorageBackend 实例 */
+  primary: StorageBackendType | StorageBackend;
+  /** 远端镜像后端 */
+  mirror: StorageBackend;
+  /** 库名(默认 'chat-sdk');与 StorageConfig.dbName 不一致时 createSessionStore 抛错 */
+  dbName?: string;
+  /** 仅影响显式 load 的本地缺失恢复,默认 true */
+  fallbackRead?: boolean;
+  /** 远端补缺总预算 ms(默认 3000;仅有限正数生效,0 关闭) */
+  fallbackTimeoutMs?: number;
+  /** mirror 单操作超时 ms(默认 10000;仅有限正数生效,0 关闭) */
+  mirrorTimeoutMs?: number;
+  /** 独立使用工厂时的事件回调(与 SessionStore 订阅可并存) */
+  onEvent?: (e: StorageEvent) => void;
+}
+export interface StorageBackendMeta {
+  type?: StorageBackendType | 'custom';
+  sync?: boolean;
+  dbName?: string;
+}
+export interface StorageStatus {
+  backend: StorageBackendType | 'custom';
+  sync: boolean;
+  degraded: boolean;
+  pendingSync: number;
+  lastError?: string;
+  lastErrorAt?: number;
+  lastSyncAt?: number;
 }
 /** Skill 独立持久化存储配置(与 storage 选项分离) */
 export interface SkillStoreConfig {
@@ -1320,13 +1358,18 @@ export type StorageEvent =
   | { type: 'degraded'; reason: string }
   | { type: 'quota'; sessionBytes: number; limit: number }
   | { type: 'evicted'; agentId: string; sessionId: string; bytes: number }
-  | { type: 'flush' };
+  | { type: 'flush' }
+  | { type: 'write_failed'; target: 'primary' | 'sync'; agentId: string; sessionId: string; kind: StorageKind; error: string; timeout?: boolean };
 export interface StorageBackend {
-  get(key: string): Promise<unknown | undefined>;
-  set(key: string, value: unknown): Promise<void>;
-  del(key: string): Promise<void>;
-  scan(prefix: string, cb: (key: string, value: unknown) => boolean | void): Promise<void>;
-  clearPrefix(prefix: string): Promise<void>;
+  get(key: string, signal?: AbortSignal): Promise<unknown | undefined>;
+  set(key: string, value: unknown, signal?: AbortSignal): Promise<void>;
+  del(key: string, signal?: AbortSignal): Promise<void>;
+  scan(prefix: string, cb: (key: string, value: unknown) => boolean | void, signal?: AbortSignal): Promise<void>;
+  clearPrefix(prefix: string, signal?: AbortSignal): Promise<void>;
+  /** 可选:异步后端就绪(如内部打开 IDB);缺省视为立即就绪 */
+  ready?: Promise<boolean>;
+  /** 可选:元数据(组合后端/自定义后端声明主类型与 dbName,供配额默认值与状态反射) */
+  meta?: StorageBackendMeta;
 }
 export interface SessionStore {
   ready: Promise<boolean>;
@@ -1335,10 +1378,12 @@ export interface SessionStore {
   save(agentId: string, sessionId: string, snap: Partial<SessionSnapshot>): Promise<void>;
   /** 更新会话标题(自动从首条 user 消息生成,供历史列表显示) */
   updateTitle(agentId: string, sessionId: string, title: string): Promise<void>;
-  flush(): Promise<void>;
+  flush(timeoutMs?: number): Promise<void>;
   deleteSession(agentId: string, sessionId: string): Promise<void>;
   createSession(agentId: string, title?: string, sessionId?: string): Promise<string>;
   onEvent(cb: (e: StorageEvent) => void): void;
+  /** 宿主状态反射(O(1) 读缓存;可选方法避免源级破坏自定义替身) */
+  getStatus?(): StorageStatus;
   dispose(): void;
 }
 export interface SessionOptions {
@@ -1682,6 +1727,8 @@ export interface ChatSdk {
   stream: (messages: AgentMessage[], onEvent: StreamHandler, signal?: AbortSignal) => Promise<string>;
   /** 显式持久化当前轮(headless 用 sdk.stream 时需手动调:把 messages/vfs/todos 存 store;内置 useChat 经 onPersist 自动调。storage 未开启 → no-op) */
   afterRound(): void;
+  /** 等待持久化落定(默认本地 pending+in-flight;sync:true 有界等待远端 mirror 队列;不 reject) */
+  flushStorage(opts?: { sync?: boolean; timeoutMs?: number; syncTimeoutMs?: number }): Promise<void>;
   /** 清除代码资产复用缓存(重新生成前调,强制子 agent 重新生成而非复用未提交工作副本) */
   clearCodeReuse(): void;
   /** 调试日志(LLM 请求/响应/工具调用/中间件/错误;switchSession/onClear 清空;供 DebugDrawer 或外部消费) */
@@ -2338,6 +2385,7 @@ export declare function createSessionStore(config?: StorageConfig): SessionStore
 export declare function createSessionStoreWithBackend(config: StorageConfig, backend: StorageBackend): SessionStore;
 export declare function createMemoryBackend(): StorageBackend;
 export declare function createWebStorageBackend(storage: Storage): StorageBackend;
+export declare function createSyncedBackend(opts: CreateSyncedBackendOptions): StorageBackend;
 export declare function isQuotaError(err: unknown): boolean;
 /** 创建 Skill 独立持久化存储(与 storage 选项分离;默认 indexedDB,可手动指定 id 跨页复用) */
 export declare function createSkillStore(config?: SkillStoreConfig): SkillStore;

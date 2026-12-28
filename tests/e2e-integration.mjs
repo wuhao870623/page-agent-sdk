@@ -28,6 +28,7 @@ import { run as runCapabilityPacks } from './e2e/capability-packs.mjs'
 import { run as runAuthorizationSurface } from './e2e/authorization-surface.mjs'
 import { run as runModelTextI18n } from './e2e/model-text-i18n.mjs'
 import { run as runMemoryArchitecture } from './e2e/memory-architecture.mjs'
+import { run as runStorageSync } from './e2e/storage-sync.mjs'
 import { run as runHangFeedback } from './e2e/hang-feedback.mjs'
 import { run as runMainSubIsolation } from './e2e/main-sub-isolation.mjs'
 import { run as runSessionIntegrity } from './e2e/session-integrity.mjs'
@@ -75,6 +76,7 @@ const modules = [
   ['authorization-surface', runAuthorizationSurface],
   ['model-text-i18n', runModelTextI18n],
   ['memory-architecture', runMemoryArchitecture],
+  ['storage-sync', runStorageSync],
   ['hang-feedback', runHangFeedback],
   ['main-sub-isolation', runMainSubIsolation],
   ['session-integrity', runSessionIntegrity],

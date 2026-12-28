@@ -89,7 +89,7 @@ import { createUsageHintsMiddleware } from '../harness/usageHints'
 import { invalidatePageReads } from '../harness/readInvalidation'
 import { createPageContextMiddleware } from '../harness/pageContext'
 import { createResourcesPinMiddleware } from '../harness/resourcesPin'
-import { type SessionStore, type SessionSnapshot, type SessionMeta } from '../backends/storage'
+import { type SessionStore, type SessionSnapshot, type SessionMeta, drainSessionStoreSync } from '../backends/storage'
 import { createSkillStore, type SkillStore, type PersistedSkill } from '../backends/skillStore'
 import { makeId } from '../utils/id'
 import { resolveModelCaps, MIN_CONTEXT_WINDOW, tableMaxOutputTokens, lowCapsHint } from '../utils/modelCaps'
@@ -173,6 +173,7 @@ export interface AgentCore {
   emit: SdkEventHandler
   applySnapshot(snap: SessionSnapshot): void
   afterRound(): void
+  flushStorage(opts?: { sync?: boolean; timeoutMs?: number; syncTimeoutMs?: number }): Promise<void>
   clearCodeReuse(): void
   send(message: string, options?: SendOptions): Promise<string>
   switchSession(sessionId?: string): Promise<string>
@@ -420,15 +421,32 @@ function buildCore(options: ChatSdkOptions, agentId: string, hostWatchState?: { 
   const infoTick = ref(0)
 
   // ===== 持久化(默认关闭;赋值后端字符串或配置对象开启)=====
+  /**
+   * 初始化期的 debugLogs 留痕:会话恢复降级/存储事件发生在 agent 构造之前,直接 push 不进 debugLogs ——
+   * 先缓冲,agent 建好后补写(声明前移到 store 订阅之前,storage-backend-hardening)。
+   */
+  const initLogs: Array<{ timestamp: number; type: 'middleware'; data: Record<string, unknown> }> = []
   const store = resolveStorage(options.storage)
   if (store) {
     if (options.debug) store.onEvent((e) => console.log('[page-agent-sdk][storage]', e))
-    // team-audit P1#7:quota 拒写去静默 —— 原唯一消费者是 debug console.log,非 debug 集成方零可观察面
-    // (长会话单会话超 maxBytesPerSession 静默拒写该 kind,刷新回退旧快照无感知;留痕进 debugLogs)
+    // 存储事件统一接入:quota/degraded/evicted/write_failed 写 debugLogs(stage storage_*) + 外发 SdkEvent storage(不含高频 flush)
     store.onEvent((e) => {
+      if (e.type === 'flush') return
+      let entry: { timestamp: number; type: 'middleware'; data: Record<string, unknown> } | undefined
       if (e.type === 'quota') {
-        core.agent?.debugLogs?.value?.push({ timestamp: Date.now(), type: 'middleware', data: { stage: 'storage_quota', sessionBytes: e.sessionBytes, limit: e.limit === Infinity ? 'Infinity' : e.limit } })
+        entry = { timestamp: Date.now(), type: 'middleware', data: { stage: 'storage_quota', sessionBytes: e.sessionBytes, limit: e.limit === Infinity ? 'Infinity' : e.limit } }
+      } else if (e.type === 'degraded') {
+        entry = { timestamp: Date.now(), type: 'middleware', data: { stage: 'storage_degraded', reason: e.reason } }
+      } else if (e.type === 'evicted') {
+        entry = { timestamp: Date.now(), type: 'middleware', data: { stage: 'storage_evicted', agentId: e.agentId, sessionId: e.sessionId, bytes: e.bytes } }
+      } else if (e.type === 'write_failed') {
+        entry = { timestamp: Date.now(), type: 'middleware', data: { stage: 'storage_write_failed', target: e.target, agentId: e.agentId, sessionId: e.sessionId, kind: e.kind, error: e.error, ...(e.timeout ? { timeout: true } : {}) } }
       }
+      if (entry) {
+        if (core.agent?.debugLogs) core.agent.debugLogs.value.push(entry)
+        else initLogs.push(entry)
+      }
+      try { emit({ type: 'storage', event: e } as unknown as SdkEvent) } catch { /* 事件面异常不炸存储通道 */ }
     })
   }
 
@@ -1694,6 +1712,22 @@ function buildCore(options: ChatSdkOptions, agentId: string, hostWatchState?: { 
       sl.persistRuntime()
     },
 
+    /**
+     * 等待持久化落定(宿主控制面):默认等待本地 pending+in-flight(超时 timeoutMs ?? flushTimeoutMs,不 reject;
+     * 超时经 degraded/storage 事件留痕);sync:true 额外以独立有限总预算(默认 5000,不受 opTimeoutMs:0 影响)
+     * 等待组合后端 mirror 队列+在飞排空(失败只留痕不 reject);无 store 快速 resolve。
+     */
+    async flushStorage(opts?: { sync?: boolean; timeoutMs?: number; syncTimeoutMs?: number }): Promise<void> {
+      if (!store) return
+      try { await store.flush(opts?.timeoutMs) } catch { /* flush 自身不 reject;防御 */ }
+      if (opts?.sync) {
+        const budget = opts.syncTimeoutMs !== undefined && Number.isFinite(opts.syncTimeoutMs) && opts.syncTimeoutMs > 0
+          ? Math.min(Math.floor(opts.syncTimeoutMs), 2_147_483_647)
+          : 5000
+        try { await drainSessionStoreSync(store, budget) } catch { /* 同步失败只留痕不 reject */ }
+      }
+    },
+
     /** 清除代码资产复用缓存(vfs 命名空间 holder):重新生成前调,强制子 agent 重新生成而非复用未提交工作副本 */
     clearCodeReuse(): void {
       const s = vfsStore as unknown as { __pgPendingRetry?: Set<string>; __pgLastCheckout?: Map<string, string> }
@@ -2141,6 +2175,7 @@ function buildCore(options: ChatSdkOptions, agentId: string, hostWatchState?: { 
         checkpoints: checkpointMgr
           ? { enabled: true, auto: checkpointAuto, list: checkpointMgr.list() }
           : undefined,
+        storage: store?.getStatus?.(),
       }
     },
     /**
@@ -2289,12 +2324,6 @@ function buildCore(options: ChatSdkOptions, agentId: string, hostWatchState?: { 
       return proposalChannel ? proposalChannel.snapshot() : null
     },
   }
-
-  /**
-   * 初始化期的 debugLogs 留痕(fix-silent-data-loss-followups):会话恢复降级发生在 agent 构造之前,直接 push 不进
-   * debugLogs —— 修前只有 SESSION_RESTORE_FAILED 事件,集成方不挂 onEvent 就零可观察。先缓冲,agent 建好后补写。
-   */
-  const initLogs: Array<{ timestamp: number; type: 'middleware'; data: Record<string, unknown> }> = []
 
   /** 解析会话 id + 载入快照(仅 store 非 null 时) */
   async function resolveAndLoad(): Promise<void> {
@@ -2830,6 +2859,8 @@ export function _createChatSdk(options: ChatSdkOptions, mounter?: DialogMounter)
     stream: (msgs, onEvent, signal) => core.stream(msgs, onEvent, signal),
     /** 显式持久化当前轮(headless sdk.stream 不自动落盘,需手动调;storage 未开启 → no-op) */
     afterRound: core.afterRound,
+    /** 等待持久化落定(默认本地 pending+in-flight;sync:true 有界等待远端 mirror 队列;不 reject) */
+    flushStorage: (opts) => core.flushStorage(opts),
     /** 清除代码资产复用缓存(用户「重新生成」前调):清 vfs 未提交重试集合 + checkout hash,强制子 agent 重新生成而非复用工作副本 */
     clearCodeReuse: () => core.clearCodeReuse(),
     /** 调试日志(供 DebugDrawer 等;switchSession/onClear 清空) */

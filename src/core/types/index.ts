@@ -181,6 +181,8 @@ export type SdkEvent =
   | { type: 'proposal_pending'; id: string; summary: string; added: number; removed: number }
   | { type: 'proposal_resolved'; id: string; outcome: 'applied' | 'discarded'; summary: string }
   | { type: 'action_resolved'; name: string; outcome: 'applied' | 'discarded'; detail?: string }
+  /** 存储事件(quota/degraded/evicted/write_failed;高频 flush 不外发) */
+  | { type: 'storage'; event: import('../backends/storage').StorageEvent }
   /** 裁决收口外发只读事件(4.28):approval 工具确认与 request_human_confirmation 两通道统一;不带 resolve/hold(防双重收口)。
    *  approved=false 统一覆盖拒绝/超时/abort,以 via 区分;granted 仅「允许并不再询问」入口授权时出现(与 grants.add 同源);
    *  choice 为字符串形裁决截 60;授权直通(approval_auto_allowed)不产本事件 */
@@ -332,4 +334,6 @@ export interface AgentInfo {
     auto: boolean
     list: { id: number; label?: string; timestamp: number; messageCount: number }[]
   }
+  /** 存储状态反射(backend/sync/degraded/pendingSync/lastError/lastErrorAt/lastSyncAt;storage:false → undefined) */
+  storage?: import('../backends/storage').StorageStatus
 }
