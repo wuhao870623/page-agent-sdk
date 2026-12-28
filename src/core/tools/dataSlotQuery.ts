@@ -362,6 +362,75 @@ function levenshtein(a: string, b: string): number {
   return dp[n]
 }
 
+/** 正则模式:单个叶子的测试长度上限(字符) —— 限制正则引擎的最坏输入 */
+export const REGEX_MAX_LEAF_CHARS = 2000
+/** 正则模式:整次检索的时间预算(ms;叶子之间检查,超预算停止继续匹配) */
+export const REGEX_TIME_BUDGET_MS = 500
+
+/**
+ * 正则静态复杂度检查(design D7):计算量词嵌套(星高 > 1)—— 嵌套量词(如 (\w+\s?)+ / (.*)*)是
+ * 灾难性回溯的充分条件,直接判不安全。独立纯函数,可单测。
+ */
+export function checkRegexSafety(pattern: string): { safe: boolean; reason?: string } {
+  const stack: Array<{ hasQuantifier: boolean }> = [{ hasQuantifier: false }]
+  const quantifierAt = (pos: number): number => {
+    const c = pattern[pos]
+    if (c === '*' || c === '+' || c === '?') return 1
+    if (c === '{') {
+      const m = /^\{\d+(?:,\d*)?\}/.exec(pattern.slice(pos))
+      if (m) return m[0].length
+    }
+    return 0
+  }
+  let i = 0
+  let inClass = false
+  while (i < pattern.length) {
+    const c = pattern[i]
+    if (c === '\\') { i += 2; continue }
+    if (inClass) { if (c === ']') inClass = false; i++; continue }
+    if (c === '[') { inClass = true; i++; continue }
+    if (c === '(') {
+      let j = i + 1
+      if (pattern[j] === '?') {
+        if (pattern[j + 1] === '<' && pattern[j + 2] !== '=' && pattern[j + 2] !== '!') {
+          const gt = pattern.indexOf('>', j + 2)
+          j = gt > 0 ? gt + 1 : j + 2
+        } else if (pattern[j + 1] === '<') {
+          j += 3
+        } else {
+          j += 2
+        }
+      }
+      stack.push({ hasQuantifier: false })
+      i = j
+      continue
+    }
+    if (c === ')') {
+      const g = stack.pop() ?? { hasQuantifier: false }
+      i++
+      let ql = quantifierAt(i)
+      if (ql > 0) {
+        if (g.hasQuantifier) return { safe: false, reason: '嵌套量词(灾难性回溯风险)' }
+        i += ql
+        if (pattern[i] === '?') i++
+        stack[stack.length - 1].hasQuantifier = true
+        continue
+      }
+      if (g.hasQuantifier) stack[stack.length - 1].hasQuantifier = true
+      continue
+    }
+    const ql = quantifierAt(i)
+    if (ql > 0) {
+      stack[stack.length - 1].hasQuantifier = true
+      i += ql
+      if (pattern[i] === '?') i++
+      continue
+    }
+    i++
+  }
+  return { safe: true }
+}
+
 export function searchJson(
   root: unknown,
   query: string,
@@ -372,15 +441,22 @@ export function searchJson(
   const matchKey = opts.matchKey !== false
   const hits: SearchHit[] = []
   let regex: RegExp | null = null
+  let regexDeadline = 0
   if (mode === 'regex') {
+    const safety = checkRegexSafety(query)
+    if (!safety.safe) {
+      throw new Error(`正则过于复杂:${safety.reason}。请改用普通文本匹配(mode:'substring' 或 'fuzzy'),或去掉嵌套量词(如把 (\\w+\\s?)+ 拆成多个简单匹配)`)
+    }
     try {
       regex = new RegExp(query, 'i')
     } catch (e) {
       throw new Error(`正则表达式无效: ${(e as Error).message}`)
     }
+    regexDeadline = Date.now() + REGEX_TIME_BUDGET_MS
   }
   const walk = (val: unknown, path: string, key?: string) => {
     if (hits.length >= limit) return
+    if (mode === 'regex' && Date.now() > regexDeadline) return  // 时间预算:叶子之间检查,超预算停止继续匹配
     if (val == null) return
     if (typeof val === 'object') {
       if (Array.isArray(val)) {
@@ -415,7 +491,12 @@ function matchLeaf(
   const lower = text.toLowerCase()
   const q = query.toLowerCase()
   if (mode === 'substring') return lower.includes(q) ? 1 : null
-  if (mode === 'regex') return regex && regex.test(text) ? 1 : null
+  if (mode === 'regex') {
+    if (!regex) return null
+    // 叶子测试长度截到上限(design D7 兜底):避免超长字符串把合规正则拖成秒级
+    const t = text.length > REGEX_MAX_LEAF_CHARS ? text.slice(0, REGEX_MAX_LEAF_CHARS) : text
+    return regex.test(t) ? 1 : null
+  }
   if (mode === 'fuzzy') {
     if (lower.includes(q)) return 2
     const d = levenshtein(lower, q)

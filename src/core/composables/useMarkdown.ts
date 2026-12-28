@@ -17,7 +17,7 @@
 import { computed, shallowRef, watch, onScopeDispose, type ShallowRef, type ComputedRef } from 'vue'
 import { marked } from 'marked'
 import hljs from 'highlight.js/lib/common'
-import DOMPurify from 'dompurify'
+import { sanitizeHtmlFragment } from '../tools/htmlSanitize'
 
 export interface CodeBlock {
   lang: string
@@ -66,16 +66,11 @@ function escapeHtml(str: string): string {
     .replace(/>/g, '&gt;')
 }
 
-// sanitize 配置:DOMPurify 默认白名单已剥 onerror/onload 等事件属性 + javascript: 协议 href;
-// data-* 默认放行(DATA_ATTR=true),此处显式 ADD_ATTR data-code/data-lang 双保险 ——
-// MessageContent 的复制/预览/下载按钮依赖这两个属性,防未来默认白名单收紧时静默丢失。
-const SANITIZE_CONFIG: Record<string, unknown> = {
-  ADD_ATTR: ['data-code', 'data-lang', 'target', 'rel'],
-}
-
-/** 净化 marked 输出的 HTML:剥事件属性/危险协议,保留 data-*(code-block 交互)。纯函数,browser E2E 测过滤行为。 */
+// 净化配置已收敛到共享模块 tools/htmlSanitize.ts(contain-untrusted-execution D3):显式标签/属性白名单,
+// 与 dom_edit 写入的 HTML 共用同一份;剥事件属性/危险协议/行内 style/style 标签/表单控件,保留 code-block 的 data-*。
+/** 净化 marked 输出的 HTML:显式白名单 + 任务清单只读复选框例外。纯函数,browser E2E 测过滤行为。 */
 export function sanitizeMarkdownHtml(html: string): string {
-  return DOMPurify.sanitize(html, SANITIZE_CONFIG)
+  return sanitizeHtmlFragment(html)
 }
 
 /**

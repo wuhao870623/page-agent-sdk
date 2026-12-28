@@ -146,6 +146,7 @@ import { run as run_sec_145 } from './modules/sec-145'
 import { run as run_sec_146 } from './modules/sec-146'
 import { run as run_sec_147 } from './modules/sec-147'
 import { run as run_sec_148 } from './modules/sec-148'
+import { run as run_sec_149 } from './modules/sec-149'
 
 // tsx 运行时由 node 提供 process;tsc 静态检查无 @types/node,显式声明其类型
 declare const process: { exit(code?: number): never }
@@ -319,6 +320,7 @@ await run_sec_145(ctx)
 await run_sec_146(ctx)
 await run_sec_147(ctx)
 await run_sec_148(ctx)
+await run_sec_149(ctx)
   console.log(`\n==== ${passed}, ${failed} failed ====`)
   if (failed > 0) process.exit(1)
 })()

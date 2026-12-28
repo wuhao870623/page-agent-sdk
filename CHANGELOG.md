@@ -4,6 +4,32 @@
 
 ## [Unreleased]
 
+## [4.32.0] - 2026-12-28
+
+> 定级 **minor**(OpenSpec change `contain-untrusted-execution`):不可信输入收口 —— 沙箱全局白名单与受保护字段隔离、诊断凭据打码、净化白名单共享 dom_edit、dom_edit 危险闸、抓取/检索有界、围栏每次唯一;不新增配置项,以收紧为主。
+
+> 定级 **minor**(OpenSpec change `contain-untrusted-execution`):不可信输入(模型生成的代码、外部抓取内容、模型回复的 HTML、工具对宿主页面的写入)收口 —— 沙箱改运行时全局白名单 + 受保护字段真值不进沙箱、诊断导出按键名/URL 凭据打码、抓取体积与类型闸、净化改显式白名单并共享给 dom_edit、dom_edit 补五项危险闸、检索正则复杂度限制、围栏标记每次唯一。不新增配置项;以收紧为主,行为变化见 Changed。
+
+### Fixed
+
+- **eval_script 沙箱可外发数据**(评审 #1,`tools/sandbox.ts`/`tools/dataOps.ts`):入口扫描补字符串下标与拼接取名形态(计算成员访问此前零命中);Worker 运行时由「只锁自有属性」改为**全局白名单**(`hardenSandboxGlobal`:白名单外的自有与原型链属性一律访问即抛错,Function 及异步/生成器函数原型上的 `constructor` 置空,Worker 先捕获构造器与发送入口再收敛);transform/query 入参先过占位符投影,受保护字段真值不进沙箱。文档如实写明边界(纵深防御,非针对蓄意脚本的硬安全边界)。
+- **诊断导出明文带出子 agent 的 apiKey 与 URL 凭据**(评审 #36 / #34,`sdk/diagnostics.ts`):凭据类键名(apiKey/accessToken/refreshToken/secret/password/authorization 等,大小写与驼峰/下划线变体不敏感)在所有分区递归打码;URL 查询串凭据打码从 `environment.url` 扩到所有字符串字段并覆盖 `sig` 参数;`tokenCount` 等普通计数字段不受子串误伤。
+- **模型回复的 markdown 净化沿用默认白名单**(评审 #13,`composables/useMarkdown.ts` + 新共享 `tools/htmlSanitize.ts`):改为显式标签/属性白名单,`<style>`、表单控件、`dialog`、`iframe`、嵌入对象、行内 `style`、事件属性与脚本协议全部剥除;GFM 任务清单的只读复选框经钩子保留(其他 `input` 仍剥)。
+- **dom_edit 危险闸可绕过**(评审 #12,`tools/domEdit.ts`):`set_html` 与 `insert` 的 HTML 写入前走与模型回复相同的共享净化;URL 属性先剥首尾/内嵌 C0 控制字符与空白再判协议;`srcdoc` 按可执行内容拒绝;`remove_attr` 不得摘除宿主安全属性(`sandbox`/`integrity`/`nonce`/`crossorigin`/`referrerpolicy`);`set_style` 与 `style` 不得设 `position`/`z-index`;对 SDK 对话框祖先容器执行 `set_html`/`remove` 被拒;insert 危险标签表补 `style`/`form`/`button`/`textarea`/`select`/`dialog`。
+- **search_data 正则模式可冻结页面**(评审 #14,`tools/dataSlotQuery.ts`):新增静态复杂度检查,含嵌套量词(如 `(\w+\s?)+`/`(.*)*`)直接拒绝并建议改用 substring/fuzzy(错误码 `REGEX_TOO_COMPLEX`);通过检查的正则单叶子只匹配前 2000 字符,整次检索套 500ms 时间预算。
+- **不可信围栏可被正文伪造**(评审复现,**`tools/untrustedContent.ts`**):分隔标记每次调用带唯一标识 `--- BEGIN/END UNTRUSTED CONTENT #<id> ---`,正文里与标记同形的行把行首 `---` 换成全角破折号中和;fetch_document 与 RAG untrusted 单源仍逐字符一致。
+- **fetch_document 无体积与类型闸**(评审 #23,`tools/fetchDoc.ts`):流式读取逐段计量,超 2MB 即中止并释放连接(`FETCH_TOO_LARGE`);`content-type` 非文本类(text/JSON/XML/Markdown)拒绝(`FETCH_UNSUPPORTED_TYPE`),回执附修正建议。
+
+### Changed
+
+- **模型回复与 dom_edit 写入的 HTML 受显式白名单约束**:过去放行的 `<style>`/`<form>`/`<input>`/`<dialog>`/`<iframe>`/行内 `style` 等不再通过;dom_edit 的 `srcdoc`、移除 `sandbox` 等安全属性、`position`/`z-index` 样式、对 SDK 祖先的 `set_html`/`remove` 由放行改为拒绝。
+- **围栏文本形态变化**:`fetch_document` 与 RAG untrusted 回执的分隔行由固定 `--- BEGIN/END UNTRUSTED CONTENT ---` 变为带 `#<id>` 的唯一标记(警示行与 trusted 回执不变)。
+- **沙箱脚本边界**:使用全局白名单之外的 API 的脚本会被拒;访问网络/存储/动态代码构造入口(如 `self["fetch"]`)会抛错;读取受保护字段得到的是占位符而非真值。
+
+### 测试计数
+
+- selftest 4424 → **4586**(新增 `sec-149` 161 条 + `sec-140` 围栏快照适配);e2e 1439 不变(围栏断言适配唯一标识);browser 198 → **204**(新增 6 条:xss-sanitize 2 条净化白名单 / docs-demo 2 条 dom_edit 净化与危险闸 / page-demo 2 条沙箱外发拦截与兼容样本)。
+
 ## [4.31.0] - 2026-12-28
 
 > 定级 **minor**:两个 OpenSpec change 同版发布 —— `structure-tool-outcomes`(工具结果结构化成败 `outcome` + 统一错误入口 + 四处纠偏)与 `enforce-write-authorization`(统一工具效果描述 + 权限写按实际触达面/读侧过滤 + 五条授权纠偏);均为公共类型加法 + 行为收紧,不新增配置项。

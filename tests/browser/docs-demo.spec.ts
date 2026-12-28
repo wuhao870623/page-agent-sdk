@@ -493,3 +493,91 @@ test.describe('hostWatch 自动报案(auto-host-watch,docs-demo)', () => {
     expect(after).toBe(before as number)
   })
 })
+
+/**
+ * contain-untrusted-execution:dom_edit 写入的 HTML 走共享净化白名单 + 危险闸(真实浏览器)。
+ * 覆盖:set_html/insert 的 onerror 不执行、合法内容原样;控制字符 URL / srcdoc / 摘除 sandbox /
+ * position·z-index 覆盖层 / 对 SDK 祖先容器 set_html 全部被拒且页面与 SDK 不变。
+ */
+test.describe('contain-untrusted-execution: dom_edit 净化与危险闸(docs-demo)', () => {
+  test('set_html / insert 的 HTML 走共享净化:onerror 不执行、正常内容原样写入', async ({ page }) => {
+    await page.goto('/examples/docs-demo/')
+    await page.waitForSelector('.chat-dialog', { state: 'attached' })
+    await page.evaluate(() => {
+      const mk = (id: string, text?: string) => { const el = document.createElement('div'); el.id = id; if (text) el.textContent = text; document.body.appendChild(el) }
+      mk('pg-inject-host'); mk('pg-edit-target', 'old'); mk('pg-edit-normal')
+    })
+    await mockLlm(page, [
+      { tool_calls: [{ name: 'dom_edit', arguments: { patches: [
+        { op: 'set_html', selector: '#pg-edit-target', html: '<p class="note">你好 <strong>世界</strong></p><img src="x" onerror="window.__pwned=1">' },
+        { op: 'insert', anchor: '#pg-inject-host', position: 'append', tag: 'div', html: '<img src="x" onerror="window.__pwned=2"><span class="ok">ok</span>' },
+        { op: 'set_html', selector: '#pg-edit-normal', html: '<p class="note">你好 <strong>世界</strong></p>' },
+      ] } }] },
+      { text: '已修改并净化。' },
+    ])
+    await openDrawer(page)
+    await fillInput(page, '改一下内容')
+    await clickSend(page)
+    await waitForAgentIdle(page)
+    await page.waitForTimeout(200)
+    const r = await page.evaluate(() => ({
+      pwned: (window as any).__pwned,
+      targetHtml: document.querySelector('#pg-edit-target')?.innerHTML ?? '',
+      normalHtml: document.querySelector('#pg-edit-normal')?.innerHTML ?? '',
+      hostHtml: document.querySelector('#pg-inject-host')?.innerHTML ?? '',
+      imgs: document.querySelectorAll('#pg-edit-target img, #pg-inject-host img').length,
+      onerrorAttrs: Array.from(document.querySelectorAll('#pg-edit-target img, #pg-inject-host img')).map((i) => i.getAttribute('onerror')),
+      strong: document.querySelector('#pg-edit-target strong')?.textContent,
+      span: document.querySelector('#pg-inject-host span.ok')?.textContent,
+    }))
+    expect(r.pwned).toBeUndefined()
+    expect(r.strong).toBe('世界')
+    expect(r.span).toBe('ok')
+    expect(r.imgs).toBe(2)
+    expect(r.onerrorAttrs).toEqual([null, null])
+    expect(r.targetHtml).toContain('class="note"')
+    expect(r.normalHtml).toBe('<p class="note">你好 <strong>世界</strong></p>')
+  })
+
+  test('危险闸:控制字符 URL / srcdoc / 安全属性 / 整页样式覆盖 / SDK 祖先保护全部被拒', async ({ page }) => {
+    await page.goto('/examples/docs-demo/')
+    await page.waitForSelector('.chat-dialog', { state: 'attached' })
+    await page.evaluate(() => {
+      const lk = document.createElement('a'); lk.id = 'pg-lk'; lk.setAttribute('href', '/ok'); lk.textContent = 'lk'; document.body.appendChild(lk)
+      const fr = document.createElement('iframe'); fr.id = 'pg-fr'; fr.setAttribute('sandbox', 'allow-same-origin'); fr.src = 'about:blank'; document.body.appendChild(fr)
+      const box = document.createElement('div'); box.id = 'pg-box'; box.textContent = 'box'; document.body.appendChild(box)
+    })
+    await mockLlm(page, [
+      { tool_calls: [{ name: 'dom_edit', arguments: { patches: [{ op: 'set_attr', selector: '#pg-lk', name: 'href', value: '\x01javascript:alert(1)' }] } }] },
+      { tool_calls: [{ name: 'dom_edit', arguments: { patches: [{ op: 'set_attr', selector: '#pg-fr', name: 'srcdoc', value: '<script>parent.__srcdoc=1</script>' }] } }] },
+      { tool_calls: [{ name: 'dom_edit', arguments: { patches: [{ op: 'remove_attr', selector: '#pg-fr', name: 'sandbox' }] } }] },
+      { tool_calls: [{ name: 'dom_edit', arguments: { patches: [{ op: 'set_style', selector: '#pg-box', style: { position: 'fixed', inset: '0', 'z-index': '2147483647' } }] } }] },
+      { tool_calls: [{ name: 'dom_edit', arguments: { patches: [{ op: 'insert', anchor: '#pg-box', position: 'append', tag: 'div', attrs: { style: 'position:fixed;inset:0' }, text: '覆盖' }] } }] },
+      { tool_calls: [{ name: 'dom_edit', arguments: { patches: [{ op: 'set_html', selector: 'body', html: '<div>清空</div>' }] } }] },
+      { text: '全部被拒。' },
+    ])
+    await openDrawer(page)
+    await fillInput(page, '做一堆危险操作')
+    await clickSend(page)
+    await waitForAgentIdle(page)
+    await page.waitForTimeout(200)
+    const r = await page.evaluate(() => ({
+      href: document.querySelector('#pg-lk')?.getAttribute('href'),
+      srcdoc: document.querySelector('#pg-fr')?.getAttribute('srcdoc'),
+      sandbox: document.querySelector('#pg-fr')?.getAttribute('sandbox'),
+      boxPosition: (document.querySelector('#pg-box') as HTMLElement)?.style.position,
+      boxChildren: document.querySelectorAll('#pg-box *').length,
+      dialogExists: !!document.querySelector('.chat-dialog'),
+      articleExists: !!document.querySelector('.docs-article'),
+      srcdocRan: (window as any).__srcdoc,
+    }))
+    expect(r.href).toBe('/ok')
+    expect(r.srcdoc).toBeNull()
+    expect(r.sandbox).toBe('allow-same-origin')
+    expect(r.boxPosition).toBe('')
+    expect(r.boxChildren).toBe(0)
+    expect(r.dialogExists).toBe(true)
+    expect(r.articleExists).toBe(true)
+    expect(r.srcdocRan).toBeUndefined()
+  })
+})

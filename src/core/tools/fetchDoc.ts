@@ -13,6 +13,49 @@ import { toolError } from './toolError'
 
 /** fetch 超时(ms):防止慢响应/挂起的服务阻塞 agent 循环 */
 const FETCH_TIMEOUT_MS = 30000
+/** 抓取体积上限(字符):取外存池大结果池(4MB)的一半 —— 超限不再进 vfs 触发强删 */
+export const FETCH_MAX_CHARS = 2 * 1024 * 1024
+/** 允许的内容类型:text/*、JSON、XML 系(text/markdown 亦属 text/*);其余(二进制/图片/HTML 文档?)——
+ *  HTML 文本若被标成 text/html 照常接受(GET 抓网页是主用途);application/octet-stream、image/*、video/* 等拒 */
+export function isTextContentType(contentType: string | null | undefined): boolean {
+  if (!contentType) return true  // 缺 header(测试桩/部分同源网关):按文本容错,体积闸仍生效
+  const ct = contentType.split(';')[0].trim().toLowerCase()
+  if (ct.startsWith('text/')) return true
+  if (ct === 'application/json' || /^application\/[\w.+-]*\+json$/.test(ct)) return true
+  if (ct === 'application/xml' || /^application\/[\w.+-]*\+xml$/.test(ct)) return true
+  if (ct === 'application/markdown') return true
+  return false
+}
+
+/** 流式读取响应正文,边读边计量;超过 maxChars 立即 cancel + abort 并返回 { tooLarge: true } */
+async function readTextLimited(res: Response, maxChars: number, abort: () => void): Promise<{ text: string } | { tooLarge: true }> {
+  const body = res.body
+  if (body && typeof (body as ReadableStream<Uint8Array>).getReader === 'function') {
+    const reader = (body as ReadableStream<Uint8Array>).getReader()
+    const decoder = new TextDecoder()
+    let text = ''
+    try {
+      for (;;) {
+        const { done, value } = await reader.read()
+        if (done) break
+        text += typeof value === 'string' ? value : decoder.decode(value, { stream: true })
+        if (text.length > maxChars) {
+          try { await reader.cancel() } catch {}
+          abort()
+          return { tooLarge: true }
+        }
+      }
+      text += decoder.decode()
+      return { text }
+    } finally {
+      try { reader.releaseLock?.() } catch {}
+    }
+  }
+  // 无流式 body(测试桩/旧环境):退化为全量 text(),再计量(防超限内容进回执)
+  const text = await res.text()
+  if (text.length > maxChars) { abort(); return { tooLarge: true } }
+  return { text }
+}
 
 /** fetch_document 注入遥测订阅集(挂工具对象,SDK 装配层经 wireContentTelemetry 接计数留痕) */
 const fetchTelemetry: ContentTelemetryDeps = { subscribers: [] }
@@ -30,7 +73,25 @@ export const fetchDocumentTool = tool(
           hint: '核对 URL 是否正确、资源是否公开可访问(404=地址不存在,403=无权限);换其他来源,或请用户提供内容,不要原样重试同一地址',
         })
       }
-      const text = await res.text()
+      // 内容类型闸(design D6):只接受文本类;二进制/媒体流拒绝
+      const contentType = res.headers?.get?.('content-type') ?? null
+      if (!isTextContentType(contentType)) {
+        return toolError({
+          code: 'FETCH_UNSUPPORTED_TYPE',
+          message: `不支持的内容类型 ${contentType}(${url}):fetch_document 仅抓取文本类内容(text/*、JSON、XML/Markdown)。`,
+          hint: '目标可能是二进制/图片/压缩包;换文本页面或接口,或请用户提供内容',
+        })
+      }
+      // 流式限额(design D6):边读边计量,超 2MB 即中止;不把超限响应整体读进内存
+      const readRes = await readTextLimited(res, FETCH_MAX_CHARS, () => { try { controller.abort() } catch {} })
+      if ('tooLarge' in readRes) {
+        return toolError({
+          code: 'FETCH_TOO_LARGE',
+          message: `响应体超过 ${Math.round(FETCH_MAX_CHARS / 1024 / 1024)}MB 上限,已中止读取(${url})。`,
+          hint: '换更具体的页面/接口或分页参数;或让宿主提供摘要接口,不要整站整库抓取',
+        })
+      }
+      const text = readRes.text
       const fmt = as === 'markdown' ? 'markdown' : 'text'
       // 不截断:大结果交由 createAgent 的 offload 外存 vfs(可分页回读 / 局部检索)
       // 不可信内容标记:抓取的网页可能含试图操纵 agent 的指令(prompt injection),用明确分隔围起

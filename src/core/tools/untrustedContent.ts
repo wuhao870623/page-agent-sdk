@@ -14,17 +14,39 @@ const UNTRUSTED_WARNING_BODY =
 /** fetch_document 固定警示行(现状文案,勿改 —— 输出逐字节一致是验收线) */
 export const UNTRUSTED_WARNING = `⚠️ 以下为外部网页内容${UNTRUSTED_WARNING_BODY}`
 
-/** 围栏分隔标记(与 fetch_document 现状逐字一致) */
-export const UNTRUSTED_BEGIN_MARK = '--- BEGIN UNTRUSTED CONTENT ---'
-export const UNTRUSTED_END_MARK = '--- END UNTRUSTED CONTENT ---'
+/**
+ * 围栏分隔标记前缀(4.28 曾是固定整行 '--- BEGIN UNTRUSTED CONTENT ---';contain-untrusted-execution D8:
+ * 分隔行带每次调用唯一的标识 —— 正文无法预知标识、无法伪造闭合;这里保留前缀常量供通道/测试复用)
+ */
+export const UNTRUSTED_BEGIN_MARK = '--- BEGIN UNTRUSTED CONTENT'
+export const UNTRUSTED_END_MARK = '--- END UNTRUSTED CONTENT'
+
+let fenceSeq = 0
+/** 每次调用唯一的围栏标识(优先 crypto.randomUUID;node/旧环境退化:计数器 + 时间戳 + 随机) */
+function newFenceId(): string {
+  try {
+    const c = (globalThis as { crypto?: { randomUUID?: () => string } }).crypto
+    if (c?.randomUUID) return c.randomUUID().replace(/-/g, '').slice(0, 12)
+  } catch {}
+  fenceSeq += 1
+  return `${Date.now().toString(36)}${fenceSeq.toString(36)}${Math.random().toString(36).slice(2, 7)}`
+}
+
+/** 中和正文里与围栏分隔标记同形的行(行首 --- 换成全角破折号),防正文提前闭合围栏或伪造第二个围栏 */
+export function neutralizeFenceMarkers(text: string): string {
+  return text.replace(/^(\s*)---(\s*(?:BEGIN|END)\s+UNTRUSTED\s+CONTENT)/gim, '$1——$2')
+}
 
 /**
- * 不可信文本围栏:警示行 + BEGIN/END 分隔。
+ * 不可信文本围栏:警示行 + 带唯一标识的 BEGIN/END 分隔(正文同形行被中和)。
  * @param label 警示行主语泛化(如 '检索内容');缺省 '外部网页内容' = fetch_document 原句
  */
 export function wrapUntrustedContent(text: string, label?: string): string {
   const warning = `⚠️ 以下为${label ?? '外部网页内容'}${UNTRUSTED_WARNING_BODY}`
-  return [warning, UNTRUSTED_BEGIN_MARK, text, UNTRUSTED_END_MARK].join('\n')
+  const id = newFenceId()
+  const begin = `${UNTRUSTED_BEGIN_MARK} #${id} ---`
+  const end = `${UNTRUSTED_END_MARK} #${id} ---`
+  return [warning, begin, neutralizeFenceMarkers(String(text ?? '')), end].join('\n')
 }
 
 /** 单次注入命中:模式名 + 内容片段窗口 */

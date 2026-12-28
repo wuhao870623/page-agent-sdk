@@ -20,7 +20,8 @@
 import { tool } from '@langchain/core/tools'
 import { annotateToolEffect, BUILTIN_TOOL_EFFECTS } from '../harness/toolEffect'
 import { z } from 'zod'
-import { isInsideSdkUi } from '../utils/sdkDom'
+import { isInsideSdkUi, SDK_UI_SELECTOR } from '../utils/sdkDom'
+import { sanitizeHtmlFragment } from './htmlSanitize'
 import { toolErrorText } from './toolError'
 
 /** 快照标记属性(打在受影响根元素上;restore 按 id 找回替换,元素被祖先整体替换时报 STALE) */
@@ -32,20 +33,38 @@ const MAX_SNAPSHOT_BYTES = 256 * 1024
 /** insert/move 的相对位置(replace = 换掉 anchor 本身) */
 const POSITION_ENUM = z.enum(['before', 'after', 'prepend', 'append', 'replace'])
 
-/** 危险标签(insert/replace 拒):script = 可执行;link/meta/iframe = 页面行为面,v1 收敛 */
-const DENY_TAGS = new Set(['script', 'iframe', 'object', 'embed', 'link', 'meta', 'base'])
-/** 危险属性名(所有写 attr 路径拒):on* 事件 = 内联脚本;javascript: URL 在值校验里拦 */
+/** 危险标签(insert/replace 拒):script = 可执行;link/meta/iframe = 页面行为面;style/form 控件/dialog 同净化白名单 */
+const DENY_TAGS = new Set(['script', 'iframe', 'object', 'embed', 'link', 'meta', 'base', 'style', 'form', 'button', 'textarea', 'select', 'dialog'])
+/** 危险属性名(所有写 attr 路径拒):on* 事件 = 内联脚本;srcdoc = 整段可执行文档 */
 const DENY_ATTR_NAME_RE = /^on\w+$/i
-/** URL 型属性值拒 javascript:/vbscript: 前缀(大小写/空白容忍) */
+/** URL 型属性值拒 javascript:/vbscript: 前缀(先按浏览器解析规则剥掉 C0 控制字符与空白) */
 const URL_ATTRS = new Set(['href', 'src', 'action', 'formaction', 'xlink:href', 'data'])
+/** 不得被 remove_attr 摘除的宿主安全属性 */
+const SAFETY_ATTRS = new Set(['sandbox', 'integrity', 'nonce', 'crossorigin', 'referrerpolicy'])
+/** 行内样式不得设置的属性(会覆盖整页) */
+const DENY_STYLE_PROPS = new Set(['position', 'z-index'])
 function isDangerousUrl(value: string): boolean {
-  return /^\s*(javascript|vbscript)\s*:/i.test(value)
+  // WHATWG URL 解析会剥掉首尾 C0 控制字符/空白(并在 scheme 内忽略 tab/换行)→ 先去掉全部 [\u0000-\u0020] 再判协议
+  const norm = String(value).replace(/[\u0000-\u0020]+/g, '')
+  return /^(javascript|vbscript)\s*:/i.test(norm)
 }
 
 /** 属性名校验(on* 拒;返回错误文案或 null) */
 function checkAttrName(name: string): string | null {
   if (!name || !/^[a-zA-Z_:][-a-zA-Z0-9_:.]*$/.test(name)) return `非法属性名 "${name}"`
   if (DENY_ATTR_NAME_RE.test(name)) return `事件属性 ${name} 被拒(on* 内联脚本防误执行)`
+  return null
+}
+
+/** 属性值校验:URL 协议 / srcdoc / style 里禁止整页覆盖属性 */
+function checkAttrValue(name: string, value: string): string | null {
+  const n = name.toLowerCase()
+  if (n === 'srcdoc') return '属性 srcdoc 被拒(承载整段文档,按可执行内容对待)'
+  if (URL_ATTRS.has(n) && isDangerousUrl(value)) return `${name} 的 javascript:/vbscript: 协议被拒`
+  if (n === 'style') {
+    const bad = [...String(value).matchAll(/(?:^|;)\s*([a-z-]+)\s*:/gi)].map((m) => m[1].toLowerCase()).filter((p) => DENY_STYLE_PROPS.has(p))
+    if (bad.length) return `style 中的 ${bad.join(', ')} 被拒(不可通过 dom_edit 设置会覆盖整页的样式)`
+  }
   return null
 }
 
@@ -56,7 +75,10 @@ function checkCreatedNode(tag: string, attrs: Record<string, string> | undefined
   for (const [k, v] of Object.entries(attrs ?? {})) {
     const e = checkAttrName(k)
     if (e) errs.push(e)
-    else if (URL_ATTRS.has(k.toLowerCase()) && isDangerousUrl(String(v))) errs.push(`${k} 的 javascript:/vbscript: 协议被拒`)
+    else {
+      const ev = checkAttrValue(k, String(v))
+      if (ev) errs.push(ev)
+    }
   }
   return errs
 }
@@ -100,7 +122,18 @@ export function validateDomPatches(patches: DomPatch[]): string[] {
     if (p.op === 'set_attr') {
       const e = checkAttrName(p.name)
       if (e) errs.push(`${at}: ${e}`)
-      else if (URL_ATTRS.has(p.name.toLowerCase()) && isDangerousUrl(p.value)) errs.push(`${at}: ${p.name} 的 javascript:/vbscript: 协议被拒`)
+      else {
+        const ev = checkAttrValue(p.name, p.value)
+        if (ev) errs.push(`${at}: ${ev}`)
+      }
+    }
+    if (p.op === 'remove_attr') {
+      const n = p.name.toLowerCase()
+      if (SAFETY_ATTRS.has(n)) errs.push(`${at}: 安全属性 ${p.name} 不可移除(禁止移除:${[...SAFETY_ATTRS].join(', ')})`)
+    }
+    if (p.op === 'set_style') {
+      const bad = Object.keys(p.style).map((k) => k.trim().toLowerCase()).filter((k) => DENY_STYLE_PROPS.has(k))
+      if (bad.length) errs.push(`${at}: 样式属性 ${bad.join(', ')} 被拒(不可通过 dom_edit 设置 position / z-index —— 会覆盖整页)`)
     }
     if (p.op === 'insert') {
       errs.push(...checkCreatedNode(p.tag, p.attrs).map((e) => `${at}: ${e}`))
@@ -137,6 +170,13 @@ export function createDomEditTools(deps: { getDocument?: () => Document | null |
   }
   const guardSdkUi = (el: Element): string | null =>
     isInsideSdkUi(el) ? '目标元素位于 SDK 对话框自身 DOM 内,写操作被拒(防 agent 改坏自己的 UI)。请操作宿主页面内容区域' : null
+  /** SDK 自身保护扩到祖先(design D4.4):对 SDK 根的祖先 set_html/remove 会清掉对话框自身 */
+  const guardSdkAncestor = (el: Element): string | null => {
+    try {
+      if (el.querySelector?.(SDK_UI_SELECTOR)) return '目标元素是 SDK 对话框的祖先容器,操作会覆盖/移除 SDK 自身;写操作被拒。请把 selector 缩小到宿主页面内容区域'
+    } catch {}
+    return null
+  }
 
   /** 打标记 + 记快照(单根;超 256KB 拒 —— 引导缩小范围) */
   const snapRoot = (root: Element | null, snips: Array<{ id: string; html: string }>): string | null => {
@@ -162,7 +202,7 @@ export function createDomEditTools(deps: { getDocument?: () => Document | null |
         if (snapErr) return snapErr
         switch (p.op) {
           case 'set_text': r.el.textContent = p.text; break
-          case 'set_html': r.el.innerHTML = p.html; break
+          case 'set_html': { const anc = guardSdkAncestor(r.el); if (anc) return anc; r.el.innerHTML = sanitizeHtmlFragment(p.html); break }
           case 'set_attr': r.el.setAttribute(p.name, p.value); break
           case 'remove_attr': r.el.removeAttribute(p.name); break
           case 'add_class': r.el.classList?.add(...p.classes.split(/\s+/).filter(Boolean)); break
@@ -195,7 +235,7 @@ export function createDomEditTools(deps: { getDocument?: () => Document | null |
         if (snapErr) return snapErr
         const el = doc.createElement(p.tag)
         for (const [k, v] of Object.entries(p.attrs ?? {})) el.setAttribute(k, v)
-        if (p.html !== undefined) el.innerHTML = p.html
+        if (p.html !== undefined) el.innerHTML = sanitizeHtmlFragment(p.html)
         else if (p.text !== undefined) el.textContent = p.text
         if (p.position === 'prepend') anchor.prepend(el)
         else if (p.position === 'append') anchor.appendChild(el)
@@ -207,7 +247,7 @@ export function createDomEditTools(deps: { getDocument?: () => Document | null |
       case 'remove': {
         const r = resolveUnique(doc, p.selector, 'remove selector')
         if ('err' in r) return r.err
-        const ui = guardSdkUi(r.el)
+        const ui = guardSdkUi(r.el) ?? guardSdkAncestor(r.el)
         if (ui) return ui
         if (!r.el.parentElement) return 'remove: 目标无父容器(根元素不可删)'
         const snapErr = snapRoot(r.el.parentElement, snips)
@@ -255,6 +295,10 @@ export function createDomEditTools(deps: { getDocument?: () => Document | null |
         const p = patches[i]
         const bad = p.op === 'insert' ? probe(p.anchor, `patches[${i}](insert) anchor`) : probe(p.selector, `patches[${i}](${p.op}) selector`)
         if (bad) return toolErrorText(`${bad}\n(整批拒绝,零改动)`)
+        if (p.op === 'set_html' || p.op === 'remove') {
+          const sel = p.selector
+          try { const el = Array.from(doc.querySelectorAll(sel))[0]; const anc = el ? guardSdkAncestor(el) : null; if (anc) return toolErrorText(`${anc}\n(整批拒绝,零改动)`) } catch {}
+        }
         if (p.op === 'move') {
           const bad2 = probe(p.to, `patches[${i}](move) to`)
           if (bad2) return toolErrorText(`${bad2}\n(整批拒绝,零改动)`)

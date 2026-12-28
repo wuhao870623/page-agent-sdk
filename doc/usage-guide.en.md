@@ -56,7 +56,7 @@ npm install page-agent-sdk zod @langchain/openai @langchain/core
 | CDN · IIFE | `<script src="https://unpkg.com/page-agent-sdk"></script>` → `ChatSdk.createChatSdk({...})` | Zero config, single file |
 | No-UI subpath | `import { createChatSdk } from 'page-agent-sdk/headless'` | Custom UI or Node, smallest bundle |
 
-The **headless subpath** is a separately built lean bundle (`dist/page-agent-sdk.headless.js`, ESM ~830KB / gzip ~280KB vs main ESM ~1.3MB): it drops UI-only dependencies (markdown rendering, code highlighting, the chat dialog). The `createChatSdk` signature is identical to the main package — only the import source changes. Use it with `ui: false`.
+The **headless subpath** is a separately built lean bundle (`dist/page-agent-sdk.headless.js`, ESM ~870KB / gzip ~290KB vs main ESM ~1.3MB): it drops UI-only dependencies (markdown rendering, code highlighting, the chat dialog). The `createChatSdk` signature is identical to the main package — only the import source changes. Use it with `ui: false`.
 
 The **legacy subpath** (for webpack ≤ 4 / vue-cli 2-3 projects): an es2017 fully-bundled artifact (`dist/page-agent-sdk.legacy.js`, ~3.3MB, lazy-loaded via `await import()` so it never enters your first-screen bundle). Write `const { createChatSdk } = await import('page-agent-sdk/legacy')`.
 
@@ -207,8 +207,9 @@ Focus does three things: the prompt highlights this data, the schema view narrow
 ### 3.6 Querying large data
 
 - `query_data`: JSONPath expressions like `$.components[?(@.type=="banner")]`; pass several `queries` at once.
-- `search_data`: find by text when you don't remember the exact name.
-- `eval_script`: when the two above aren't enough, run JS in a Web Worker sandbox.
+- `search_data`: find by text when you don't remember the exact name. Regex mode has complexity limits: nested quantifiers (e.g. `(\w+\s?)+`) are rejected with a suggestion to use substring/fuzzy; each leaf is matched on its first 2000 characters only, and the whole search has a time budget.
+- `eval_script`: when the two above aren't enough, run JS in a Web Worker sandbox. The sandbox is for data computation only: globals are an explicit allowlist (built-ins, console, timers, encoding, URL, etc.) and network / storage / dynamic code construction are unreachable; protected fields (freeze/verbatim) appear as placeholders and their real values never enter the sandbox. **Boundary**: this is defense-in-depth for model-generated scripts, not a hard security boundary against hostile scripts — for strong isolation pair it with a host CSP or disable `eval_script`.
+- `fetch_document`: capped at 2MB and text types only (text/JSON/XML/Markdown); larger or binary responses are rejected; fetched content is wrapped in an untrusted fence with a per-call unique id, and body lines matching the fence markers are neutralized.
 - `read` trims automatically: large arrays can be paged; large text (such as code fields) is summarized with a placeholder until the full content is requested.
 
 ### 3.7 Self-verification after writing (verify, optional)
@@ -458,7 +459,7 @@ subagents: [createRagSubagent({
 })]
 ```
 
-A read-only retrieval sub-agent: the main AI asks via `use_rag`, and it searches and reports conclusions with sources. For untrusted external material add `contentTrust: 'untrusted'`; results are then wrapped in a fence telling the model not to take them at face value.
+A read-only retrieval sub-agent: the main AI asks via `use_rag`, and it searches and reports conclusions with sources. For untrusted external material add `contentTrust: 'untrusted'`; results are then wrapped in a fence telling the model not to take them at face value: marker lines look like `--- BEGIN UNTRUSTED CONTENT #<id> ---` / `--- END UNTRUSTED CONTENT #<id> ---` with a per-call unique id, and body lines matching them are neutralized.
 
 ### 6.4 Ad-hoc delegation and parallelism
 
@@ -511,6 +512,10 @@ capabilities: { domInspect: true, domEdit: true }
 The AI can batch-edit page elements with `dom_edit` (text, attributes, styles, insert/remove/move, highlight) and undo the last batch with `dom_restore`.
 
 **Limits**: edits are temporary for the session and disappear on reload; areas managed by a frontend framework are wiped on re-render. Data-driven pages should still change data, not the DOM.
+
+**Danger gates**: HTML written by `set_html` and `insert` is sanitized with the same explicit allowlist used for model replies (inline event attributes, script tags, dangerous protocols, inline `style`, form controls etc. are stripped); URL attributes are protocol-checked the way browsers parse them (control-character/whitespace prefixes cannot bypass); `srcdoc` is rejected; `remove_attr` cannot strip host safety attributes (`sandbox` / `integrity` / `nonce` / `crossorigin` / `referrerpolicy`); `set_style` and the `style` attribute cannot set `position` / `z-index`; `set_html` / `remove` on an ancestor of the SDK dialog are rejected.
+
+**Model replies are rendered** through the same kind of explicit allowlist: only document/typography tags and attributes pass; `<style>`, form controls, dialogs, iframes, embedded objects and inline `style` are stripped (read-only checkboxes of GFM task lists are kept).
 
 ### 7.5 Route changes in single-page apps
 

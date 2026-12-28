@@ -1913,7 +1913,11 @@ export function createDataOps(config: DataConfig, opts: DataOpsOptions = {}): St
         if (readPolicy) hits = hits.filter((h: { path?: unknown }) => readPolicy.canRead(String(h.path ?? '')))
         return safeStringify({ matched: hits.length, results: hits })
       } catch (e) {
-        return toolError({ code: 'REGEX_INVALID', message: `搜索错误: ${(e as Error).message}`, hint: 'regex 模式下 query 须为合法正则;改 mode 为 substring/fuzzy 可避免正则语法问题', details: { query } })
+        const msg = (e as Error).message
+        if (/过于复杂|嵌套量词/.test(msg)) {
+          return toolError({ code: 'REGEX_TOO_COMPLEX', message: `搜索错误: ${msg}`, hint: '改用 mode:"substring" 或 "fuzzy" 做普通文本匹配;或去掉嵌套量词(把 (\\w+\\s?)+ 拆成多个简单匹配)', details: { query } })
+        }
+        return toolError({ code: 'REGEX_INVALID', message: `搜索错误: ${msg}`, hint: 'regex 模式下 query 须为合法正则;改 mode 为 substring/fuzzy 可避免正则语法问题', details: { query } })
       }
     },
     {
@@ -1944,8 +1948,13 @@ export function createDataOps(config: DataConfig, opts: DataOpsOptions = {}): St
       } else {
         source = allowKeys ? projectBySchemaDeep(rawB(), schema) : rawB()
       }
+      // 受保护字段真值不进沙箱(contain-untrusted-execution D2):transform/query 入参先过与 read 相同的占位符投影;
+      // 写回时占位符由写侧 enforceSet/enforcePatches 还原为当前值(冻结值不变、verbatim 句柄展开),与 write 整体 set 同口径。
+      const srcForScript = protectedCtx && protectedCtx.resourcesByPath.size
+        ? renderReadPlaceholders({ jp, resolved: source, resourcesByPath: protectedCtx.resourcesByPath, resourceStore: protectedCtx.resourceStore })
+        : source
       // 读侧过滤(权限):query 模式脚本看到的是过滤后的数据;transform 模式须见真实数据(写侧由 permissions 按效果判定)
-      const data = deepClone(mode === 'transform' ? source : maskRead(source, jp))
+      const data = deepClone(mode === 'transform' ? srcForScript : maskRead(srcForScript, jp))
       const timeout = jp && JSON.stringify(data).length > 100000 ? 8000 : 3000  // 子树较大时延长超时(默认 3s,>100KB 延至 8s)
       const res = await runScript(data, script, timeout)
       if (!res.ok) {

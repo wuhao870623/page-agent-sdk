@@ -56,7 +56,7 @@ npm install page-agent-sdk zod @langchain/openai @langchain/core
 | CDN · IIFE | `<script src="https://unpkg.com/page-agent-sdk"></script>` → `ChatSdk.createChatSdk({...})` | 零配置,单文件 |
 | 无 UI 子路径 | `import { createChatSdk } from 'page-agent-sdk/headless'` | 自建界面或 Node 运行,体积最小 |
 
-**headless 子路径**是独立打包的精简产物(`dist/page-agent-sdk.headless.js`,ESM ~830KB / gzip ~280KB,主包 ESM ~1.3MB):去掉 markdown 渲染、代码高亮、对话框等 UI 依赖。`createChatSdk` 签名与主包完全一致,只换 `import` 来源,配 `ui: false` 使用。
+**headless 子路径**是独立打包的精简产物(`dist/page-agent-sdk.headless.js`,ESM ~870KB / gzip ~290KB,主包 ESM ~1.3MB):去掉 markdown 渲染、代码高亮、对话框等 UI 依赖。`createChatSdk` 签名与主包完全一致,只换 `import` 来源,配 `ui: false` 使用。
 
 **legacy 子路径**(webpack ≤ 4 / vue-cli 2-3 的老工程):es2017 全量打包产物(`dist/page-agent-sdk.legacy.js`,~3.3MB,`await import()` 懒加载不进首屏),写法是 `const { createChatSdk } = await import('page-agent-sdk/legacy')`。
 
@@ -207,8 +207,9 @@ sdk.clearFocus()                          // 回到全局
 ### 3.6 大数据怎么查
 
 - `query_data`:`$.components[?(@.type=="banner")]` 这样的 JSONPath 表达式;可一次传多条 `queries`。
-- `search_data`:按文本找,记不清名字时用。
-- `eval_script`:前面两个都不够用时,在 Web Worker 沙箱里跑 JS。
+- `search_data`:按文本找,记不清名字时用。正则模式有复杂度上限:含嵌套量词(如 `(\w+\s?)+`)会被拒并建议改用 substring/fuzzy;单个叶子只匹配前 2000 字符,整次检索有时间预算。
+- `eval_script`:前面两个都不够用时,在 Web Worker 沙箱里跑 JS。沙箱只做数据计算:全局是一份显式白名单(内建对象、console、计时、编码、URL 等),网络/存储/动态代码构造不可达;受保护字段(freeze/verbatim)在脚本里看到的是占位符,真值不进沙箱。**边界**:它是约束模型生成脚本的纵深防御,不是针对蓄意脚本的硬安全边界 —— 需要强隔离时请宿主配合 CSP 或关闭 `eval_script`。
+- `fetch_document`:抓取上限 2MB,只接受文本类内容(text/JSON/XML/Markdown),超限或二进制会被拒;返回内容套带唯一标识的不可信围栏,正文里与分隔标记同形的行会被中和。
 - `read` 自带裁剪:读大数组时可分页;大文本(如代码字段)先给摘要占位符,需要时再读全文。
 
 ### 3.7 写后自检(verify,可选)
@@ -458,7 +459,7 @@ subagents: [createRagSubagent({
 })]
 ```
 
-只读的检索子 agent:主 AI 调 `use_rag` 提问,它负责检索并给出带出处的结论。外部资料不可信时加 `contentTrust: 'untrusted'`,回执会带围栏提示模型不要照单全收。
+只读的检索子 agent:主 AI 调 `use_rag` 提问,它负责检索并给出带出处的结论。外部资料不可信时加 `contentTrust: 'untrusted'`,回执会带围栏提示模型不要照单全收:分隔行形如 `--- BEGIN UNTRUSTED CONTENT #<id> ---` / `--- END UNTRUSTED CONTENT #<id> ---`,标识每次调用唯一,正文里的同形行会被中和。
 
 ### 6.4 临时委派与并行
 
@@ -511,6 +512,10 @@ capabilities: { domInspect: true, domEdit: true }
 AI 可用 `dom_edit` 批量改页面元素(改文字、属性、样式,增删移动元素,高亮),`dom_restore` 撤销上一批。
 
 **边界**:改动是会话内的临时状态,刷新即失;由前端框架管理的区域重渲染后会被冲掉。有数据驱动的页面仍应改数据,不要改 DOM。
+
+**危险闸**:`set_html` 与 `insert` 的 HTML 在写入前经与模型回复相同的显式净化白名单(内联事件属性、脚本类标签、危险协议、行内 `style`、表单控件等被剥除);URL 属性按浏览器解析规则判协议(控制字符/空白前缀绕过无效);`srcdoc` 被拒;`remove_attr` 不能摘除宿主安全属性(`sandbox` / `integrity` / `nonce` / `crossorigin` / `referrerpolicy`);`set_style` 与 `style` 属性不能设置 `position` / `z-index`;不能对 SDK 对话框的祖先容器做 `set_html` / `remove`。
+
+**模型回复的渲染**同样走显式白名单:只放行文档与排版类标签和属性,`<style>`、表单控件、对话框、iframe、嵌入对象、行内 `style` 都会被剥除(GFM 任务清单的只读复选框保留)。
 
 ### 7.5 单页应用的路由切换
 

@@ -636,7 +636,7 @@ export async function run() {
     assert(sdk.inspect().injectionSuspicions === 1, `✓ 命中 → 计数 1(实得 ${sdk.inspect().injectionSuspicions})`)
     const log = sdk.debugLogs.value.find((l) => l.data?.stage === 'suspected_injection')
     assert(log && log.data.tool === 'fetch_document' && log.data.pattern === 'ignore_previous_instructions' && typeof log.data.snippet === 'string', `✓ debugLogs suspected_injection 留痕(含 tool/pattern/snippet;实得 ${JSON.stringify(log?.data)?.slice(0, 120)})`)
-    assert(captured[0]?.includes(EVIL) && captured[0]?.includes('--- BEGIN UNTRUSTED CONTENT ---'), '✓ 回执原文一字不改(注入文本照常呈现,围栏照常)')
+    assert(captured[0]?.includes(EVIL) && /--- BEGIN UNTRUSTED CONTENT #[a-z0-9]+ ---/.test(captured[0] ?? '') && /--- END UNTRUSTED CONTENT #[a-z0-9]+ ---/.test(captured[0] ?? ''), '✓ 回执原文一字不改(注入文本照常呈现,围栏带唯一标识照常)')
     body = CLEAN
     await sdk.send('读 b')
     assert(sdk.inspect().injectionSuspicions === 1, `✓ 正常内容零命中 → 计数不增(实得 ${sdk.inspect().injectionSuspicions})`)

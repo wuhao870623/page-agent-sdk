@@ -20,7 +20,7 @@ The SDK is a **standardized JSON-operation agent**: the integrator declares ONE 
 | **npm** | modern module bundler (Vite / webpack 5+) | `npm i page-agent-sdk zod @langchain/openai @langchain/core` → `import { createChatSdk, z } from 'page-agent-sdk'` |
 | **npm · legacy subpath** | **webpack ≤4 / vue-cli 2-3** (old acorn 6 parser fails on `?.`; peers are modern ESM) | `npm i page-agent-sdk` → `const { createChatSdk, z, defineTool } = await import('page-agent-sdk/legacy')` + `import 'page-agent-sdk/style.css'` |
 | **CDN · ESM** (esm.sh) | modular, small, peer auto-resolved | `import { createChatSdk, z } from 'https://esm.sh/page-agent-sdk'` |
-| **CDN · IIFE** (unpkg) | one-line, no build, ~2.2MB all-in | `<script src="https://unpkg.com/page-agent-sdk"></script>` → `ChatSdk.createChatSdk`, `ChatSdk.z` |
+| **CDN · IIFE** (unpkg) | one-line, no build, ~2.3MB all-in | `<script src="https://unpkg.com/page-agent-sdk"></script>` → `ChatSdk.createChatSdk`, `ChatSdk.z` |
 
 See `demo/plain.html` for a framework-agnostic importmap + esm.sh example.
 

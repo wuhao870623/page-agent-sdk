@@ -263,7 +263,7 @@ SDK 定位是**框架无关的轻量页面 JSON 操作 Agent**(自研 Deep Agent
 
 ### 安全(3 项)
 
-1. ⏸ **沙箱原型链逃逸残留(S1)**——【低,纵深防御已就位】`(function(){}).constructor` 原型链可达 Function → 任意代码执行,但 `lockSandboxGlobal` 锁死全部外发通道(fetch/XHR/WebSocket/importScripts/sendBeacon/EventSource/BroadcastChannel/indexedDB/Worker)→ 数据发不出,危害受控(二审 §11.3 论证链)。浏览器实测待做(审计 §八.1;Node 无 Worker 不可测)。**升级触发**:集成方 CSP 放宽 / 新增侧信道 / 沙箱引入网络回包。 〔2026-12-24 更正:全项目评审核实计算成员访问可绕过静态扫描、原型链上的 fetch 可达并能外发数据(报告 #1),「数据发不出」的前提不成立;修复见 change `contain-untrusted-execution`(沙箱改全局白名单、受保护字段真值不进沙箱),落地后重评本条〕
+1. ⏸ **沙箱原型链逃逸残留(S1)**——【低,纵深防御已就位】`(function(){}).constructor` 原型链可达 Function → 任意代码执行,但 `lockSandboxGlobal` 锁死全部外发通道(fetch/XHR/WebSocket/importScripts/sendBeacon/EventSource/BroadcastChannel/indexedDB/Worker)→ 数据发不出,危害受控(二审 §11.3 论证链)。浏览器实测待做(审计 §八.1;Node 无 Worker 不可测)。**升级触发**:集成方 CSP 放宽 / 新增侧信道 / 沙箱引入网络回包。 〔2026-12-24 更正:全项目评审核实计算成员访问可绕过静态扫描、原型链上的 fetch 可达并能外发数据(报告 #1),「数据发不出」的前提不成立;修复见 change `contain-untrusted-execution`(沙箱改全局白名单、受保护字段真值不进沙箱),落地后重评本条〕〔2026-12-28 `contain-untrusted-execution` 落地后重评:入口扫描补字符串下标/拼接取名,B 运行时改为全局白名单(`hardenSandboxGlobal`:白名单外属性访问即抛错、Function/异步/生成器原型 constructor 置空),transform/query 入参改占位符投影(受保护字段真值不进沙箱);沙箱边界如实写为「约束模型生成脚本的纵深防御,非针对蓄意脚本的硬安全边界」(需要强隔离请宿主配 CSP 或关闭 eval_script);本条按纵深防御持续观察,不再以「数据发不出」作绝对保证,重启触发仍为:集成方 CSP 放宽 / 新增侧信道 / 沙箱引入网络回包〕
 2. ⏸ domTool href/src 值敏感参数不扫描 ——【低】get_dom(opt-in)返回 href 可能含 OAuth token query 参数 + LLM 转述外发。同型:P3 envTool 输出完整 href/window.name 可读。
 3. ✅ glob 单星跨段匹配(permissions)——【已修】audit-five-dimensions P1-2 升级修复:`globToRegex` 单星 `[^/]*`→`[^.]*`(对齐 scope 的 `.` 分隔,不跨段;permissions.ts),随 3.0.0 发布。
 

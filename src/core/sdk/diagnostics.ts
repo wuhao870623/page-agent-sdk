@@ -43,20 +43,42 @@ const MAX_REPORT_CHARS = 6_000_000
 
 /** url 查询串凭据键打码(*key/token/secret/password/signature* 键值 → ***) */
 export function maskUrlCredentials(url: string): string {
-  return url.replace(/([?&][^=&?]*(?:key|token|secret|password|signature)[^=&?]*=)[^&]*/gi, '$1***')
+  // key/token/secret/password/signature 任意包含 + 独立参数名 sig / *_sig(如 ?sig=…,不误伤 design=)
+  return url.replace(/([?&](?:[^=&?]*(?:key|token|secret|password|signature)[^=&?]*|sig|[^=&?]*[_-]sig)=)[^&]*/gi, '$1***')
 }
 
-/** 深遍历截断超长字符串(结构保持;数组/对象递归) */
-function truncateDeep(value: unknown): unknown {
-  if (typeof value === 'string') {
-    return value.length > MAX_STRING_CHARS
-      ? value.slice(0, MAX_STRING_CHARS) + `…<truncated:${value.length - MAX_STRING_CHARS} chars>`
-      : value
+/** 凭据类键名(小写去下划线/连字符后精确比对 —— tokenCount 这类普通计数字段不误伤) */
+const CREDENTIAL_KEYS = new Set([
+  'apikey', 'token', 'accesstoken', 'refreshtoken', 'secret', 'clientsecret', 'password', 'authorization', 'auth',
+])
+
+/** 键名是否凭据类(大小写/驼峰/下划线/连字符变体不敏感;精确比对非子串) */
+export function isCredentialKey(key: string): boolean {
+  return CREDENTIAL_KEYS.has(String(key).toLowerCase().replace(/[_-]/g, ''))
+}
+
+/** 打码占位(与 maskUrlCredentials 的 *** 同形) */
+const MASK = '***'
+
+/**
+ * 深遍历:凭据类键名打码 + 所有字符串值做 URL 凭据打码 + 超长截断(与截断共用同一次遍历)。
+ * 键名打码优先于值类型(凭据键的值整体打码,不递归泄露内部字段)。
+ */
+function sanitizeDeep(value: unknown, key?: string): unknown {
+  if (key !== undefined && isCredentialKey(key)) {
+    if (value === null || value === undefined) return value
+    return MASK
   }
-  if (Array.isArray(value)) return value.map(truncateDeep)
+  if (typeof value === 'string') {
+    const masked = maskUrlCredentials(value)
+    return masked.length > MAX_STRING_CHARS
+      ? masked.slice(0, MAX_STRING_CHARS) + `…<truncated:${masked.length - MAX_STRING_CHARS} chars>`
+      : masked
+  }
+  if (Array.isArray(value)) return value.map((v) => sanitizeDeep(v))
   if (value && typeof value === 'object') {
     const out: Record<string, unknown> = {}
-    for (const [k, v] of Object.entries(value as Record<string, unknown>)) out[k] = truncateDeep(v)
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) out[k] = sanitizeDeep(v, k)
     return out
   }
   return value
@@ -79,10 +101,10 @@ export function buildDiagnosticsReport(input: DiagnosticsInput): Record<string, 
     usage: input.usage ?? null,
     pendingConflict: input.pendingConflict ?? null,
     dataSummary: input.dataSummary ?? null,
-    info: input.info ? truncateDeep(input.info) : null,
-    messages: (input.messages ?? []).map(truncateDeep),
-    debugLogs: logs.map(truncateDeep),
-    extra: input.extra ?? null,
+    info: input.info ? sanitizeDeep(input.info) : null,
+    messages: sanitizeDeep(input.messages ?? []),
+    debugLogs: sanitizeDeep(logs),
+    extra: input.extra !== undefined ? sanitizeDeep(input.extra) : null,
   }
 }
 

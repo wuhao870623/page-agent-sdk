@@ -99,9 +99,10 @@ export async function run() {
   console.log('[e2e:headless-subpath] bundle 纯净性:不含 UI 层依赖 + 体积 ≤ 预算阈值(tests/size-budget.mjs)')
   {
     const bundle = fs.readFileSync(HEADLESS_DIST, 'utf8')
-    // UI 层重依赖(marked/highlight.js/dompurify)+ ChatDialog 组件,确定性不可达 → 文本应为 0
+    // UI 层重依赖(marked/highlight.js/overlayscrollbars)+ ChatDialog 组件,确定性不可达 → 文本应为 0;
+    // dompurify 自 contain-untrusted-execution 起因 dom_edit 共享 HTML 净化白名单而有意保留
     assert(!bundle.includes('highlight.js'), 'bundle 不含 highlight.js')
-    assert(!bundle.includes('dompurify'), 'bundle 不含 dompurify')
+    assert(!bundle.includes('overlayscrollbars'), 'bundle 不含 overlayscrollbars(dompurify 因 dom_edit 共享净化白名单有意保留)')
     assert(!bundle.includes('marked'), 'bundle 不含 marked')
     assert(!bundle.includes('ChatDialog'), 'bundle 不含 ChatDialog')
 

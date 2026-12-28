@@ -30,6 +30,7 @@ const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..')
 
 /**
  * 构建产物与阈值(字节)。
+ * 2026-12-28 重校(contain-untrusted-execution:dom_edit 复用 dompurify 共享净化白名单 → headless 830→872KB;策略同 实测×约 10% → 960KB)
  * 2026-12-23 重校(策略:实测 × 约 10% 向上取整;重校前余量:headless 0.3KB / CSS 0.7KB /
  * ESM 10KB / UMD 11KB,legacy 的 e2e 断言另以 3350KB 与 size-check 的 3.55MB 双轨并存)。
  */
@@ -37,7 +38,7 @@ export const PRODUCTS = [
   { id: 'iife', file: 'dist/page-agent-sdk.iife.js', max: 2.45 * 1024 * 1024, label: 'IIFE 全量(CDN <script> 直引;含 dompurify + overlayscrollbars + design-skill)' },
   { id: 'esm', file: 'dist/page-agent-sdk.js', max: 1.45 * 1024 * 1024, label: 'ESM(npm import;含 design-skill)' },
   { id: 'umd', file: 'dist/page-agent-sdk.umd.cjs', max: 1.20 * 1024 * 1024, label: 'UMD(require;含 design-skill)' },
-  { id: 'headless', file: 'dist/page-agent-sdk.headless.js', max: 880 * 1024, label: 'headless ESM(/headless 子路径;纯核心不含 UI/overlayscrollbars,含 design-skill)' },
+  { id: 'headless', file: 'dist/page-agent-sdk.headless.js', max: 960 * 1024, label: 'headless ESM(/headless 子路径;纯核心不含 UI/overlayscrollbars,含 design-skill)' },
   { id: 'legacy', file: 'dist/page-agent-sdk.legacy.js', max: 3.60 * 1024 * 1024, label: 'legacy ESM(/legacy 子路径;es2017 全量打包含 anthropic + design-skill)' },
   { id: 'css', file: 'dist/style.css', max: 98 * 1024, label: 'CSS(overlayscrollbars 样式 + 对话框与消息样式)' },
 ]
@@ -58,14 +59,14 @@ export const DOC_SITES = [
   { file: 'README.md', source: '\\| IIFE \\(all-inlined, single file\\) \\| `dist/page-agent-sdk\\.iife\\.js` \\| `<script src>` CDN direct include, zero config \\| (num) \\|', targets: [{ id: 'iife' }] },
   { file: 'README.md', source: '\\| \\*\\*headless ESM\\*\\* \\(no UI layer\\) \\| `dist/page-agent-sdk\\.headless\\.js` \\| `page-agent-sdk/headless` — pure core for `ui:false` custom UI \\| \\*\\*(num)\\*\\* \\|', targets: [{ id: 'headless' }] },
   { file: 'README.md', source: '\\| \\*\\*legacy ESM\\*\\* \\(es2017, all-inlined\\) \\| `dist/page-agent-sdk\\.legacy\\.js` \\| [^|]*\\| \\*\\*(num)\\*\\* \\|', targets: [{ id: 'legacy' }] },
-  { file: 'README.md', source: '\\((num) ESM vs (num) main; drops marked/highlight\\.js/dompurify/ChatDialog', targets: [{ id: 'headless' }, { id: 'esm' }] },
+  { file: 'README.md', source: '\\((num) ESM vs (num) main; drops marked/highlight\\.js/overlayscrollbars/ChatDialog — dompurify stays for dom_edit HTML sanitization', targets: [{ id: 'headless' }, { id: 'esm' }] },
   // ---- README.zh-CN.md ----
   { file: 'README.zh-CN.md', source: '\\| ESM\\(peer 外置\\) \\| `dist/page-agent-sdk\\.js` \\| npm 或 esm\\.sh `import`,模块化宿主推荐 \\| (num) \\|', targets: [{ id: 'esm' }] },
   { file: 'README.zh-CN.md', source: '\\| UMD \\| `dist/page-agent-sdk\\.umd\\.cjs` \\| Node/老 bundler `require` \\| (num) \\|', targets: [{ id: 'umd' }] },
   { file: 'README.zh-CN.md', source: '\\| IIFE\\(全量单文件\\) \\| `dist/page-agent-sdk\\.iife\\.js` \\| CDN `<script>` 直引,零配置 \\| (num) \\|', targets: [{ id: 'iife' }] },
   { file: 'README.zh-CN.md', source: '\\| \\*\\*headless ESM\\*\\*\\(无 UI 层\\) \\| `dist/page-agent-sdk\\.headless\\.js` \\| `page-agent-sdk/headless` —— `ui:false` 自建 UI 纯核心 \\| \\*\\*(num)\\*\\* \\|', targets: [{ id: 'headless' }] },
   { file: 'README.zh-CN.md', source: '\\| \\*\\*legacy ESM\\*\\*\\(es2017 全量打包\\) \\| `dist/page-agent-sdk\\.legacy\\.js` \\| [^|]* \\| \\*\\*(num)\\*\\* \\|', targets: [{ id: 'legacy' }] },
-  { file: 'README.zh-CN.md', source: '\\(ESM (num) vs 主包 (num);去掉运行时从不使用的 marked/highlight', targets: [{ id: 'headless' }, { id: 'esm' }] },
+  { file: 'README.zh-CN.md', source: '\\(ESM (num) vs 主包 (num);去掉运行时从不使用的 marked/highlight\\.js/overlayscrollbars/ChatDialog —— dompurify 保留给 dom_edit HTML 净化', targets: [{ id: 'headless' }, { id: 'esm' }] },
   // ---- CLAUDE.md ----
   { file: 'CLAUDE.md', source: 'page-agent-sdk/headless`\\(纯核心,ESM (num) vs 主包 (num)\\)', targets: [{ id: 'headless' }, { id: 'esm' }] },
   // ---- doc/usage-guide.md ----
