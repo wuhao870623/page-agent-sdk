@@ -1,9 +1,24 @@
 import { defineConfig } from 'vite'
 import vue from '@vitejs/plugin-vue'
 import { resolve } from 'path'
+import { createServerFileStorage, createServerStorageHandler } from './examples/node/server-file-storage.mjs'
+
+/** 本地开发用:把 /api/server-memory/* 落到 local/server-memory.json(记忆同步示例的服务端文件存储) */
+function serverMemoryFilePlugin() {
+  const store = createServerFileStorage(resolve(__dirname, 'local/server-memory.json'), { displayPath: 'local/server-memory.json' })
+  const handler = createServerStorageHandler(store, { basePath: '/api/server-memory' })
+  const mount = (server: { middlewares: { use: (fn: (req: any, res: any, next: () => void) => void) => void } }) => {
+    server.middlewares.use((req, res, next) => { void handler(req, res, next) })
+  }
+  return {
+    name: 'server-memory-file',
+    configureServer: (server: any) => { mount(server) },
+    configurePreviewServer: (server: any) => { mount(server) },
+  }
+}
 
 export default defineConfig({
-  plugins: [vue()],
+  plugins: [vue(), serverMemoryFilePlugin()],
   publicDir: false, // 库构建不含 public 静态资源(避免 vite.svg 进发布产物)
   build: {
     lib: {

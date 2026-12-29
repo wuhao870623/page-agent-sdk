@@ -6,7 +6,7 @@
 
 [![npm](https://img.shields.io/npm/v/page-agent-sdk.svg)](https://www.npmjs.com/package/page-agent-sdk)
 [![license](https://img.shields.io/badge/license-ISC-blue.svg)](https://github.com/wuhao870623/page-agent-sdk/blob/master/LICENSE)
-[![tests](https://img.shields.io/badge/self%20tests-4777%20asserts-brightgreen.svg)](#自测)
+[![tests](https://img.shields.io/badge/self%20tests-4883%20asserts-brightgreen.svg)](#自测)
 
 ---
 
@@ -176,6 +176,7 @@ mcp: [{ transport: 'http', url: 'https://your-mcp.example/mcp' }]
 | **直接改宿主页面** | 批量改 DOM(文本/属性/结构/高亮)+ 撤销回滚 | `capabilities.domEdit` |
 | **内容提案评审** | 数据槽之外的文本先出提案,用户看 diff 点应用 | `proposals` |
 | **长对话 / 大 JSON** | 4 层上下文压缩、大结果外存工作区、跨刷新持久化 | 默认内置;`storage: 'indexed'` |
+| **服务端备份同步** | 本地缓存(≈内存)+ 服务端(≈硬盘),版本防覆盖、离线队列、删除水印;可选 CAS HTTP 后端 | `storage: createServerSyncStorage({ server })` |
 | **无人值守批处理** | 预算闸、致命错误自动回退重试、`sdk.batch` | `capabilities.automation` |
 | **RAG 检索** | `createRagSubagent` 检索子 agent,或直接接 MCP 知识库 | `subagents` / `mcp` |
 | **UI 定制 / 国际化** | 深色主题、图标、中英文切换与文案覆盖 | `dialog`、`i18n` |
@@ -199,6 +200,7 @@ mcp: [{ transport: 'http', url: 'https://your-mcp.example/mcp' }]
 | docs-demo | `/examples/docs-demo/` | 文档站:划词引用提问 + 读当前页 + DOM 高亮 |
 | images-demo | `/examples/images-demo/` | 图片输入与识图转述 |
 | headless-demo | `/examples/headless-demo/` | 不用内置对话框,自建 UI |
+| memory-sync-demo | `/examples/memory-sync-demo/` | 长期记忆经 `createServerSyncStorage` 同步到服务端 JSON 文件(本地缓存≈内存 + 服务端≈硬盘双向版本同步;空缓存回填/离线排队恢复/版本防覆盖/删除水印;服务端文件 `local/server-memory.json`) |
 | proxy-demo | `/examples/proxy-demo/` | 代理模式接 LLM(不泄露 apiKey)+ Provider 切换 |
 | multi-agent-demo | `/examples/multi-agent-demo/` | 多 Agent 共存 + 互斥切换 |
 
@@ -233,10 +235,10 @@ cp -R <仓库路径>/skills/page-agent-sdk-integrate ~/.claude/skills/
 
 | 产物 | 文件 | 适用场景 | 大小 |
 |---|---|---|---|
-| ESM(peer 外置) | `dist/page-agent-sdk.js` | npm 或 esm.sh `import`,模块化宿主推荐 | ~1.4 MB |
+| ESM(peer 外置) | `dist/page-agent-sdk.js` | npm 或 esm.sh `import`,模块化宿主推荐 | ~1.5 MB |
 | UMD | `dist/page-agent-sdk.umd.cjs` | Node/老 bundler `require` | ~1.2 MB |
 | IIFE(全量单文件) | `dist/page-agent-sdk.iife.js` | CDN `<script>` 直引,零配置 | ~2.3 MB |
-| **headless ESM**(无 UI 层) | `dist/page-agent-sdk.headless.js` | `page-agent-sdk/headless` —— `ui:false` 自建 UI 纯核心 | **~950 KB** |
+| **headless ESM**(无 UI 层) | `dist/page-agent-sdk.headless.js` | `page-agent-sdk/headless` —— `ui:false` 自建 UI 纯核心 | **~990 KB** |
 | **legacy ESM**(es2017 全量打包) | `dist/page-agent-sdk.legacy.js` | `page-agent-sdk/legacy` —— **webpack ≤4 / vue-cli 2-3 老构建链宿主**:`await import('page-agent-sdk/legacy')` 懒加载 chunk,零 transpile/零 peer | **~3.4 MB** |
 
 子路径入口:
@@ -248,7 +250,7 @@ cp -R <仓库路径>/skills/page-agent-sdk-integrate ~/.claude/skills/
 | `page-agent-sdk/query` | `jpEval` / `searchJson` / 沙箱等纯函数 | 只要 JSON 查询与路径工具 |
 | `page-agent-sdk/llm` | `createProxyLlm` | 只要代理 LLM 连接 |
 
-- **headless(`ui:false`)**:不渲染内置对话框,自渲染 `agent.messages`。要最精简 bundle,从 **headless 子路径** 引入 —— `import { createChatSdk } from 'page-agent-sdk/headless'`(ESM ~950KB vs 主包 ~1.4MB;去掉运行时从不使用的 marked/highlight.js/overlayscrollbars/ChatDialog —— dompurify 保留给 dom_edit HTML 净化)。
+- **headless(`ui:false`)**:不渲染内置对话框,自渲染 `agent.messages`。要最精简 bundle,从 **headless 子路径** 引入 —— `import { createChatSdk } from 'page-agent-sdk/headless'`(ESM ~990KB vs 主包 ~1.5MB;去掉运行时从不使用的 marked/highlight.js/overlayscrollbars/ChatDialog —— dompurify 保留给 dom_edit HTML 净化)。
 - **关闭无用能力**:`capabilities:{ dataOps:false, fetch:false, planning:false, skills:false, vfs:false, summarization:false, memory:false, subagent:false }` —— 移除对应工具 schema 与中间件(省 token)。
 - **CDN 用 esm.sh**:`import { createChatSdk } from 'https://esm.sh/page-agent-sdk'` —— peer 由 esm.sh 自动解析去重。
 - **依赖说明**:`@langchain/openai`、`@langchain/core` 与 `zod` 为必需 peer;`@langchain/anthropic`、`@modelcontextprotocol/sdk` 仅在用到时动态加载。
@@ -256,9 +258,9 @@ cp -R <仓库路径>/skills/page-agent-sdk-integrate ~/.claude/skills/
 ## 自测
 
 ```bash
-npm test             # 单元/集成自测(4777 断言,不依赖 LLM)
-npm run test:e2e     # 集成层 e2e(node 跑构建产物 dist,1500 项)
-npm run test:browser # 浏览器 E2E(Playwright + mock LLM,204 项)
+npm test             # 单元/集成自测(4883 断言,不依赖 LLM)
+npm run test:e2e     # 集成层 e2e(node 跑构建产物 dist,1557 项)
+npm run test:browser # 浏览器 E2E(Playwright + mock LLM,208 项)
 ```
 
 ## 开发

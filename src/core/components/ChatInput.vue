@@ -7,7 +7,7 @@
  * 快捷指令(ui-quick-wins Q1):quickActions chip 行,点击直接 sendMessage(prompt) 不预填输入框。
  * 元素拖入(ui-quick-wins Q4):onDropElement 声明时 window 捕获 dragstart 记源元素,drop 无文件分流回调。
  */
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import IconGlyph from './IconGlyph.vue'
 import { useChatContext } from '../composables/chatContext'
 import { captureSelectionQuote } from '../tools/quoteInput'
@@ -53,7 +53,95 @@ const maybeCaptureSelection = (): void => {
 }
 
 const fileInput = ref<HTMLInputElement | null>(null)
+const textareaRef = ref<HTMLTextAreaElement | null>(null)
 const dragOver = ref(false)
+
+/**
+ * 输入框高度:默认随内容自适应,顶部横条可拖拽手动调整(底部锚定的对话框里拖右下角向上扩展反直觉,
+ * 且原生手柄与发送按钮重叠 → 改为顶部拖拽条:向上拖增高、向下拖降低,双击/键盘恢复自适应)。
+ * 手动高度在会话内保持(超出内部滚动);未手动设置时按 scrollHeight 撑高,上限 50vh。
+ */
+const MAX_INPUT_HEIGHT_RATIO = 0.5
+const manualHeight = ref<number | null>(null)
+const resizing = ref(false)
+const getInputMinHeight = (el: HTMLTextAreaElement): number => {
+  const cs = getComputedStyle(el)
+  const lineHeight = parseFloat(cs.lineHeight) || 20
+  const padTop = parseFloat(cs.paddingTop) || 0
+  const padBottom = parseFloat(cs.paddingBottom) || 0
+  return Math.ceil(lineHeight * Math.max(1, props.inputRows) + padTop + padBottom)
+}
+const getInputMaxHeight = (): number => {
+  const vh = typeof window !== 'undefined' ? window.innerHeight : 800
+  return Math.max(60, Math.floor(vh * MAX_INPUT_HEIGHT_RATIO))
+}
+const applyTextareaHeight = (): void => {
+  const el = textareaRef.value
+  if (!el) return
+  const maxHeight = getInputMaxHeight()
+  if (manualHeight.value !== null) {
+    const h = Math.min(Math.max(manualHeight.value, getInputMinHeight(el)), maxHeight)
+    el.style.height = `${h}px`
+    el.style.overflowY = el.scrollHeight > h ? 'auto' : 'hidden'
+    return
+  }
+  el.style.height = 'auto'
+  const next = Math.min(Math.max(el.scrollHeight, getInputMinHeight(el)), maxHeight)
+  el.style.height = `${next}px`
+  el.style.overflowY = el.scrollHeight > next ? 'auto' : 'hidden'
+}
+const resizeTextarea = (): void => { applyTextareaHeight() }
+const resetManualHeight = (): void => {
+  manualHeight.value = null
+  void nextTick(applyTextareaHeight)
+}
+let resizeStartY = 0
+let resizeStartHeight = 0
+const onResizeMove = (e: PointerEvent): void => {
+  if (!resizing.value || !textareaRef.value) return
+  // 向上拖(事件 Y 变小)→ 增加高度;向下拖 → 降低
+  const delta = resizeStartY - e.clientY
+  const maxHeight = getInputMaxHeight()
+  const minHeight = getInputMinHeight(textareaRef.value)
+  manualHeight.value = Math.min(Math.max(resizeStartHeight + delta, minHeight), maxHeight)
+  applyTextareaHeight()
+}
+const onResizeEnd = (): void => {
+  if (!resizing.value) return
+  resizing.value = false
+  window.removeEventListener('pointermove', onResizeMove)
+  window.removeEventListener('pointerup', onResizeEnd)
+  window.removeEventListener('pointercancel', onResizeEnd)
+}
+const onResizeStart = (e: PointerEvent): void => {
+  const el = textareaRef.value
+  if (!el) return
+  e.preventDefault()
+  resizing.value = true
+  resizeStartY = e.clientY
+  resizeStartHeight = el.getBoundingClientRect().height
+  window.addEventListener('pointermove', onResizeMove)
+  window.addEventListener('pointerup', onResizeEnd)
+  window.addEventListener('pointercancel', onResizeEnd)
+  try { (e.currentTarget as HTMLElement | null)?.setPointerCapture?.(e.pointerId) } catch { /* ignore */ }
+}
+const onResizeKeydown = (e: KeyboardEvent): void => {
+  if (e.key !== 'ArrowUp' && e.key !== 'ArrowDown') return
+  e.preventDefault()
+  const el = textareaRef.value
+  if (!el) return
+  const base = manualHeight.value ?? el.getBoundingClientRect().height
+  const delta = e.key === 'ArrowUp' ? 24 : -24
+  manualHeight.value = Math.min(Math.max(base + delta, getInputMinHeight(el)), getInputMaxHeight())
+  applyTextareaHeight()
+}
+watch(inputText, () => { void nextTick(resizeTextarea) })
+watch(() => props.inputRows, () => { void nextTick(resizeTextarea) })
+const onWindowResize = (): void => resizeTextarea()
+onMounted(() => {
+  resizeTextarea()
+  window.addEventListener('resize', onWindowResize)
+})
 
 const openFilePicker = (): void => fileInput.value?.click()
 const onFileChange = (e: Event): void => {
@@ -121,6 +209,7 @@ onMounted(() => {
 onBeforeUnmount(() => {
   window.removeEventListener('dragstart', onWindowDragStart, true)
   window.removeEventListener('dragend', onWindowDragEnd, true)
+  window.removeEventListener('resize', onWindowResize)
   if (dragCleanupTimer) clearTimeout(dragCleanupTimer)
 })
 </script>
@@ -136,6 +225,20 @@ onBeforeUnmount(() => {
       @dragleave="dragOver = false"
       @drop.prevent="onDrop"
     >
+      <!-- 顶部高度拖拽条(替代原生右下角 resize:向上拖增高、向下拖降低,双击恢复自适应) -->
+      <div
+        class="chat-input-resize"
+        :class="{ active: resizing }"
+        role="separator"
+        aria-orientation="horizontal"
+        aria-label="调整输入框高度"
+        tabindex="0"
+        title="拖动调整输入框高度(向上拖增高;双击恢复自适应)"
+        data-test="input-resize"
+        @pointerdown="onResizeStart"
+        @dblclick="resetManualHeight"
+        @keydown="onResizeKeydown"
+      ><span class="chat-input-resize-grip"></span></div>
       <!-- 拖拽提示浮层:中心药丸(icon + 文案),容器整体柔和高亮 -->
       <div v-if="dragOver" class="drop-hint">
         <svg class="drop-hint-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="3"/><circle cx="9" cy="9" r="2"/><path d="m21 15-4.35-4.35a1.5 1.5 0 0 0-2.12 0L5 20"/></svg>
@@ -192,6 +295,7 @@ onBeforeUnmount(() => {
       <!-- 挂起门禁期禁发提示(gate-pending 死局修):确认/冲突条挂起时输入禁用,引导先处理确认条或停止 -->
       <div v-if="gatePending" class="gate-hint" data-test="gate-hint">{{ m.inputGateHint }}</div>
       <textarea
+        ref="textareaRef"
         v-model="inputText"
         class="chat-input"
         :placeholder="placeholder"
@@ -264,6 +368,23 @@ onBeforeUnmount(() => {
   transition: border-color 0.2s, box-shadow 0.2s;
 }
 .chat-input-wrap:focus-within { border-color: var(--cs-primary); box-shadow: 0 0 0 2px rgba(var(--cs-primary-rgb), 0.1); }
+/* 输入框顶部拖拽条:视觉提示 + ns-resize;悬停/拖拽高亮;双击/键盘恢复或微调高度 */
+.chat-input-resize {
+  position: absolute; top: 1px; left: 50%; transform: translateX(-50%);
+  width: 52px; height: 12px; z-index: 4;
+  display: flex; align-items: center; justify-content: center;
+  cursor: ns-resize; touch-action: none; user-select: none; border-radius: 6px; outline: none;
+  opacity: 0.55; transition: opacity 0.15s, background 0.15s;
+}
+.chat-input-resize:hover, .chat-input-resize:focus-visible, .chat-input-resize.active {
+  opacity: 1; background: rgba(var(--cs-primary-rgb, 31, 77, 58), 0.12);
+}
+.chat-input-resize-grip {
+  display: block; width: 28px; height: 3px; border-radius: 2px;
+  background: var(--cs-bg-muted, #9ca3af);
+}
+.chat-input-resize:hover .chat-input-resize-grip, .chat-input-resize.active .chat-input-resize-grip,
+.chat-input-resize:focus-visible .chat-input-resize-grip { background: var(--cs-primary, #1f4d3a); }
 /* 拖拽态:去虚线框 → 容器主色描边 + 柔和内衬高亮(::after 浮层),提示收敛为中心药丸 */
 .chat-input-wrap.drag-over { border-color: var(--cs-primary, #1f4d3a); }
 .chat-input-wrap.drag-over::after {
@@ -286,9 +407,9 @@ onBeforeUnmount(() => {
   to { opacity: 1; transform: translate(-50%, -50%) scale(1); }
 }
 /* chip 区:容器内顶部流式堆叠(聚焦 → 图片 → 错误);自然撑高容器,输入文字永不被遮 */
-.chip-stack { display: flex; flex-direction: column; gap: 6px; padding: 8px 8px 0; }
+.chip-stack { display: flex; flex-direction: column; gap: 6px; padding: 14px 8px 0; }
 /* 快捷指令行(ui-quick-wins Q1):容器内顶部一行 chip,描边轻量形态与聚焦 chip 区分(可点击发起动作) */
-.quick-actions { display: flex; flex-wrap: wrap; gap: 4px; padding: 8px 8px 0; }
+.quick-actions { display: flex; flex-wrap: wrap; gap: 4px; padding: 14px 8px 0; }
 .quick-action-chip {
   display: inline-flex; align-items: center; gap: 2px;
   padding: 2px 10px; border: 1px solid rgba(var(--cs-primary-rgb, 31, 77, 58), 0.35); border-radius: 10px;
@@ -337,8 +458,8 @@ onBeforeUnmount(() => {
 .quote-chip-icon { font-size: 11px; opacity: 0.8; }
 .quote-chip-text { font-size: 11px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 280px; }
 .chat-input {
-  display: block; width: 100%; border: none; outline: none; background: transparent; resize: vertical;
-  padding: 9px 12px 38px 12px; font-size: 13px; font-family: inherit; line-height: 1.5; color: var(--cs-bg-text, inherit);
+  display: block; width: 100%; border: none; outline: none; background: transparent; resize: none;
+  padding: 14px 12px 38px 12px; font-size: 13px; font-family: inherit; line-height: 1.5; color: var(--cs-bg-text, inherit);
   min-height: 38px; max-height: 50vh; overflow-y: auto;
   overflow-wrap: anywhere; word-break: break-word;
 }

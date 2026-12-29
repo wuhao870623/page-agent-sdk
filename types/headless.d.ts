@@ -948,6 +948,44 @@ export interface StorageStatus {
   lastError?: string;
   lastErrorAt?: number;
   lastSyncAt?: number;
+  /** 仅 server-sync:服务端备份当前是否可达 */
+  remoteAvailable?: boolean;
+  /** 仅 server-sync:最近一次拉取采纳了远端更新的时间 */
+  lastPullAt?: number;
+  /** 仅 server-sync:本地待推送被远端较新版本取代的累计次数 */
+  syncConflicts?: number;
+  /** 仅 server-sync:本地缓存已用字节 */
+  cacheBytes?: number;
+  /** 仅 server-sync:本地缓存容量上限(indexed 默认 50MB / local 4MB / memory 不限额) */
+  cacheLimit?: number;
+}
+/** server-backup-sync 版本信封(wire v1) */
+export interface StorageEnvelope {
+  __pgSync: 1;
+  value?: unknown;
+  version: number;
+  updatedAt: number;
+  writer: string;
+  deleted?: true;
+}
+export interface VersionedResult {
+  applied: boolean;
+  current?: StorageEnvelope;
+}
+/** HTTP StorageBackend 选项(server-backup-sync 约定契约) */
+export interface HttpStorageBackendOptions {
+  baseUrl: string;
+  headers?: Record<string, string>;
+  fetch?: typeof fetch;
+}
+/** server-backup-sync 固定入口选项(无策略/超时/重试配置) */
+export interface ServerSyncStorageOptions {
+  /** 服务端存储:StorageBackend 实例、baseUrl 字符串或 HTTP 选项 */
+  server: StorageBackend | string | HttpStorageBackendOptions;
+  /** 本地缓存:默认 'indexed';可传 'local' | 'session' | 'memory' | StorageBackend */
+  cache?: StorageBackendType | StorageBackend;
+  /** 库名,默认 'chat-sdk' */
+  dbName?: string;
 }
 /** Skill 独立持久化存储配置(与 storage 选项分离) */
 export interface SkillStoreConfig {
@@ -1000,6 +1038,8 @@ export interface StorageBackend {
   ready?: Promise<boolean>;
   /** 可选:元数据(组合后端/自定义后端声明主类型与 dbName,供配额默认值与状态反射) */
   meta?: StorageBackendMeta;
+  /** 可选版本条件写(wire v1):候选更新才原子写入;缺省回退 get→compare→set */
+  putIfNewer?(key: string, candidate: StorageEnvelope, signal?: AbortSignal): Promise<VersionedResult>;
 }
 export interface SessionStore {
   ready: Promise<boolean>;
@@ -1302,6 +1342,7 @@ export interface ChatSdk {
   /** 显式持久化当前轮(headless 用 sdk.stream 时需手动调:把 messages/vfs/todos 存 store;内置 useChat 经 onPersist 自动调。storage 未开启 → no-op) */
   afterRound(): void;
   /** 等待持久化落定(默认本地 pending+in-flight;sync:true 有界等待远端 mirror 队列;不 reject) */
+  /** 等待持久化落定(不 reject):默认等本地 pending+in-flight;`sync:true` 以 `syncTimeoutMs`(默认 5000)等远端同步(local-first 排空 mirror;server-sync 顺序执行本地 flush→拉取合并→推送排空双向) */
   flushStorage(opts?: { sync?: boolean; timeoutMs?: number; syncTimeoutMs?: number }): Promise<void>;
   /** 清除代码资产复用缓存(重新生成前调,强制子 agent 重新生成而非复用未提交工作副本) */
   clearCodeReuse(): void;
@@ -1950,6 +1991,10 @@ export declare function createSessionStoreWithBackend(config: StorageConfig, bac
 export declare function createMemoryBackend(): StorageBackend;
 export declare function createWebStorageBackend(storage: Storage): StorageBackend;
 export declare function createSyncedBackend(opts: CreateSyncedBackendOptions): StorageBackend;
+/** server-backup-sync 固定入口(本地为主 + 服务端备份双向版本同步) */
+export declare function createServerSyncStorage(opts: ServerSyncStorageOptions): StorageConfig;
+/** HTTP StorageBackend 客户端(无缓存直连/服务端契约) */
+export declare function createHttpStorageBackend(opts: HttpStorageBackendOptions): StorageBackend;
 export declare function isQuotaError(err: unknown): boolean;
 /** 创建 Skill 独立持久化存储(与 storage 选项分离;默认 indexedDB,可手动指定 id 跨页复用) */
 export declare function createSkillStore(config?: SkillStoreConfig): SkillStore;

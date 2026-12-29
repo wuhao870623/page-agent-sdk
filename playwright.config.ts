@@ -38,6 +38,7 @@ export default defineConfig({
     // 假值让构造通过,实际请求被 page.route 拦截,不连真 LLM。
     // model 需 ≥200K 上下文窗口过 createChatSdk MIN_CONTEXT_WINDOW 校验(harden-context-resilience);
     // glm-5.2=1M。旧 deepseek-v4-flash(16K)<200K 会启动 throw 致 ChatDialog 不挂载
-    env: { VITE_AI_API_KEY: 'sk-mock', VITE_AI_MODEL: 'glm-5.2' },
+    // VITE_ANTHROPIC_API_KEY 同为假值(rag-demo 走 anthropic 协议;实际请求被 page.route 拦截,无 .env 也能构造 ChatAnthropic)
+    env: { VITE_AI_API_KEY: 'sk-mock', VITE_AI_MODEL: 'glm-5.2', VITE_ANTHROPIC_API_KEY: 'sk-mock' },
   },
 })

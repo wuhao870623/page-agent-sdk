@@ -56,7 +56,7 @@ npm install page-agent-sdk zod @langchain/openai @langchain/core
 | CDN · IIFE | `<script src="https://unpkg.com/page-agent-sdk"></script>` → `ChatSdk.createChatSdk({...})` | Zero config, single file |
 | No-UI subpath | `import { createChatSdk } from 'page-agent-sdk/headless'` | Custom UI or Node, smallest bundle |
 
-The **headless subpath** is a separately built lean bundle (`dist/page-agent-sdk.headless.js`, ESM ~950KB / gzip ~320KB vs main ESM ~1.4MB): it drops UI-only dependencies (markdown rendering, code highlighting, the chat dialog). The `createChatSdk` signature is identical to the main package — only the import source changes. Use it with `ui: false`.
+The **headless subpath** is a separately built lean bundle (`dist/page-agent-sdk.headless.js`, ESM ~990KB / gzip ~330KB vs main ESM ~1.5MB): it drops UI-only dependencies (markdown rendering, code highlighting, the chat dialog). The `createChatSdk` signature is identical to the main package — only the import source changes. Use it with `ui: false`.
 
 The **legacy subpath** (for webpack ≤ 4 / vue-cli 2-3 projects): an es2017 fully-bundled artifact (`dist/page-agent-sdk.legacy.js`, ~3.4MB, lazy-loaded via `await import()` so it never enters your first-screen bundle). Write `const { createChatSdk } = await import('page-agent-sdk/legacy')`.
 
@@ -634,8 +634,8 @@ sdk.resetSession()                   // reset to a fresh session
 **Storage reliability (4.34+)**:
 
 - Options: `storage: { backend, opTimeoutMs?, flushTimeoutMs?, maxBytes?, maxBytesPerSession?, debounceMs?, evictionWatermark? }`. `opTimeoutMs` bounds each logical operation (`commit`/`load`/`createSession`/`updateTitle`/`deleteSession`/`scan`; default 10000, 0 disables); `flushTimeoutMs` is the caller wait cap for flush (default 5000).
-- Waiting for persistence: `await sdk.flushStorage({ timeoutMs?, sync?, syncTimeoutMs? })`. Default waits for local pending + in-flight commits (never re-submits, never rejects; timeouts are reported via events); `sync: true` uses a separate bounded budget to drain the composite backend's remote mirror queue. After headless `stream()`: `sdk.afterRound(); await sdk.flushStorage()`.
-- Status and events: `sdk.inspect().storage` → `{ backend, sync, degraded, pendingSync, lastError?, lastErrorAt?, lastSyncAt? }` (O(1)); `sdk.on(cb)`/`onEvent` receives `{ type: 'storage', event }` (`write_failed` / `degraded` / `evicted` / `quota`; high-frequency `flush` is not forwarded); `debugLogs` records `storage_*` stages.
+- Waiting for persistence: `await sdk.flushStorage({ timeoutMs?, sync?, syncTimeoutMs? })`. Default waits for local pending + in-flight commits (never re-submits, never rejects; timeouts are reported via events); `sync: true` uses a separate bounded budget to drain the composite backend's remote mirror queue (under server-sync the same budget runs local flush → pull-merge → push-drain, i.e. a full bidirectional sync). After headless `stream()`: `sdk.afterRound(); await sdk.flushStorage()`.
+- Status and events: `sdk.inspect().storage` → `{ backend, sync, degraded, pendingSync, lastError?, lastErrorAt?, lastSyncAt? }` (O(1)); server-sync adds `remoteAvailable?/lastPullAt?/syncConflicts?/cacheBytes?/cacheLimit?`. `sdk.on(cb)`/`onEvent` receives `{ type: 'storage', event }` (`write_failed` / `degraded` / `evicted` / `quota`; high-frequency `flush` is not forwarded); `debugLogs` records `storage_*` stages (server-sync conflicts use `storage_sync_conflict`).
 - Local-first with remote mirror: pass a composite backend as `storage.backend` (local stays primary and the mirror runs asynchronously; a missing local session is restored from the mirror only via explicit `session.id` / `switchSession(id)`; `listSessions` reads local only):
 
 ```ts
@@ -655,6 +655,33 @@ createChatSdk({
   },
 })
 ```
+
+- **Server-backup sync (4.35+; local ≈ memory cache, server ≈ disk)**: writes land locally first and return immediately; startup/recovery merges with the server bidirectionally by version. With an empty local cache (new device / cleared cache), startup pulls the server into the local cache before reading (`listSessions`/`autoResume` can discover existing server sessions). When the server is unreachable, the local cache keeps working and pending writes queue up; on reconnect they sync automatically. The entry point has no strategy knobs (only `server`, optional `cache`/`dbName`):
+
+```ts
+import { createChatSdk, createServerSyncStorage, createHttpStorageBackend } from 'page-agent-sdk'
+
+// 1) Local-first cache + server backup (cache defaults to 'indexed'; also 'local' | 'session' | 'memory' | custom StorageBackend)
+createChatSdk({
+  id: 'editor',
+  storage: createServerSyncStorage({
+    server: { baseUrl: '/api/server-memory' }, // or 'http://...' or a StorageBackend instance from your backend SDK
+    dbName: 'my-app',
+  }),
+})
+
+// 2) No local cache at all — direct to server (server is the only store; no queue/envelopes; failures use primary write_failed)
+createChatSdk({
+  id: 'editor',
+  storage: { backend: createHttpStorageBackend({ baseUrl: '/api/server-memory' }) },
+})
+```
+
+  - **Version guard / no resurrection**: every record is stored as `{__pgSync:1,value,version,updatedAt,writer,deleted?}`; comparison is `updatedAt > version > tombstone > writer`. An older server version never overwrites newer local memory; a newer server version is adopted (`lastPullAt` updates). `deleteSession`/`clearPrefix` write persistent deletion watermarks so deletions don't resurrect across offline/multiple clients. Local writes persist a pending queue and push in the background (80ms debounce + exponential backoff); retry recovery pulls + pushes.
+  - **Cache capacity management**: the local cache is disposable, so it has a budget — `indexed` 50MB / `local` 4MB / `memory` unlimited by default. Above 90% it LRU-evicts the oldest idle complete sessions down to ≤70% based on `lastAccessed`; eviction only removes local cache (never server data, never writes a watermark). Sessions with pending writes, the most recently active session, and reserved keys are never evicted. Quota errors evict idle sessions and retry first; if still failing, errors are recorded without breaking startup. Oversized single sessions are not cached — loaded on demand online, with an explicit cache-miss error offline (never mistreated as an empty session). `localStorage` is only ~5MB; prefer the default `indexed`.
+  - **flush and status**: `await sdk.flushStorage({ sync: true })` runs local flush → pull-merge → push-drain within `syncTimeoutMs` (default 5000, bounded and never rejects). When a pull adopts remote updates the live session middleware is not hot-updated — compare `inspect().storage.lastPullAt` before/after and reload or `switchSession` when it changes. Status adds `remoteAvailable/lastPullAt/syncConflicts/cacheBytes/cacheLimit`.
+  - **Server file example**: `examples/node/server-file-storage.mjs` is a zero-dependency JSON-file server (`get/set/del/scan/clearPrefix` + atomic `ifNewer` conditional write); Vite dev mounts it at `/api/server-memory` (file `local/server-memory.json`). It can also run standalone with `node examples/node/server-file-storage.mjs` (default port 3100; `baseUrl: 'http://localhost:3100/api/server-memory'`). It is for local demos only: single-file serial write chain, CORS `*`, no auth. For production, replace it with a database conditional write (`UPDATE ... WHERE` / transaction) + auth. Legacy prototype `__memsync` cache data is incompatible — clear old cache when upgrading the demo.
+  - **Trade-offs**: `cache:'memory'` keeps the cache only for the current page session (reload loses local cache and pending queue; the server refills it); direct no-cache mode has no offline queue or version merge; persistent cache + server backup is the recommended default. No CRDT/version vectors — extreme clock skew and no-CAS backends are best-effort.
 
 **Several AIs on one page**: a different `id` per `createChatSdk` keeps them isolated (data, history, tools). To let several dialogs share one AI, use the same `id` plus `shareContext: true`.
 

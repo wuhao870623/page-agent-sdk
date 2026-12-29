@@ -132,7 +132,9 @@ export type { PermissionRule, PermissionOp } from './harness/permissions'
 export { createVfs, type VfsOptions, type VfsStore, type VfsPersist, type VfsPoolKey } from './backends/vfs'
 // 持久化存储(IndexedDB + 多 agent 隔离 + 全局配额/LRU 淘汰)
 export { createSessionStore, createSessionStoreWithBackend, createMemoryBackend, createWebStorageBackend, createSyncedBackend, isQuotaError } from './backends/storage'
-export type { StorageConfig, StorageBackendType, SessionStore, SessionMeta, SessionSnapshot, StorageEvent, StorageBackend, StorageKind, StorageStatus, StorageBackendMeta, CreateSyncedBackendOptions } from './backends/storage'
+export type { StorageConfig, StorageBackendType, SessionStore, SessionMeta, SessionSnapshot, StorageEvent, StorageBackend, StorageKind, StorageStatus, StorageBackendMeta, CreateSyncedBackendOptions, StorageEnvelope, VersionedResult } from './backends/storage'
+export { createServerSyncStorage, createHttpStorageBackend } from './backends/serverSync'
+export type { ServerSyncStorageOptions, HttpStorageBackendOptions } from './backends/serverSync'
 export { createSkillStore } from './backends/skillStore'
 export type { SkillStore, SkillStoreConfig, PersistedSkill } from './backends/skillStore'
 // 通用消息 / 上下文类型

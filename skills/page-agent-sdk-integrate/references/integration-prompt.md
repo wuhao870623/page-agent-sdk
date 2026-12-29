@@ -131,7 +131,7 @@ const sdk = createChatSdk({
 | `systemPrompt` | string | Business description; `reliableWriteRules` auto-appended with `---` |
 | `appendReliableWriteRules` | `true` (default) | Auto-append reliable write rules; set `false` to disable |
 | `skills` | `defineSkill[]` | Business field docs, Agent `load_skill` on demand |
-| `storage` | `'memory'`/`'local'`/... | Persistence (messages/vfs/todos/memory; **does NOT persist bind**) |
+| `storage` | `'memory'`/`'local'`/... | Persistence (messages/vfs/todos/memory; **does NOT persist bind**). For local cache + server backup use `createServerSyncStorage({ server: { baseUrl } })`; local-first mirror is `createSyncedBackend({ primary, mirror })`; no local cache: `{ backend: createHttpStorageBackend({ baseUrl }) }` |
 | `llm.temperature` | `0.3` | Low temp recommended for large JSON ops |
 | `onEvent` | `(e) => {}` | Event callback; `data_change` triggers re-render |
 | `checkpoint` | `true` | Session-level rollback (per-round snapshot; one-click restore if broken) |

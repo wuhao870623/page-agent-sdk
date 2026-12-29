@@ -17,6 +17,8 @@ import type { AgentMessage, TokenUsage } from '../types'
 import type { VfsFile, Todo, Mission, WorkingMemory, Focus } from '../harness/state'
 import type { PlanConfirmationRecord } from '../harness/humanConfirm'
 import { makeId } from '../utils/id'
+import type { StorageEnvelope, VersionedResult } from './syncEnvelope'
+export type { StorageEnvelope, VersionedResult } from './syncEnvelope'
 
 // ===== 默认值 =====
 const DEFAULT_DB_NAME = 'chat-sdk'
@@ -33,13 +35,13 @@ const DEFAULT_OP_TIMEOUT_MS = 10000
 const DEFAULT_FALLBACK_TIMEOUT_MS = 3000
 const MAX_TIMEOUT_MS = 2_147_483_647
 const EVICT_DELAY_MS = 300
-const META_KIND = '__meta__'
-const KEY_PREFIX = 'v:1'
+export const META_KIND = '__meta__'
+export const KEY_PREFIX = 'v:1'
 /** 组合后端队列/墓碑保留前缀(不落在任何 dbName 会话前缀下,不被 list/evict scan 扫到) */
 const SYNC_PREFIX = 'v:1::__pg_sync__'
 
 export type SnapshotKind = 'messages' | 'vfs' | 'todos' | 'memory' | 'checkpoints' | 'usage' | 'mission' | 'workingMemory' | 'focus' | 'planConfirmation'
-const SNAPSHOT_KINDS: SnapshotKind[] = ['messages', 'vfs', 'todos', 'memory', 'checkpoints', 'usage', 'mission', 'workingMemory', 'focus', 'planConfirmation']
+export const SNAPSHOT_KINDS: SnapshotKind[] = ['messages', 'vfs', 'todos', 'memory', 'checkpoints', 'usage', 'mission', 'workingMemory', 'focus', 'planConfirmation']
 /** StorageKind:快照 kind + 会话级 meta/删除操作(写入失败事件与队列元数据的类型字段) */
 export type StorageKind = SnapshotKind | '__meta__' | '__session__'
 
@@ -129,6 +131,16 @@ export interface StorageStatus {
   lastErrorAt?: number
   /** 最近一次 mirror 同步成功时间 */
   lastSyncAt?: number
+  /** 仅 server-sync:服务端备份当前是否可达(启动探测后布尔) */
+  remoteAvailable?: boolean
+  /** 仅 server-sync:最近一次拉取采纳了远端更新(>0 条)的时间;宿主据此决定 reload */
+  lastPullAt?: number
+  /** 仅 server-sync:本地待推送被远端较新版本取代的累计次数 */
+  syncConflicts?: number
+  /** 仅 server-sync:本地缓存已用字节 */
+  cacheBytes?: number
+  /** 仅 server-sync:本地缓存容量上限(默认 indexed 50MB / local 4MB / memory 不限额) */
+  cacheLimit?: number
 }
 
 export interface SessionStore {
@@ -168,6 +180,8 @@ export interface StorageBackend {
   ready?: Promise<boolean>
   /** 可选:元数据(组合后端/自定义后端声明主类型与 dbName,供配额默认值与状态反射) */
   meta?: StorageBackendMeta
+  /** 可选版本条件写(wire v1):仅当 candidate 比当前条目新时原子写入;不实现时引擎回退 get→compare→set */
+  putIfNewer?(key: string, candidate: StorageEnvelope, signal?: AbortSignal): Promise<VersionedResult>
 }
 
 /** 后端类型 → 默认全局配额(WebStorage 贴合浏览器 ~5MB 上限并留余量,避免运行时频繁 QuotaExceeded) */
@@ -187,13 +201,13 @@ export function isQuotaError(err: unknown): boolean {
 export function encodeKey(dbName: string, agentId: string, sessionId: string, kind: string): string {
   return [KEY_PREFIX, dbName, agentId, sessionId, kind].join('::')
 }
-function sessionPrefix(dbName: string, agentId: string, sessionId: string): string {
+export function sessionPrefix(dbName: string, agentId: string, sessionId: string): string {
   return [KEY_PREFIX, dbName, agentId, sessionId].join('::') + '::'
 }
-function agentPrefix(dbName: string, agentId: string): string {
+export function agentPrefix(dbName: string, agentId: string): string {
   return [KEY_PREFIX, dbName, agentId].join('::') + '::'
 }
-function globalPrefix(dbName: string): string {
+export function globalPrefix(dbName: string): string {
   return [KEY_PREFIX, dbName].join('::') + '::'
 }
 function syncStateKey(dbName: string): string {
@@ -289,7 +303,7 @@ function normalizeOptionalTimeout(v: number | undefined, dflt: number): number {
  * 一次逻辑操作的共享截止时间:单 AbortController + 单 timer;所有子调用经 call() 共用。
  * 超时 abort 并让在途/后续 call 统一 reject StorageTimeoutError;底层迟到 Promise 拒绝被吞。
  */
-class OpDeadline {
+export class OpDeadline {
   readonly signal: AbortSignal | undefined
   private readonly ctrl: AbortController | undefined
   private readonly timer: ReturnType<typeof setTimeout> | undefined
@@ -383,7 +397,7 @@ class OpDeadline {
   }
 }
 
-function sleep(ms: number): Promise<void> {
+export function sleep(ms: number): Promise<void> {
   return new Promise((r) => setTimeout(r, ms))
 }
 
@@ -549,7 +563,7 @@ export function createIdbBackend(dbName: string): Promise<StorageBackend> {
 
 /** WebStorage 后端(localStorage/sessionStorage 适配 StorageBackend 接口;同步 API 包 Promise) */
 /** 存储记录存在但无法解析 —— 与「不存在」是两回事:读到它的调用方不能据此认定没有已存内容 */
-class CorruptRecordError extends Error {
+export class CorruptRecordError extends Error {
   constructor(key: string) {
     super(`存储记录损坏,无法解析:${key}`)
     this.name = 'CorruptRecordError'
@@ -557,7 +571,7 @@ class CorruptRecordError extends Error {
 }
 /** 严格读(模块内部通道,不在 StorageBackend 接口上):记录存在但无法解析时抛 CorruptRecordError。load 用它区分
  *  「损坏」与「不存在」(fix-silent-data-loss-followups D6);`get` 本身维持 P1-12 口径(损坏 → undefined,写路径照常自愈) */
-const STRICT_GET = Symbol('pageAgentStrictGet')
+export const STRICT_GET = Symbol('pageAgentStrictGet')
 
 export function createWebStorageBackend(storage: Storage): StorageBackend {
   const backend: StorageBackend = {
@@ -625,7 +639,7 @@ export async function createBuiltinBackend(type: StorageBackendType, dbName: str
 }
 
 /** per-key 串行队列:同一 metaKey 的 read-modify-write 不并发(防 lost-update) */
-function runSerial<T>(chains: Map<string, Promise<unknown>>, key: string, fn: () => Promise<T>): Promise<T> {
+export function runSerial<T>(chains: Map<string, Promise<unknown>>, key: string, fn: () => Promise<T>): Promise<T> {
   const prev = chains.get(key) ?? Promise.resolve()
   const next = prev.then(fn, fn)
   chains.set(
@@ -672,12 +686,12 @@ interface ParsedSessionKey {
   kind: string
 }
 
-function parseSessionKey(key: string): ParsedSessionKey | null {
+export function parseSessionKey(key: string): ParsedSessionKey | null {
   const parts = key.split('::')
   if (parts.length < 5 || parts[0] !== KEY_PREFIX) return null
   return { agentId: parts[2], sessionId: parts[3], kind: parts[4] }
 }
-function parseSessionPrefix(prefix: string): { agentId: string; sessionId: string } | null {
+export function parseSessionPrefix(prefix: string): { agentId: string; sessionId: string } | null {
   const trimmed = prefix.endsWith('::') ? prefix.slice(0, -2) : prefix
   const parts = trimmed.split('::')
   if (parts.length < 4 || parts[0] !== KEY_PREFIX) return null
@@ -695,20 +709,47 @@ function toStorageKind(kind: string): StorageKind {
   return '__meta__'
 }
 
-interface SyncedControl {
+export interface SyncedControl {
   loadFallback(agentId: string, sessionId: string, signal?: AbortSignal): Promise<{ snapshot: SessionSnapshot; meta: SessionMeta } | undefined>
   setPrimaryOnly(key: string, value: unknown, signal?: AbortSignal): Promise<void>
   clearPrefixPrimaryOnly(prefix: string, signal?: AbortSignal): Promise<void>
   degradePrimary(): void
   drainSync(budgetMs: number): Promise<void>
-  syncStatus(): { pendingSync: number; lastSyncAt?: number; lastError?: string; lastErrorAt?: number }
+  syncStatus(): {
+    pendingSync: number
+    lastSyncAt?: number
+    lastError?: string
+    lastErrorAt?: number
+    remoteAvailable?: boolean
+    lastPullAt?: number
+    syncConflicts?: number
+    cacheBytes?: number
+    cacheLimit?: number
+    degraded?: boolean
+  }
   subscribe(cb: (e: StorageEvent) => void): () => void
+  /** 仅 server-sync:该前缀是否有待推送(淘汰保护);未实现视为 false */
+  isPrefixPending?(prefix: string): boolean
+  /** 仅 server-sync:本地缓存缺失且被标记为淘汰/超大时在线按需加载;抛错=缓存不可用且服务端不可用 */
+  loadMissing?(agentId: string, sessionId: string, budgetMs: number): Promise<{ snapshot: SessionSnapshot; meta: SessionMeta } | undefined>
+  /** 仅 server-sync:flush 前取消 push debounce timer */
+  cancelDebounce?(): void
+  /** 仅 server-sync:缓存写配额由引擎自行处理(不触发 SessionStore 整体降级内存) */
+  ownsQuotaHandling?: boolean
+  /** 内部 debug 留痕订阅(stage: storage_sync_conflict 等,不新增 StorageEvent 类型) */
+  subscribeDebug?(cb: (entry: { stage: string; [k: string]: unknown }) => void): () => void
+  /** 生命周期释放(清 timer/abort 在途);未实现为 no-op */
+  dispose?(): void
 }
 
 const syncedControls = new WeakMap<StorageBackend, SyncedControl>()
 /** 供 SessionStore / 测试内部取组合后端控制面(不导出于包入口) */
 export function getSyncedControl(backend: StorageBackend | null | undefined): SyncedControl | undefined {
   return backend ? syncedControls.get(backend) : undefined
+}
+/** 内部:serverSync 引擎注册控制面(不导出于包入口) */
+export function registerSyncedControl(backend: StorageBackend, control: SyncedControl): void {
+  syncedControls.set(backend, control)
 }
 
 export function createSyncedBackend(opts: CreateSyncedBackendOptions): StorageBackend {
@@ -1238,6 +1279,18 @@ function createSessionStoreImpl(config: StorageConfig = {}, backendOverride?: St
   }
 
   let controlUnsub: (() => void) | null = null
+  let controlDebugUnsub: (() => void) | null = null
+  const debugListeners = new Set<(entry: { stage: string; [k: string]: unknown }) => void>()
+  const debugBuffer: Array<{ stage: string; [k: string]: unknown }> = []
+  function emitStorageDebug(entry: { stage: string; [k: string]: unknown }): void {
+    if (debugListeners.size === 0) {
+      if (debugBuffer.length < 50) debugBuffer.push(entry)
+      return
+    }
+    for (const cb of Array.from(debugListeners)) {
+      try { cb(entry) } catch { /* ignore */ }
+    }
+  }
   function attachControl(backendObj: StorageBackend): void {
     const ctl = getSyncedControl(backendObj)
     if (!ctl || controlUnsub) return
@@ -1245,12 +1298,17 @@ function createSessionStoreImpl(config: StorageConfig = {}, backendOverride?: St
       if (e.type === 'write_failed') recordPrimaryError(e.error)
       emit(e)
     })
+    if (ctl.subscribeDebug) {
+      controlDebugUnsub = ctl.subscribeDebug((entry) => emitStorageDebug(entry))
+    }
   }
 
   // 启动:按 backend 类型或注入实例选后端;不可用降级 memory(永不冒泡)
   ;(async () => {
     try {
       if (suppliedBackend) {
+        // 先接控制面:server-sync 启动期（await ready 前）失败/冲突事件可观察(缓冲于 initLogs)
+        attachControl(suppliedBackend)
         if (suppliedBackend.ready) {
           let ok = false
           try { ok = await suppliedBackend.ready } catch { ok = false }
@@ -1261,11 +1319,9 @@ function createSessionStoreImpl(config: StorageConfig = {}, backendOverride?: St
             recordPrimaryError(reason)
             Promise.resolve().then(() => emit({ type: 'degraded', reason }))
           }
-          attachControl(backend)
           settle(ok !== false)
         } else {
           backend = suppliedBackend
-          attachControl(backend)
           settle(true)
         }
         return
@@ -1349,6 +1405,12 @@ function createSessionStoreImpl(config: StorageConfig = {}, backendOverride?: St
       } catch (err) {
         if (isStorageCancelled(err)) return 'cancelled'
         if (isQuotaError(err) && !degradedToMemory) {
+          const quotaCtl = getSyncedControl(backend)
+          if (quotaCtl?.ownsQuotaHandling) {
+            // server-sync 自行处理缓存配额(淘汰重试后仍失败):不整体降级内存,失败可观察
+            emitFailure('primary', agentId, sessionId, kind, err, isStorageTimeout(err) || op.timedOut)
+            return 'failed'
+          }
           degradedToMemory = true
           degradedFlag = true
           try {
@@ -1466,6 +1528,7 @@ function createSessionStoreImpl(config: StorageConfig = {}, backendOverride?: St
       for (const m of victims) {
         const prefix = sessionPrefix(dbName, m.agentId, m.sessionId)
         const ctl = getSyncedControl(backend)
+        if (ctl?.isPrefixPending?.(prefix)) continue // server-sync:含待推送的会话不被 LRU 淘汰
         if (ctl) await op.call((signal) => ctl.clearPrefixPrimaryOnly(prefix, signal))
         else await op.call((signal) => backend.clearPrefix(prefix, signal))
         clearCommittedPrefix(prefix)
@@ -1513,11 +1576,16 @@ function createSessionStoreImpl(config: StorageConfig = {}, backendOverride?: St
     return {
       backend: backendKind,
       sync: !!ctl,
-      degraded: degradedFlag,
+      degraded: degradedFlag || cs?.degraded === true,
       pendingSync: cs?.pendingSync ?? 0,
       ...(err !== undefined ? { lastError: err.slice(0, 200) } : {}),
       ...(errAt !== undefined ? { lastErrorAt: errAt } : {}),
       ...(cs?.lastSyncAt !== undefined ? { lastSyncAt: cs.lastSyncAt } : {}),
+      ...(cs?.remoteAvailable !== undefined ? { remoteAvailable: cs.remoteAvailable } : {}),
+      ...(cs?.lastPullAt !== undefined ? { lastPullAt: cs.lastPullAt } : {}),
+      ...(cs?.syncConflicts !== undefined ? { syncConflicts: cs.syncConflicts } : {}),
+      ...(cs?.cacheBytes !== undefined ? { cacheBytes: cs.cacheBytes } : {}),
+      ...(cs?.cacheLimit !== undefined ? { cacheLimit: cs.cacheLimit } : {}),
     }
   }
 
@@ -1575,6 +1643,12 @@ function createSessionStoreImpl(config: StorageConfig = {}, backendOverride?: St
         }
         // 本地缺失:组合后端按会话回退远端(仅显式 load;listSessions 不触网)
         if (!ctl) return undefined
+        if (ctl.loadMissing) {
+          const r = await ctl.loadMissing(agentId, sessionId, opTimeoutMs)
+          if (!r) return undefined
+          seedCommitted(agentId, sessionId, r.snapshot)
+          return r.snapshot
+        }
         const fb = await ctl.loadFallback(agentId, sessionId)
         if (!fb) return undefined
         // 配额校验:总字节 ≤ maxBytesPerSession 才写回本地(meta.bytes 按实际 kinds 重算)
@@ -1771,18 +1845,49 @@ function createSessionStoreImpl(config: StorageConfig = {}, backendOverride?: St
       listeners.clear()
       controlUnsub?.()
       controlUnsub = null
+      controlDebugUnsub?.()
+      controlDebugUnsub = null
+      const ctl = getSyncedControl(backend)
+      try { ctl?.dispose?.() } catch { /* ignore */ }
+      debugListeners.clear()
+      debugBuffer.length = 0
     },
   }
   storeSyncDrainers.set(storeObj, (ms) => {
     const ctl = getSyncedControl(backend)
     return ctl ? ctl.drainSync(ms) : Promise.resolve()
   })
+  storeSyncCancelers.set(storeObj, () => {
+    const ctl = getSyncedControl(backend)
+    try { ctl?.cancelDebounce?.() } catch { /* ignore */ }
+  })
+  storeDebugHooks.set(storeObj, {
+    subscribe(cb) {
+      debugListeners.add(cb)
+      for (const e of debugBuffer.splice(0)) {
+        try { cb(e) } catch { /* ignore */ }
+      }
+      return () => { debugListeners.delete(cb) }
+    },
+  })
   return storeObj
 }
 
 const storeSyncDrainers = new WeakMap<SessionStore, (budgetMs: number) => Promise<void>>()
+const storeSyncCancelers = new WeakMap<SessionStore, () => void>()
+interface StoreDebugHook { subscribe(cb: (entry: { stage: string; [k: string]: unknown }) => void): () => void }
+const storeDebugHooks = new WeakMap<SessionStore, StoreDebugHook>()
 /** Host API 内部用:触发组合后端 sync 队列排空并有界等待(无组合后端立即 resolve) */
 export function drainSessionStoreSync(store: SessionStore, budgetMs: number): Promise<void> {
   const fn = storeSyncDrainers.get(store)
   return fn ? fn(budgetMs) : Promise.resolve()
+}
+/** Host API 内部用:flush sync 前取消 server-sync push debounce(让本地 flush 入队后由 syncNow 统一拉+推) */
+export function cancelSessionStoreSyncDebounce(store: SessionStore): void {
+  storeSyncCancelers.get(store)?.()
+}
+/** 内部 debug 留痕订阅(createChatSdk 接 debugLogs;不新增 StorageEvent 类型) */
+export function subscribeSessionStoreDebug(store: SessionStore, cb: (entry: { stage: string; [k: string]: unknown }) => void): () => void {
+  const hook = storeDebugHooks.get(store)
+  return hook ? hook.subscribe(cb) : () => {}
 }

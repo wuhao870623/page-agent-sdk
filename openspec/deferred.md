@@ -873,3 +873,13 @@ A3 曾写「116 个模块」,实测 sec-*.ts = **115**(runner import 同数)—�
 - **en-US 真 LLM `uispec` 全量复验未跑**:⏸。现有演示(`examples/*`)没有 locale 开关,`npm run test:real -- uispec` 固定以 zh-CN 运行;本次以「真 LLM en-US 冒烟」替代(createChatSdk headless + i18n en-US,工具描述全英文,模型 2s 按要求 write 落地并英文回复)。重启触发条件:demo 增加 locale 查询参数开关,或第二期将门禁检测正则英文化后,以 en-US 跑一轮 uispec 并确认无劣化。
 - **门禁检测正则仍以中文表达为锚**:⏸。本期迁的是模型可见**文案**(工具描述 / usageHints / 回灌),判定用的正则(`detectActionImperative` 中文动词表 / `detectStatusQuery` / `COMPLETION_ASSERT_RE` / `detectPageAssertion` / `detectTransitionalReply` 等)仍只认中文措辞 —— en-US 下用户用英文下指令、模型用英文回复时,零工具/状态询问/页面断言等门禁的**触发面**窄于 zh(完结门禁按 todos 未完成直接触发,不受影响)。重启触发条件:第二期(英文指令/回复的门禁检测)或收到 en-US 集成方门禁漏拦反馈。
 - **自定义 `use_<custom-id>` / 自定义子 agent description 未翻译**:⏸。目录按工具名覆盖(内置 use_html / use_rag / use_worker 已入目录);集成方自定义 id 的委派工具描述仍由 `委派给「<description>」` 中文模板生成(en 下保留宿主 description 原文 + 中文模板)。重启触发条件:en-US 下自定义子 agent 反馈,或把委派工具描述模板也纳入 locale。
+
+## 2026-12-29(server-backup-sync 实施期登记 / 非目标暂缓)
+
+> 输入 = `openspec/changes/server-backup-sync`(4.35.0)固定流程边界与风险清单。每项格式:结论 / 核心理由 / 重启触发条件。
+
+- **跨端增量同步 / 批量协议**:⏸ 暂缓。当前启动全量 `scan` 命名空间 + 逐 key 合并,适用于中小规模;海量会话/大快照启动流量与耗时未优化(增量 cursor/批量接口需扩展 `StorageBackend` 契约)。重启触发条件:真实集成方会话数/体积达到启动预算(1200ms 拉取)频繁超时,或明确提出增量化需求。
+- **CRDT / 版本向量 / 多主冲突字段合并**:⏸。当前为版本信封 LWW(`updatedAt>version>墓碑>writer`)+ 冲突计数/debug 留痕,非字段级合并;极端时钟偏差与无 CAS 后端并发为 best-effort。重启触发条件:多端同时编辑同一会话字段成为常态,且 LWW 丢更新不可接受。
+- **服务端鉴权 / 多租户 / 多实例并发条件写**:⏸。`examples/node/server-file-storage.mjs` 仅单进程文件串行写链 + CORS `*` + 无鉴权,文档已写生产契约(DB 条件写 `UPDATE ... WHERE`/事务 + 鉴权);SDK HTTP 契约预留 `headers` 但不含鉴权方案。重启触发条件:提供生产级服务端参考实现或收到鉴权/多实例并发需求。
+- **删除水印 / 墓碑 GC 工具**:⏸。V1 安全优先不物理删远端旧条目,水印与墓碑长期占用服务端空间;文档给出可选 GC 策略(仅清理严格早于水印且无待推送条目),未实现自动 GC API。重启触发条件:服务端文档体积增长被观测为问题,或集成方需要显式清理入口。
+- **on-demand `loadMissing` 未命中时保留 stale 标记**:⏸(提示)。被淘汰/超大标记 + 按需加载路径覆盖主要场景;若远端恢复后超大 session 从「无 meta」直接新建同 id,仍按既有 `session.id` 恢复失败降级语义处理,不静默覆盖原远端数据。重启触发条件:收到超大页面会话离线切换/恢复的事故反馈。

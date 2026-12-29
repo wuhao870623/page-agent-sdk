@@ -6,7 +6,7 @@ import {
   createVerifyMiddleware, createWriteBackCheck,
   createApprovalMiddleware, createHumanConfirmTool, createHumanConfirmMiddleware,
   createCheckpointManager, createCheckpointMiddleware, createUsageHintsMiddleware, createVfs,
-  createSessionStore, createMemoryBackend, createWebStorageBackend, createSyncedBackend, isQuotaError,
+  createSessionStore, createMemoryBackend, createWebStorageBackend, createSyncedBackend, createServerSyncStorage, createHttpStorageBackend, isQuotaError,
   createDataOps, fetchDocTools, fetchTools, defineDataToolset, selectBuiltinTools,
   jpEval, searchJson, runSandboxedScript,
   toolError, zodError, jsonParseError, formatZodIssues,
@@ -26,6 +26,7 @@ import type {
   ContextPreset, ContextManagerOptions, CompressionStats,
   ModelCaps, StorageConfig, StorageBackendType, SessionStore, SessionMeta, SessionSnapshot, StorageEvent, StorageBackend,
   StorageKind, StorageStatus, StorageBackendMeta, CreateSyncedBackendOptions,
+  StorageEnvelope, VersionedResult, ServerSyncStorageOptions, HttpStorageBackendOptions,
   CreateAgentOptions, DebugLog, PermissionRule, PermissionOp,
   DialogIcons, DialogConfig,
 } from '../types/index'
@@ -38,7 +39,7 @@ export const _v = {
   createVerifyMiddleware, createWriteBackCheck, createApprovalMiddleware,
   createHumanConfirmTool, createHumanConfirmMiddleware,
   createCheckpointManager, createCheckpointMiddleware, createUsageHintsMiddleware, createVfs,
-  createSessionStore, createMemoryBackend, createWebStorageBackend, createSyncedBackend, isQuotaError,
+  createSessionStore, createMemoryBackend, createWebStorageBackend, createSyncedBackend, createServerSyncStorage, createHttpStorageBackend, isQuotaError,
   createDataOps, fetchDocTools, fetchTools, defineDataToolset, selectBuiltinTools,
   jpEval, searchJson, runSandboxedScript, toolError, zodError, jsonParseError, formatZodIssues,
   resolveModelCaps, estimateTokens, offloadThresholdChars, offloadPassThroughChars,
@@ -62,6 +63,7 @@ export type _T = {
   y2: ModelCaps;
   z3: StorageConfig; a3: StorageBackendType; b3: SessionStore; c3: SessionMeta; d3: SessionSnapshot; e3: StorageEvent; f3: StorageBackend;
   k3: StorageKind; l3: StorageStatus; m3: StorageBackendMeta; n3: CreateSyncedBackendOptions;
+  o3: StorageEnvelope; p3: VersionedResult; q3: ServerSyncStorageOptions; r3: HttpStorageBackendOptions;
   g3: CreateAgentOptions; h3: DebugLog; i3: PermissionRule; j3: PermissionOp;
 }
 
@@ -156,3 +158,12 @@ export const _sendOpts: Parameters<ChatSdk['send']>[1] = {
   mission: { goal: '目标' },
   maxAutoRetries: 2,
 }
+
+
+// server-backup-sync 新导出/字段抽样(4.35.0)
+export const _syncStatusNew: Pick<StorageStatus, 'remoteAvailable' | 'lastPullAt' | 'syncConflicts' | 'cacheBytes' | 'cacheLimit'> = null as any
+export const _putIfNewer: Pick<StorageBackend, 'putIfNewer'> = null as any
+export const _env: StorageEnvelope = { __pgSync: 1, value: 'x', version: 1, updatedAt: 1, writer: 'w' }
+export const _vr: VersionedResult = { applied: true, current: _env }
+export const _syncCfg: StorageConfig = createServerSyncStorage({ server: 'http://localhost:3100/api/server-memory', cache: 'indexed', dbName: 'x' })
+export const _httpBackend: StorageBackend = createHttpStorageBackend({ baseUrl: '/api/server-memory' })

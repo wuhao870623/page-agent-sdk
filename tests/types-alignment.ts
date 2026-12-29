@@ -148,3 +148,65 @@ export const _hAgentMessageKeysS2D: Subset<keyof SrcAgentMessage, keyof HAgentMe
 export const _hToolStepSame: Same<HToolStep, SrcToolStep> = true
 export const _hToolStepKeysD2S: Subset<keyof HToolStep, keyof SrcToolStep> = true
 export const _hToolStepKeysS2D: Subset<keyof SrcToolStep, keyof HToolStep> = true
+
+
+// ===== 7. server-backup-sync(4.35.0)storage 类型对齐(主 + headless)=====
+import type {
+  StorageConfig as DtsStorageConfig, StorageStatus as DtsStorageStatus, StorageBackend as DtsStorageBackend,
+  CreateSyncedBackendOptions as DtsSyncedOpts, StorageEnvelope as DtsStorageEnvelope,
+  VersionedResult as DtsVersionedResult, ServerSyncStorageOptions as DtsServerSyncOpts,
+  HttpStorageBackendOptions as DtsHttpBackendOpts,
+  createServerSyncStorage as DtsCreateServerSyncStorage, createHttpStorageBackend as DtsCreateHttpStorageBackend,
+} from '../types/index'
+import type {
+  StorageConfig as HStorageConfig, StorageStatus as HStorageStatus, StorageBackend as HStorageBackend,
+  CreateSyncedBackendOptions as HSyncedOpts, StorageEnvelope as HStorageEnvelope,
+  VersionedResult as HVersionedResult, ServerSyncStorageOptions as HServerSyncOpts,
+  HttpStorageBackendOptions as HHttpBackendOpts,
+  createServerSyncStorage as HCreateServerSyncStorage, createHttpStorageBackend as HCreateHttpStorageBackend,
+} from '../types/headless'
+import type {
+  StorageConfig as SrcStorageConfig, StorageStatus as SrcStorageStatus, StorageBackend as SrcStorageBackend,
+  CreateSyncedBackendOptions as SrcSyncedOpts, StorageEnvelope as SrcStorageEnvelope,
+  VersionedResult as SrcVersionedResult,
+} from '../src/core/backends/storage'
+import type {
+  ServerSyncStorageOptions as SrcServerSyncOpts,
+  createServerSyncStorage as SrcCreateServerSyncStorage,
+} from '../src/core/backends/serverSync'
+import type { HttpStorageBackendOptions as SrcHttpBackendOpts } from '../src/core/backends/httpBackend'
+import type { createHttpStorageBackend as SrcCreateHttpStorageBackend } from '../src/core/backends/httpBackend'
+
+export const _stConfigSame: Same<DtsStorageConfig, SrcStorageConfig> = true
+export const _stStatusSame: Same<DtsStorageStatus, SrcStorageStatus> = true
+export const _stStatusKeysD2S: Subset<keyof DtsStorageStatus, keyof SrcStorageStatus> = true
+export const _stStatusKeysS2D: Subset<keyof SrcStorageStatus, keyof DtsStorageStatus> = true
+export const _stBackendSame: Same<DtsStorageBackend, SrcStorageBackend> = true
+export const _stBackendKeysD2S: Subset<keyof DtsStorageBackend, keyof SrcStorageBackend> = true
+export const _stBackendKeysS2D: Subset<keyof SrcStorageBackend, keyof DtsStorageBackend> = true
+export const _stEnvelopeSame: Same<DtsStorageEnvelope, SrcStorageEnvelope> = true
+export const _stEnvelopeKeysD2S: Subset<keyof DtsStorageEnvelope, keyof SrcStorageEnvelope> = true
+export const _stEnvelopeKeysS2D: Subset<keyof SrcStorageEnvelope, keyof DtsStorageEnvelope> = true
+export const _stVersionedSame: Same<DtsVersionedResult, SrcVersionedResult> = true
+export const _stSyncedOptsSame: Same<DtsSyncedOpts, SrcSyncedOpts> = true
+export const _stSyncedOptsKeysD2S: Subset<keyof DtsSyncedOpts, keyof SrcSyncedOpts> = true
+export const _stSyncedOptsKeysS2D: Subset<keyof SrcSyncedOpts, keyof DtsSyncedOpts> = true
+export const _stServerSyncOptsSame: Same<DtsServerSyncOpts, SrcServerSyncOpts> = true
+export const _stServerSyncOptsKeysD2S: Subset<keyof DtsServerSyncOpts, keyof SrcServerSyncOpts> = true
+export const _stServerSyncOptsKeysS2D: Subset<keyof SrcServerSyncOpts, keyof DtsServerSyncOpts> = true
+export const _stHttpBackendOptsSame: Same<DtsHttpBackendOpts, SrcHttpBackendOpts> = true
+export const _stCreateServerSyncSigSame: Same<typeof DtsCreateServerSyncStorage, typeof SrcCreateServerSyncStorage> = true
+export const _stCreateHttpBackendSigSame: Same<typeof DtsCreateHttpStorageBackend, typeof SrcCreateHttpStorageBackend> = true
+
+export const _hStConfigSame: Same<HStorageConfig, SrcStorageConfig> = true
+export const _hStStatusSame: Same<HStorageStatus, SrcStorageStatus> = true
+export const _hStStatusKeysD2S: Subset<keyof HStorageStatus, keyof SrcStorageStatus> = true
+export const _hStStatusKeysS2D: Subset<keyof SrcStorageStatus, keyof HStorageStatus> = true
+export const _hStBackendSame: Same<HStorageBackend, SrcStorageBackend> = true
+export const _hStEnvelopeSame: Same<HStorageEnvelope, SrcStorageEnvelope> = true
+export const _hStVersionedSame: Same<HVersionedResult, SrcVersionedResult> = true
+export const _hStSyncedOptsSame: Same<HSyncedOpts, SrcSyncedOpts> = true
+export const _hStServerSyncOptsSame: Same<HServerSyncOpts, SrcServerSyncOpts> = true
+export const _hStHttpBackendOptsSame: Same<HHttpBackendOpts, SrcHttpBackendOpts> = true
+export const _hStCreateServerSyncSigSame: Same<typeof HCreateServerSyncStorage, typeof SrcCreateServerSyncStorage> = true
+export const _hStCreateHttpBackendSigSame: Same<typeof HCreateHttpStorageBackend, typeof SrcCreateHttpStorageBackend> = true

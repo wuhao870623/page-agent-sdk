@@ -469,6 +469,7 @@ export interface ChatSdk {
   /** 显式持久化当前轮(headless 用 sdk.stream 时需手动调:把 messages/vfs/todos 存 store;内置 useChat 经 onPersist 自动调。storage 未开启 → no-op) */
   afterRound(): void
   /** 等待持久化落定(默认本地 pending+in-flight;sync:true 有界等待远端 mirror 队列;不 reject) */
+  /** 等待持久化落定(不 reject):默认等本地 pending+in-flight;`sync:true` 以 `syncTimeoutMs`(默认 5000)等远端同步(local-first 排空 mirror;server-sync 顺序执行本地 flush→拉取合并→推送排空双向) */
   flushStorage(opts?: { sync?: boolean; timeoutMs?: number; syncTimeoutMs?: number }): Promise<void>
   /** 清除代码资产复用缓存(重新生成前调,强制子 agent 重新生成而非复用未提交工作副本) */
   clearCodeReuse(): void

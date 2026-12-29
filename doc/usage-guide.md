@@ -56,7 +56,7 @@ npm install page-agent-sdk zod @langchain/openai @langchain/core
 | CDN · IIFE | `<script src="https://unpkg.com/page-agent-sdk"></script>` → `ChatSdk.createChatSdk({...})` | 零配置,单文件 |
 | 无 UI 子路径 | `import { createChatSdk } from 'page-agent-sdk/headless'` | 自建界面或 Node 运行,体积最小 |
 
-**headless 子路径**是独立打包的精简产物(`dist/page-agent-sdk.headless.js`,ESM ~950KB / gzip ~320KB,主包 ESM ~1.4MB):去掉 markdown 渲染、代码高亮、对话框等 UI 依赖。`createChatSdk` 签名与主包完全一致,只换 `import` 来源,配 `ui: false` 使用。
+**headless 子路径**是独立打包的精简产物(`dist/page-agent-sdk.headless.js`,ESM ~990KB / gzip ~330KB,主包 ESM ~1.5MB):去掉 markdown 渲染、代码高亮、对话框等 UI 依赖。`createChatSdk` 签名与主包完全一致,只换 `import` 来源,配 `ui: false` 使用。
 
 **legacy 子路径**(webpack ≤ 4 / vue-cli 2-3 的老工程):es2017 全量打包产物(`dist/page-agent-sdk.legacy.js`,~3.4MB,`await import()` 懒加载不进首屏),写法是 `const { createChatSdk } = await import('page-agent-sdk/legacy')`。
 
@@ -634,8 +634,8 @@ sdk.resetSession()                   // 重置为全新会话
 **存储可靠性(4.34+)**:
 
 - 选项:`storage: { backend, opTimeoutMs?, flushTimeoutMs?, maxBytes?, maxBytesPerSession?, debounceMs?, evictionWatermark? }`。`opTimeoutMs` 是每逻辑操作(commit/load/createSession/updateTitle/deleteSession/scan)超时,默认 10000(0 关闭);`flushTimeoutMs` 是 flush 调用方等待上界,默认 5000。
-- 等待落盘:`await sdk.flushStorage({ timeoutMs?, sync?, syncTimeoutMs? })`。默认等待本地 pending + 在飞 commit(不重复提交、不 reject,超时经事件留痕);`sync:true` 用独立有限预算等组合后端的远端镜像队列排空。headless `stream()` 后:`sdk.afterRound(); await sdk.flushStorage()`。
-- 状态与事件:`sdk.inspect().storage` → `{ backend, sync, degraded, pendingSync, lastError?, lastErrorAt?, lastSyncAt? }`(O(1));`sdk.on(cb)`/`onEvent` 收到 `{ type: 'storage', event }`(`write_failed` / `degraded` / `evicted` / `quota`,不含高频 `flush`);`debugLogs` 记 `storage_*` stage。
+- 等待落盘:`await sdk.flushStorage({ timeoutMs?, sync?, syncTimeoutMs? })`。默认等待本地 pending + 在飞 commit(不重复提交、不 reject,超时经事件留痕);`sync:true` 用独立有限预算等组合后端的远端镜像队列排空;server-sync 下同一预算顺序执行「本地 flush → 拉取合并 → 推送排空」(双向同步)。headless `stream()` 后:`sdk.afterRound(); await sdk.flushStorage()`。
+- 状态与事件:`sdk.inspect().storage` → `{ backend, sync, degraded, pendingSync, lastError?, lastErrorAt?, lastSyncAt? }`(O(1));server-sync 另含 `remoteAvailable?/lastPullAt?/syncConflicts?/cacheBytes?/cacheLimit?`。`sdk.on(cb)`/`onEvent` 收到 `{ type: 'storage', event }`(`write_failed` / `degraded` / `evicted` / `quota`,不含高频 `flush`);`debugLogs` 记 `storage_*` stage(server-sync 冲突为 `storage_sync_conflict`)。
 - 本地优先 + 远端镜像:把组合后端放进 `storage.backend`(本地始终主,远端异步镜像;本地缺失仅按 `session.id`/`switchSession(id)` 回退恢复,`listSessions` 只读本地):
 
 ```ts
@@ -655,6 +655,33 @@ createChatSdk({
   },
 })
 ```
+
+- **服务端备份同步(4.35+,本地≈内存缓存 / 服务端≈硬盘)**:本地缓存先写立即返回,启动/恢复时与服务端双向版本合并;空缓存/新设备启动先把服务端同步到本地缓存再读取(`listSessions`/`autoResume` 可发现服务端已有会话);服务端失联走本地并排队,恢复后自动补同步。入口零策略配置(只有 `server`/`cache?`/`dbName?`):
+
+```ts
+import { createChatSdk, createServerSyncStorage, createHttpStorageBackend } from 'page-agent-sdk'
+
+// 1) 本地为主 + 服务端备份(默认 cache:'indexed';也可 'local' | 'session' | 'memory' | 自定义 StorageBackend)
+createChatSdk({
+  id: 'editor',
+  storage: createServerSyncStorage({
+    server: { baseUrl: '/api/server-memory' }, // 或 'http://...' 或后端 SDK 的 StorageBackend 实例
+    dbName: 'my-app',
+  }),
+})
+
+// 2) 前端完全无缓存直连(服务端唯一存储;无本地队列/版本信封,失败走 primary write_failed)
+createChatSdk({
+  id: 'editor',
+  storage: { backend: createHttpStorageBackend({ baseUrl: '/api/server-memory' }) },
+})
+```
+
+  - **版本防覆盖/删除防复活**:每条记录是信封 `{__pgSync:1,value,version,updatedAt,writer,deleted?}`,比较 `updatedAt > version > 墓碑 > writer`;服务端旧版本不会覆盖本地最新记忆,远端较新版本会被采纳(`lastPullAt` 更新);`deleteSession`/`clearPrefix` 用持久化删除水印防离线/多端复活。本地写先落缓存,待推送队列持久化,80ms 后台推送 + 指数退避;恢复重试同时拉取+推送。
+  - **缓存容量管理**:本地缓存≈可丢弃内存,预算默认 `indexed` 50MB / `local` 4MB / `memory` 不限额;超 90% 按 `lastAccessed` LRU 淘汰最旧空闲会话至 ≤70%,只删本地不删服务端、不写水印;含待推送/最近活跃会话/保留键永不淘汰;配额错误先淘汰重试,仍失败留痕不打断启动;超大单会话不缓存,在线按需读、离线显式报缓存不可用。`localStorage` 仅约 5MB,建议默认 `indexed`。
+  - **flush 与状态**:保存后 `await sdk.flushStorage({ sync: true })` 执行本地 flush→拉取合并→推送排空(总预算 `syncTimeoutMs` 默认 5000,超时/失败不 reject);拉取到远端更新后当前会话内存不热更新,宿主比较 `inspect().storage.lastPullAt` 是否变化决定 `switchSession`/reload。状态新增 `remoteAvailable/lastPullAt/syncConflicts/cacheBytes/cacheLimit`。
+  - **服务端文件示例**:`examples/node/server-file-storage.mjs` 是零依赖 JSON 文件服务端(实现五方法 + `ifNewer` 原子条件写),Vite dev 已挂同源 `/api/server-memory`(文件 `local/server-memory.json`);可独立运行 `node examples/node/server-file-storage.mjs`(默认端口 3100,`baseUrl: 'http://localhost:3100/api/server-memory'`)。示例仅限本地:单文件串行写链、CORS `*`、无鉴权;生产请替换为数据库条件写(`UPDATE ... WHERE`/事务)+ 鉴权。原型 `__memsync` 缓存数据不兼容,升级示例时请清理旧缓存。
+  - **代价/选型**:`cache:'memory'` 仅当前会话内存缓存,刷新丢本地与队列(由服务端恢复);无缓存直连无离线队列与版本合并;默认推荐持久化缓存 + 服务端备份。不做 CRDT/版本向量,极端时钟偏差与无 CAS 后端并发为 best-effort。
 
 **多个 AI 共存**:每个 `createChatSdk` 传不同的 `id` 即互相隔离(各自的数据、历史、工具)。想让同页多个对话框共享同一个 AI,用相同的 `id` 加 `shareContext: true`。
 

@@ -30,6 +30,7 @@ npm run dev               # 打开 http://localhost:3000,顶部有示例导航
 | docs-demo | `/examples/docs-demo/` | 文档站:划词提问、读当前页、高亮标注 | `capabilities.domInspect` / `domEdit`、`dialog.autoQuote`、`hostWatch` |
 | images-demo | `/examples/images-demo/` | 贴图提问;纯文本模型用识图转述 | `images.describe` |
 | headless-demo | `/examples/headless-demo/` | 不用内置对话框,自建界面 | `ui: false` |
+| memory-sync-demo | `/examples/memory-sync-demo/` | 长期记忆同步到服务端 JSON 文件(`createServerSyncStorage`:本地缓存≈内存 + 服务端≈硬盘双向版本同步;空缓存先服务端回填/离线排队恢复/版本防覆盖/删除水印;dev 写 `local/server-memory.json`) | `createServerSyncStorage`、`createHttpStorageBackend`、`setMemory`、`flushStorage({sync:true})` |
 | proxy-demo | `/examples/proxy-demo/` | 代理模式接模型(不暴露 apiKey)、切换模型服务商 | `createProxyLlm` |
 
 **进阶**

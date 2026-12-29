@@ -4,6 +4,27 @@
 
 ## [Unreleased]
 
+## [4.35.0] - 2026-12-29
+
+> 定级 **minor**(OpenSpec change `server-backup-sync`):全部为公共面加法 —— 新固定入口 `createServerSyncStorage`、`createHttpStorageBackend`、`StorageEnvelope`/`VersionedResult`/`ServerSyncStorageOptions`/`HttpStorageBackendOptions`、`StorageBackend.putIfNewer?`、`StorageStatus` 新可选字段(`remoteAvailable?/lastPullAt?/syncConflicts?/cacheBytes?/cacheLimit?`)。无策略/超时/重试公共配置项;旧 `createSyncedBackend`(local-first)签名/行为/数据格式零变化。
+
+### Added
+
+- **服务端备份同步(server-backup-sync,4.35.0,本地≈内存缓存 + 服务端≈硬盘)**:
+  - **固定入口**:`createServerSyncStorage({ server, cache?, dbName? }) => StorageConfig`(无 `strategy/prefer/startupTimeoutMs/retryIntervalMs/clientId/fallbackRead/pull` 等配置;`server` 接受 `StorageBackend` 实例、baseUrl 字符串或 `{ baseUrl, headers?, fetch? }`;`cache` 默认 `'indexed'`,支持 `'local'`/`'session'`/`'memory'`/自定义后端;`dbName` 禁含 `::`/保留名)。
+  - **启动与空缓存灌入**:`ready` 在内部 1200ms 单预算内拉取服务端命名空间合并入本地缓存(空缓存/新设备先把服务端会话/记忆灌入本地再读;`listSessions`/`autoResume`/`session.id` 可发现);不等待推送;服务端不可用/超时用本地缓存启动且不 reject,状态 `remoteAvailable=false/lastError` 可见;失败排退避重试。
+  - **本地先写 + 持久化队列 + 自动重试**:写入先落本地信封立即返回,待推送队列持久化于本地保留键 `v:1::__pg_sync__::<dbName>::backup-state`(业务 `get/scan/listSessions` 隐藏;保护不被淘汰/clearPrefix 误删);80ms 后台推送;离线失败按 2.5s→5s→10s→20s(上限 30s)退避,恢复重试执行 **拉取合并 + 推送排空** 双向同步;队列持久化失败更新 `lastError` 并留痕、不丢内存队列。
+  - **版本信封/墓碑/删除水印**:`{ __pgSync:1, value?, version, updatedAt, writer, deleted? }`(wire v1,字段只增不改);严格解包(键集受限+类型校验,业务对象恰含 `__pgSync` 不误判)与 legacy 裸值 v0/0 兼容;比较 `updatedAt > version > 墓碑优先 > writer`;本地写 `version=max(本地,已知远端)+1`、`updatedAt=max(now,已知远端,覆盖水印+1)`;服务端旧版本不覆盖本地最新记忆,远端新版采纳并更新 `lastPullAt`,本地待推送被取代计 `syncConflicts` + debugLogs `storage_sync_conflict`;`del` 写墓碑;`clearPrefix` 写持久化删除水印(远端保留键 `v:1::__pg_sync__::<dbName>::deletions`,合并/回传按水印过滤旧条目,水印后新写保留,防离线/多端复活;V1 不物理删远端旧条目,GC 策略文档化)。
+  - **并发与可选 CAS**:`pullAndMerge`/push/本地写共用 sync 互斥,覆盖本地前重读比较,pending 移除按版本/时间不按 key 清空;`StorageBackend.putIfNewer?(key, candidate, signal?) => Promise<VersionedResult>` 可选原子条件写(无 CAS 回退 `get→compare→set` best-effort);`createHttpStorageBackend` 实现 HTTP KV 契约 + `putIfNewer`;`examples/node/server-file-storage.mjs` 文件串行写链内实现 `PUT /kv {ifNewer:true}`(非法信封 400/仅接受更新候选/拒绝不写盘返回归一化 current/legacy 归一 v0;非 ifNewer 保持原语义;CORS `*` 无鉴权仅本地示例)。
+  - **flush 与状态**:`sdk.flushStorage({sync:true})` 在 server-sync 下取消 push debounce → 本地 flush → 拉取合并 → 推送排空,总预算 `syncTimeoutMs`(默认 5000)有界不 reject;签名不变(无 `pull` 参数);`inspect().storage` O(1) 返回既有字段 + `remoteAvailable?/lastPullAt?/syncConflicts?/cacheBytes?/cacheLimit?`(非 server-sync 省略);失败复用 `write_failed{target:'sync'}` 去重/复位与 debugLogs `storage_write_failed`;冲突/缓存淘汰/状态持久化失败经内部 debug 通道写 debugLogs(不新增 `StorageEvent` 类型);`SyncedControl`:`strictGetter` 解包保持损坏检测、`setPrimaryOnly` 信封化不 bump 版本不入队、`loadFallback` 恒 no-op、`clearPrefixPrimaryOnly` 只清本地不写水印/有待推送跳过、`dispose`(SessionStore 调用)清 timer/abort 在途/拒绝新调度/Node timer `unref`。
+  - **前端缓存容量管理**:本地缓存≈可丢弃内存,默认预算 `indexed` 50MB / `local` 4MB / `memory` 不限额;启动合并后与写后超 90% 高水位按会话 `lastAccessed` LRU 淘汰完整最旧空闲会话到 ≤70% 低水位(只删本地缓存,不删服务端、不写删除水印、不入队列);含待推送会话、最近活跃会话与内部保留键永不淘汰;配额 `QuotaExceededError` 先强制淘汰空闲缓存重试,仍失败逐键跳过并记 `lastError`(不打断 `ready`、不丢待推送元数据);超过预算的单会话不缓存快照,在线按需 `loadMissing` 读取、离线显式报「缓存未命中且服务端不可用」不误建空会话覆盖;缓存初始化失败降级 memory 并留痕。
+  - **隔离与形态**:内置本地缓存物理命名空间隔离(IndexedDB `<dbName>::sync-cache`;local/session 前缀 `__pg_sync_cache__::`),信封不泄漏为业务值;支持无缓存直连 `storage:{ backend: createHttpStorageBackend({ baseUrl }) }` 与 `cache:'memory'`(刷新丢本地/队列)并在文档写明代价;原型 `__memsync` 不兼容(示例清理提示);不提供跨 key 事务/CRDT/版本向量/增量同步/服务端鉴权。
+  - **示例/文档**:`examples/memory-sync-demo` 改用 SDK 正式入口(删除原型 `serverFirstBackend.ts`/`localKeyCache.ts`/`serverStorageBackend.ts`/`localDocBackend.ts`,简化 UI:状态/长期记忆保存/模拟离线/立即同步/清本地缓存重载/服务端文件信封查看);`doc/persistence-schema.md` §1.5 + §1.3/1.4/§7/Q11/Q12 更新;`doc/usage-guide.md`+`.en.md` §10、`CLAUDE.md`、`doc/architecture.md`、skill references、README 中英/示例 README/`DevNav`/`CHANGELOG` 同步。
+
+### Test Counts
+
+- selftest 4777 → **4883**(新 `sec-153` 106 条:信封比较/严格解包共享向量 + 服务端 JS 同向量 / 启动空缓存灌入·超时·legacy / 离线队列持久化·重建·保留键隐藏·本地独有回传 / 远端采纳·冲突 debugLogs·无 CAS 回退 / 删除水印多端防复活·墓碑 / CAS 并发·拒绝采纳 / SyncedControl strict·损坏·loadFallback·setPrimaryOnly·clearPrefixPrimaryOnly·dispose / 缓存 LRU 保护·配额容错·超大按需·降级·状态持久化失败 / 本地命名空间隔离·Node 无 localStorage·local-first 零变化 / 自动退避重试双向);e2e 1500 → **1557**(新 `storage-server-backup-sync` 57 条:跨端向量·入口校验 / createChatSdk 空缓存灌入·autoResume·listSessions·离线补同步·新旧版本·挂起 flush 有界 / 真实 server-file-storage HTTP CAS 接受/拒绝/相等/墓碑/非法信封 400/并发/legacy + server baseUrl 字符串 + 无缓存直连 + local-first 回归);browser 204(+1 skipped) → **208(+1 skipped)**(新 `memory-sync-demo` 4 条:保存信封/状态、离线 pending→恢复、清本地缓存重载回填、服务端新版立即同步重载应用)。
+
 ## [4.34.0] - 2026-12-28
 
 > 定级 **minor**:全部为公共面加法(OpenSpec change `storage-backend-hardening`):`StorageConfig.opTimeoutMs`、`StorageBackend` 可选 `ready?/meta?/signal?`、`StorageEvent.write_failed`、`StorageKind`/`StorageStatus`/`StorageBackendMeta`、`SessionStore.getStatus?()`/`flush(timeoutMs?)`、`ChatSdk.flushStorage`、`SdkEvent{type:'storage'}`、导出 `createSyncedBackend`;并修复 deferred #27(in-flight/flush)与 #28(IDB null 错误)。

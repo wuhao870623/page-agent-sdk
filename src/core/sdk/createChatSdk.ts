@@ -89,7 +89,7 @@ import { createUsageHintsMiddleware } from '../harness/usageHints'
 import { invalidatePageReads } from '../harness/readInvalidation'
 import { createPageContextMiddleware } from '../harness/pageContext'
 import { createResourcesPinMiddleware } from '../harness/resourcesPin'
-import { type SessionStore, type SessionSnapshot, type SessionMeta, drainSessionStoreSync } from '../backends/storage'
+import { type SessionStore, type SessionSnapshot, type SessionMeta, drainSessionStoreSync, cancelSessionStoreSyncDebounce, subscribeSessionStoreDebug } from '../backends/storage'
 import { createSkillStore, type SkillStore, type PersistedSkill } from '../backends/skillStore'
 import { makeId } from '../utils/id'
 import { resolveModelCaps, MIN_CONTEXT_WINDOW, tableMaxOutputTokens, lowCapsHint } from '../utils/modelCaps'
@@ -1719,6 +1719,7 @@ function buildCore(options: ChatSdkOptions, agentId: string, hostWatchState?: { 
      */
     async flushStorage(opts?: { sync?: boolean; timeoutMs?: number; syncTimeoutMs?: number }): Promise<void> {
       if (!store) return
+      if (opts?.sync) cancelSessionStoreSyncDebounce(store)
       try { await store.flush(opts?.timeoutMs) } catch { /* flush 自身不 reject;防御 */ }
       if (opts?.sync) {
         const budget = opts.syncTimeoutMs !== undefined && Number.isFinite(opts.syncTimeoutMs) && opts.syncTimeoutMs > 0
@@ -2620,6 +2621,14 @@ function buildCore(options: ChatSdkOptions, agentId: string, hostWatchState?: { 
       },
       debug: options.debug,
     })
+    // server-sync 内部 debug 留痕(如 storage_sync_conflict)接入 debugLogs;早期缓冲通过 subscribe 一次冲刷
+    if (store) {
+      subscribeSessionStoreDebug(store, (entry) => {
+        const log = { timestamp: Date.now(), type: 'middleware' as const, data: entry as Record<string, unknown> }
+        if (core.agent?.debugLogs) core.agent.debugLogs.value.push(log)
+        else initLogs.push(log)
+      })
+    }
     // 初始化期缓冲的 debugLogs 留痕补写(SESSION_RESTORE_FAILED 发出时 agent 还没构造,见 resolveAndLoad)
     for (const entry of initLogs.splice(0)) core.agent.debugLogs.value.push(entry)
     agentRef.current = core.agent

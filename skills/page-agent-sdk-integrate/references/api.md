@@ -5,7 +5,8 @@
 | Method / field | Signature | Purpose |
 |---|---|---|
 | `mount()` | `() => Promise<void>` | Initialize & render. Await before `send` in headless. |
-| `unmount()` | `() => void` | Tear down UI, listeners, flush storage. |
+| `unmount()` | `() => void` | Tear down UI, listeners, flush storage (also disposes the storage sync control, timers, in-flight sync requests). |
+| `flushStorage(opts?)` | `({sync?, timeoutMs?, syncTimeoutMs?}) => Promise<void>` | Waits for local pending + in-flight commits; `sync:true` waits for remote sync within `syncTimeoutMs` (mirror drain for local-first; local flush → pull-merge → push-drain for `createServerSyncStorage`). Never rejects; timeouts are logged. |
 | `messages` | `AgentMessage[]` (reactive) | The conversation. Headless reads this to render. UI shares the same array (single source). |
 | `send(message)` | `(msg: string) => Promise<string>` | Send a user message (invoke mode, no stream events). Returns final content. |
 | `stream` | `(messages, onEvent, signal?) => Promise<string>` | Low-level stream. UI uses this internally; headless can call directly for streaming. |

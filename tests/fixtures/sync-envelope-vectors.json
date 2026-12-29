@@ -1,0 +1,82 @@
+{
+  "compare": [
+    {
+      "name": "updatedAt 大者更新",
+      "a": { "__pgSync": 1, "value": "a", "version": 1, "updatedAt": 20, "writer": "a" },
+      "b": { "__pgSync": 1, "value": "b", "version": 9, "updatedAt": 10, "writer": "z" },
+      "expect": 1
+    },
+    {
+      "name": "updatedAt 相同看 version",
+      "a": { "__pgSync": 1, "value": "a", "version": 2, "updatedAt": 10, "writer": "a" },
+      "b": { "__pgSync": 1, "value": "b", "version": 1, "updatedAt": 10, "writer": "z" },
+      "expect": 1
+    },
+    {
+      "name": "version 相同墓碑优先",
+      "a": { "__pgSync": 1, "version": 1, "updatedAt": 10, "writer": "a", "deleted": true },
+      "b": { "__pgSync": 1, "value": "b", "version": 1, "updatedAt": 10, "writer": "z" },
+      "expect": 1
+    },
+    {
+      "name": "墓碑相同 writer 字典序",
+      "a": { "__pgSync": 1, "value": "a", "version": 1, "updatedAt": 10, "writer": "b" },
+      "b": { "__pgSync": 1, "value": "b", "version": 1, "updatedAt": 10, "writer": "a" },
+      "expect": 1
+    },
+    {
+      "name": "完全相等",
+      "a": { "__pgSync": 1, "value": "a", "version": 1, "updatedAt": 10, "writer": "a" },
+      "b": { "__pgSync": 1, "value": "a", "version": 1, "updatedAt": 10, "writer": "a" },
+      "expect": 0
+    },
+    {
+      "name": "旧版本小于新版本",
+      "a": { "__pgSync": 1, "value": "old", "version": 1, "updatedAt": 10, "writer": "a" },
+      "b": { "__pgSync": 1, "value": "new", "version": 1, "updatedAt": 11, "writer": "a" },
+      "expect": -1
+    }
+  ],
+  "strict": [
+    {
+      "name": "合法信封",
+      "raw": { "__pgSync": 1, "value": "v", "version": 1, "updatedAt": 10, "writer": "w" },
+      "valid": true
+    },
+    {
+      "name": "合法墓碑",
+      "raw": { "__pgSync": 1, "version": 1, "updatedAt": 10, "writer": "w", "deleted": true },
+      "valid": true
+    },
+    {
+      "name": "业务对象含 __pgSync 且有多余键 → 非信封",
+      "raw": { "__pgSync": 1, "title": "业务字段" },
+      "valid": false
+    },
+    {
+      "name": "deleted=false 非信封闭",
+      "raw": { "__pgSync": 1, "value": "v", "version": 1, "updatedAt": 10, "writer": "w", "deleted": false },
+      "valid": false
+    },
+    {
+      "name": "version 非数字",
+      "raw": { "__pgSync": 1, "value": "v", "version": "1", "updatedAt": 10, "writer": "w" },
+      "valid": false
+    },
+    {
+      "name": "writer 缺失",
+      "raw": { "__pgSync": 1, "value": "v", "version": 1, "updatedAt": 10 },
+      "valid": false
+    },
+    {
+      "name": "普通裸值",
+      "raw": { "hello": "world" },
+      "valid": false
+    },
+    {
+      "name": "__pgSync 非 1",
+      "raw": { "__pgSync": 2, "value": "v", "version": 1, "updatedAt": 10, "writer": "w" },
+      "valid": false
+    }
+  ]
+}

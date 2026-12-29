@@ -47,6 +47,7 @@ import { run as runEvalToolkit } from './e2e/eval-toolkit.mjs'
 import { run as runAutoTitle } from './e2e/auto-title.mjs'
 import { run as runFullStack } from './e2e/full-stack.mjs'
 import { run as runSizeBudget } from './e2e/size-budget.mjs'
+import { run as runStorageServerBackupSync } from './e2e/storage-server-backup-sync.mjs'
 
 const modules = [
   ['systemprompt', runSystemprompt],
@@ -95,6 +96,7 @@ const modules = [
   ['auto-title', runAutoTitle],
   ['full-stack', runFullStack],
   ['size-budget', runSizeBudget],
+  ['storage-server-backup-sync', runStorageServerBackupSync],
 ]
 
 let totalPass = 0, totalFail = 0
