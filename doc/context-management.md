@@ -84,7 +84,7 @@ base systemPrompt(集成方注入的身份/规则 + 自动追加的 reliableWrit
    - `content.length > threshold` 且 **vfs 可用**(`ctx.files` 存在 + `allTools` 含 `vfs_read`)→ 写 vfs(`large_results/<toolName>-<contentHash>.txt`,**内容寻址去重**:相同内容 → 相同文件名,复用已有文件只更新 `updatedAt`,反复外存不新增文件),返回「首 1000 字预览 + vfs_read 引用 + vfs_grep 引用」
    - `content.length > threshold` 但 **vfs 不可用** → 按 `passThroughChars` 放行:≤ 放行上限完整放行(信任大上下文),> 上限才硬截断兜底(末尾附提示「建议开启 vfs」)
 
-> **内容寻址去重**:文件名用 `contentHash(content)`(djb2 变体)而非随机 id,相同内容复用同一 vfs 文件。避免反复加载同一 skill / 重复查询同一大数据时反复占 vfs 空间(虽有 LRU 4MB 兜底,但去重更优)。不同内容 → 不同文件名,各一份。
+> **内容寻址去重**:文件名用 `contentHash(content)`(djb2 变体)而非随机 id,相同内容复用同一 vfs 文件。避免反复加载同一 skill / 重复查询同一大数据时反复占 vfs 空间(虽有 LRU 8MB 兜底,但去重更优)。不同内容 → 不同文件名,各一份。
 
 > **skill 全文缓存可主动失效**:`skills` 中间件实例级 `contentCache`(跨轮跨会话复用 skill 全文,避免重复 `getContent`/读 vfs/重复 offload)默认长期保留。集成方可经 `sdk.setSkills(skills)`(替换整个 skill 列表,同名覆盖,清全部缓存)或 `sdk.invalidateSkillCache(name?)`(清指定/全部缓存)主动失效 —— 用于动态 skill(如懒加载组件场景运行时增删 skill)内容变化后,确保下次 `load_skill` 重新取最新全文(含 vfs doc)。
 
@@ -94,7 +94,7 @@ base systemPrompt(集成方注入的身份/规则 + 自动追加的 reliableWrit
 |---|---|---|
 | `offloadThreshold` | 6000 字符 | `max(2000, min(20000, contextWindow × 3.5%))`(1M 上下文→20000,32K→2000) |
 | `passThroughChars` | 同 threshold | `min(200000, max(threshold, contextWindow × 70%))`(大模型放行上限 200k) |
-| `vfs.maxBytes` | 4MB | vfs LRU 淘汰上限 |
+| `vfs.maxBytes` | 8MB | vfs 总量上限(四个池各有独立上限),超限 LRU 淘汰 |
 
 ### 边界
 
@@ -194,7 +194,7 @@ base systemPrompt(集成方注入的身份/规则 + 自动追加的 reliableWrit
 | `enableLLMSummary` | true(auto) | 是否用 LLM 摘要(否则零成本索引摘要) |
 | `summaryLlm` | 主 llm | 摘要专用模型(可配更便宜的小模型) |
 | `summaryTemperature` | 0.3 | 摘要 LLM 温度 |
-| `summaryMaxTokens` | 1024 | 摘要 LLM 最大输出 |
+| `summaryMaxTokens` | 2048 | 摘要 LLM 最大输出 |
 | `summaryTimeoutMs` | 15000 | 董时回退索引摘要不阻塞 |
 | `preserveLastToolResults` | `['schema_data','read']` | 跨轮摘要时保留这些工具的 result 摘要(防字段描述被摘要掉);设 `[]` 关(4.9 起 describe_data → schema_data) |
 | `getRegisteredData` | 自动注入 | 返回当前主数据 description,压缩时注入摘要(防 LLM 基于过时记忆操作已 `setData` 替换的 schema) |
@@ -359,12 +359,12 @@ flowchart TB
 ### 摘要专用 LLM
 
 - `summaryLlm`:摘要专用模型(不配用主 agent llm);缺 apiKey 自动回退零成本索引摘要并 warn
-- `summaryTemperature`(默认 0.3)/ `summaryMaxTokens`(默认 1024)/ `summaryTimeoutMs`(默认 15000,超时回退索引摘要不阻塞)
+- `summaryTemperature`(默认 0.3)/ `summaryMaxTokens`(默认 2048)/ `summaryTimeoutMs`(默认 15000,超时回退索引摘要不阻塞)
 
 ### 内存/回退上限
 
 - `maxMemoryRounds`(默认 30):超限压缩为摘要 system;`0` 关闭层③
-- `vfs.maxBytes`(默认 4MB):超限 LRU 淘汰最旧文件
+- `vfs.maxBytes`(默认 8MB 总量;四池各自 4 / 2 / 2 / 4MB):超限 LRU 淘汰最旧文件
 - `maxSnapshots`(默认 20):dataOps per-path 快照栈
 - `checkpoint.maxCheckpoints`(默认 5):会话级回滚档
 

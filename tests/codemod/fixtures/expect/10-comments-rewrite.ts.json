@@ -1,0 +1,14 @@
+{
+  "callSites": { "total": 1, "auto": 0, "partial": 1, "manual": 0, "unchanged": 0 },
+  "manualByReason": { "decision-timeout-without-agent-compression": 1 },
+  "apiRenames": {},
+  "sites": [
+    {
+      "line": 5,
+      "status": "partial",
+      "manual": [
+        "decision-timeout-without-agent-compression"
+      ]
+    }
+  ]
+}

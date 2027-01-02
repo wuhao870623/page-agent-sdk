@@ -3,12 +3,14 @@
  * 含 isChatModel(实例判定)/ extractText(响应文本提取)/ buildSummaryLlmInvoke(摘要 invoke)/ resolveLlm(初始装配入口)。
  *
  * 注:主 LLM 实例化(currentLlm)与 setLlm 运行时切换由 buildCore/createAgent 管(闭包依赖 modelCaps/currentLlm),
- * 本模块只解析 modelCaps + summaryLlmInvoke + 提供实例判定/文本提取。
+ * 本模块只构建辅助模型 invoke + 文本提取;modelCaps 与实例判定(isChatModel)在 normalizeOptions
+ * (任务 1.0 归一化先行:本模块读归一结果,不再直读 options.<键>)。
  */
 import { HumanMessage, SystemMessage, ToolMessage, type BaseMessage } from '@langchain/core/messages'
 import type { BaseChatModel } from '@langchain/core/language_models/chat_models'
-import { resolveModelCaps, type ModelCaps } from '../utils/modelCaps'
+import { type ModelCaps } from '../utils/modelCaps'
 import type { ChatSdkOptions, LLMConfig } from './createChatSdk'
+import { isChatModel, normalizeOptions, type NormalizedOptions } from './normalizeOptions'
 import { constructLlmFromConfig, ensureAnthropicShaping } from '../llm/constructLlm'
 import type { AgentMessage } from '../types'
 import { createInspectContextTool } from './inspectContextTool'
@@ -31,10 +33,8 @@ export function deriveTitle(msgs: AgentMessage[]): string | undefined {
 /** Anthropic 实例路径的消息整形(实现与说明在 llm/constructLlm.ts;这里再导出供 sdk 层的摘要 / 标题 / 决策模型直用路径引用) */
 export { ensureAnthropicShaping }
 
-/** 判定 llm 选项是模型实例(BaseChatModel)还是配置对象(LLMConfig) */
-export function isChatModel(v: unknown): v is BaseChatModel {
-  return !!v && typeof v === 'object' && typeof (v as any).invoke === 'function' && typeof (v as any).stream === 'function'
-}
+/** 判定 llm 选项是模型实例(BaseChatModel)还是配置对象(LLMConfig)。实现迁到 normalizeOptions(任务 1.0 单一来源),这里再导出保公共面(index.ts 零改动) */
+export { isChatModel }
 
 /**
  * 预构造 BaseChatModel 实例的内层重试数(B3,retry-visibility 边界补全,2026-09-09 六路审计)。
@@ -54,12 +54,12 @@ export function instanceInnerMaxRetries(llm: unknown): number | undefined {
  * AsyncCaller 缺省,非 2),与 SDK 外层 withRetry 叠乘 = 瞬时错误被不可见放大 —— 实例物理不可改,
  * 只能提示集成方排障口径 + 建议构造时传 maxRetries:0。emit 缺省 = 只 warn(无事件通道的装配早期)。
  */
-export function flagInstanceInnerRetries(llm: unknown, opts: { emit?: import('../types').SdkEventHandler } = {}): number | undefined {
+export function flagInstanceInnerRetries(llm: unknown, hooks: { emit?: import('../types').SdkEventHandler } = {}): number | undefined {
   const n = instanceInnerMaxRetries(llm)
   if (n === undefined || n === 0) return n
   const message = `预构造 LLM 实例内层 maxRetries=${n}(LangChain 缺省 6)与 SDK 外层重试叠乘:瞬时错误会被不可见放大;排障时先看实例内层。实例不可改,建议构造 ChatOpenAI/ChatAnthropic 时显式传 maxRetries:0(SDK 构造路径内层恒 0 无此问题)`
   console.warn(`[page-agent-sdk][llm] ${message}`)
-  opts.emit?.({ type: 'error', message, severity: 'observable', code: 'LLM_INSTANCE_INNER_RETRIES', context: { maxRetries: n } } as Parameters<import('../types').SdkEventHandler>[0])
+  hooks.emit?.({ type: 'error', message, severity: 'observable', code: 'LLM_INSTANCE_INNER_RETRIES', context: { maxRetries: n } } as Parameters<import('../types').SdkEventHandler>[0])
   return n
 }
 
@@ -81,18 +81,18 @@ export function extractText(msg: BaseMessage): string {
  * 复用实例或按 LLMConfig 另构造 ChatOpenAI(低温 + 限输出,压缩成连贯段落)。
  * 温度/输出/超时可配(summaryTemperature/summaryMaxTokens/summaryTimeoutMs);超时回退索引摘要(不阻塞用户)。
  */
-export function buildSummaryLlmInvoke(options: ChatSdkOptions): ((prompt: string) => Promise<string>) | undefined {
-  const llmOpt = options.summaryLlm ?? options.llm
+export function buildSummaryLlmInvokeNormalized(n: NormalizedOptions): ((prompt: string) => Promise<string>) | undefined {
+  const llmOpt = n.context.summary.model
   if (!llmOpt) return undefined
-  const temperature = options.summaryTemperature ?? 0.3
-  const maxTokens = options.summaryMaxTokens ?? 2048  // 压缩摘要输出上限(1024 长对话易静默截断丢要点,2026-08-27 抬升)
-  const timeoutMs = options.summaryTimeoutMs ?? 15000
+  const temperature = n.context.summary.temperature
+  const maxTokens = n.context.summary.maxTokens  // 压缩摘要输出上限(1024 长对话易静默截断丢要点,2026-08-27 抬升)
+  const timeoutMs = n.context.summary.timeoutMs
   // 实例直用(presetLlm);LLMConfig cfg lazy 构造(首次 invoke,async 上下文承载 Anthropic 动态 import,不阻塞 resolveLlm 同步签名)
   const presetLlm: BaseChatModel | null = isChatModel(llmOpt) ? ensureAnthropicShaping(llmOpt) : null
   const cfg: LLMConfig | null = isChatModel(llmOpt) ? null : (llmOpt as LLMConfig)
   if (cfg && !cfg.apiKey) {
     // 显式配了 summaryLlm 却无效(apiKey 缺失):非 debug 也 warn,避免"以为用了专用模型实际回退了主模型/索引摘要"
-    if (options.summaryLlm) {
+    if (n.context.summary.modelExplicit) {
       console.warn('[page-agent-sdk][summarization] summaryLlm 已配置但缺 apiKey,摘要回退主 agent 模型或零成本索引摘要')
     }
     return undefined
@@ -124,8 +124,8 @@ export function buildSummaryLlmInvoke(options: ChatSdkOptions): ((prompt: string
  * 优先 options.titleLlm → summaryLlm → llm;实例优先,否则按 LLMConfig 构造 ChatOpenAI(低温 + 限 30 token)。
  * 失败/无 apiKey → undefined(调用方用 deriveTitle 规则兜底)。
  */
-export function buildTitleLlmInvoke(options: ChatSdkOptions): ((messages: AgentMessage[]) => Promise<string>) | undefined {
-  const llmOpt = options.titleLlm ?? options.summaryLlm ?? options.llm
+export function buildTitleLlmInvokeNormalized(n: NormalizedOptions): ((messages: AgentMessage[]) => Promise<string>) | undefined {
+  const llmOpt = n.session.titleModel
   if (!llmOpt) return undefined
   // 实例直用(presetLlm);LLMConfig cfg lazy 构造(首次 invoke,async 承载 Anthropic 动态 import)
   const presetLlm: BaseChatModel | null = isChatModel(llmOpt) ? ensureAnthropicShaping(llmOpt) : null
@@ -146,7 +146,7 @@ export function buildTitleLlmInvoke(options: ChatSdkOptions): ((messages: AgentM
       const res = await cachedLlm!.invoke(
         [
           new SystemMessage(
-            (options as { i18n?: { locale?: string } }).i18n?.locale === 'en-US'
+            (n.en)
               ? 'Generate a short English title (max 10 words) summarizing the conversation below. Output the title text only, no quotes or punctuation.'
               : '根据以下对话的主旨,生成一个简短的中文标题(不超过15个字,不要标点和引号,直接输出标题文字)。',
           ),
@@ -154,7 +154,7 @@ export function buildTitleLlmInvoke(options: ChatSdkOptions): ((messages: AgentM
         ],
         { signal: ac.signal } as any,
       )
-      const titleMax = (options as { i18n?: { locale?: string } }).i18n?.locale === 'en-US' ? 60 : 20
+      const titleMax = n.en ? 60 : 20
       return extractText(res).trim().replace(/^["'""「『]|["'""」』]$/g, '').split('\n')[0].slice(0, titleMax)
     } catch {
       return ''
@@ -233,15 +233,22 @@ async function invokeUntilFinalJson(
  * - 能力检测:bindTools 不存在 → null;bindTools 存在≠模型真支持(OpenAI 兼容端点可 400)→ 调用失败兜底 null
  */
 export function buildCompressDecisionInvoke(
-  options: ChatSdkOptions,
+  raw: ChatSdkOptions,
 ): ((input: CompressDecisionInput) => Promise<CompressDecision | null>) | undefined {
-  const llmOpt = options.summaryLlm ?? options.llm
+  // raw 透传入口(测试缝:sec-64 直调只给 summaryLlm/decision* 键),内部只经 normalizeOptions
+  return buildCompressDecisionInvokeNormalized(normalizeOptions(raw))
+}
+
+function buildCompressDecisionInvokeNormalized(
+  n: NormalizedOptions,
+): ((input: CompressDecisionInput) => Promise<CompressDecision | null>) | undefined {
+  const llmOpt = n.context.summary.model
   if (!llmOpt) return undefined
   const presetLlm: BaseChatModel | null = isChatModel(llmOpt) ? ensureAnthropicShaping(llmOpt) : null
   const cfg: LLMConfig | null = isChatModel(llmOpt) ? null : (llmOpt as LLMConfig)
   if (cfg && !cfg.apiKey) return undefined
-  const timeoutMs = options.decisionTimeoutMs ?? 6000
-  const maxTokens = options.decisionMaxTokens ?? 2048
+  const timeoutMs = n.context.decision.timeoutMs
+  const maxTokens = n.context.decision.maxTokens
   let cachedLlm: BaseChatModel | null = presetLlm
 
   return async (input: CompressDecisionInput): Promise<CompressDecision | null> => {
@@ -300,17 +307,21 @@ export function resolveLlm(options: ChatSdkOptions): {
   titleLlmInvoke: ((messages: AgentMessage[]) => Promise<string>) | undefined
   compressDecisionInvoke: ((input: CompressDecisionInput) => Promise<CompressDecision | null>) | undefined
 } {
-  const llm = options.llm as any
-  const llmCfg = isChatModel(options.llm) ? undefined : (options.llm as LLMConfig)
-  const modelCaps = resolveModelCaps({
-    // 实例路径也读 .model/.contextWindow(BaseChatModel 实例可能带;stubModel 挂 contextWindow 过校验)
-    model: llmCfg?.model ?? llm?.model ?? llm?.modelName,
-    contextWindow: options.contextWindow ?? llmCfg?.contextWindow ?? llm?.contextWindow,
-    maxOutputTokens: options.maxOutputTokens ?? llmCfg?.maxOutputTokens ?? llm?.maxOutputTokens,
-    vision: llmCfg?.vision ?? llm?.vision,
-  })
-  const summaryLlmInvoke = buildSummaryLlmInvoke(options)
-  const titleLlmInvoke = buildTitleLlmInvoke(options)
-  const compressDecisionInvoke = buildCompressDecisionInvoke(options)
-  return { modelCaps, summaryLlmInvoke, titleLlmInvoke, compressDecisionInvoke }
+  // raw 透传入口(公共导出签名不变),内部只经 normalizeOptions
+  return resolveLlmNormalized(normalizeOptions(options))
+}
+
+/** 归一版(buildCore 调用):modelCaps 已在归一函数解析(声明 > 实例自有属性 > 查表 > 缺省),这里只构建三个辅助模型 invoke */
+export function resolveLlmNormalized(n: NormalizedOptions): {
+  modelCaps: ModelCaps
+  summaryLlmInvoke: ((prompt: string) => Promise<string>) | undefined
+  titleLlmInvoke: ((messages: AgentMessage[]) => Promise<string>) | undefined
+  compressDecisionInvoke: ((input: CompressDecisionInput) => Promise<CompressDecision | null>) | undefined
+} {
+  return {
+    modelCaps: n.model.caps,
+    summaryLlmInvoke: buildSummaryLlmInvokeNormalized(n),
+    titleLlmInvoke: buildTitleLlmInvokeNormalized(n),
+    compressDecisionInvoke: buildCompressDecisionInvokeNormalized(n),
+  }
 }

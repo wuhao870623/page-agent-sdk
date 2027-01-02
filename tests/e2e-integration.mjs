@@ -1,6 +1,11 @@
 // 集成层 e2e runner —— 按模块拆分,各模块独立跑,汇总计数
 // 各模块文件在 tests/e2e/<module>.mjs,均 export async function run() 返回 {pass, fail}
 // 运行:先 npm run build,再 npm run test:e2e
+// 模块级基线(v5-api-config-redesign 任务 0.5):每个模块跑完打印一行 `[e2e:<name>] N passed, M failed`;
+// 设置环境变量 E2E_MODULE_BASELINE=<文件路径> 时把 { "<name>": 通过数 } 按键序写成 JSON
+// (tests/baselines/e2e-modules.json),供 scripts/check-test-counts.mjs --floors 逐模块比较下限。汇总行格式不变。
+import { mkdirSync, writeFileSync } from 'node:fs'
+import { dirname } from 'node:path'
 import { run as runSystemprompt } from './e2e/systemprompt.mjs'
 import { run as runDynamicRegister } from './e2e/dynamic-register.mjs'
 import { run as runInspect } from './e2e/inspect.mjs'
@@ -100,10 +105,24 @@ const modules = [
 ]
 
 let totalPass = 0, totalFail = 0
-for (const [, run] of modules) {
+const modulePass = {}
+for (const [name, run] of modules) {
   const r = await run()
   totalPass += r.pass
   totalFail += r.fail
+  modulePass[name] = r.pass
+  console.log(`[e2e:${name}] ${r.pass} passed, ${r.fail} failed`)
+}
+
+// 模块级基线落盘(仅在 E2E_MODULE_BASELINE 设置时);键按字典序
+if (process.env.E2E_MODULE_BASELINE) {
+  const target = process.env.E2E_MODULE_BASELINE
+  const sorted = {}
+  for (const k of Object.keys(modulePass).sort()) sorted[k] = modulePass[k]
+  mkdirSync(dirname(target), { recursive: true })
+  writeFileSync(target, JSON.stringify(sorted, null, 2) + '\n', 'utf8')
+  console.log(`[e2e] 模块级基线已写入 ${target}(${Object.keys(sorted).length} 个模块,${totalPass} 条通过)`)
+  if (totalFail > 0) console.error(`[e2e] ⚠️ 本次有 ${totalFail} 条失败,基线里对应模块的通过数偏低,不要拿它当迁移下限`)
 }
 
 console.log(`\n==== e2e: ${totalPass} passed, ${totalFail} failed ====`)

@@ -1,0 +1,48 @@
+{
+  "callSites": {
+    "total": 4,
+    "auto": 4,
+    "partial": 0,
+    "manual": 0,
+    "unchanged": 0
+  },
+  "manualByReason": {
+    "unparseable": 1
+  },
+  "apiRenames": {
+    "hook": {
+      "total": 1,
+      "auto": 1,
+      "manual": 0
+    }
+  },
+  "segmentIssues": [
+    {
+      "reason": "unparseable",
+      "line": 65
+    }
+  ],
+  "sites": [
+    {
+      "line": 8,
+      "status": "auto"
+    },
+    {
+      "line": 21,
+      "status": "auto"
+    },
+    {
+      "line": 39,
+      "status": "auto"
+    },
+    {
+      "line": 40,
+      "status": "auto",
+      "api": "hook"
+    },
+    {
+      "line": 47,
+      "status": "auto"
+    }
+  ]
+}

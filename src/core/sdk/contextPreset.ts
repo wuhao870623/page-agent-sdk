@@ -41,11 +41,11 @@ export interface ContextOptionsInput {
  * 纯函数,可单测。
  */
 export function resolveContextOptions(
-  options: ContextOptionsInput,
+  input: ContextOptionsInput,
   modelContextWindow: number,
 ): Partial<ContextManagerOptions> {
-  const preset = CONTEXT_PRESETS[options.contextPreset ?? 'auto'] ?? {}
-  const userOpts = options.contextOptions === false ? {} : (options.contextOptions ?? {})
+  const preset = CONTEXT_PRESETS[input.contextPreset ?? 'auto'] ?? {}
+  const userOpts = input.contextOptions === false ? {} : (input.contextOptions ?? {})
   return {
     ...preset,
     ...userOpts,

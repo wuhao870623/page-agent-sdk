@@ -8,13 +8,13 @@
 
 ### Requirement: 组合后端并入 StorageBackend 抽象且默认行为不变
 
-SDK SHALL 导出 `createSyncedBackend({primary, mirror, dbName?, fallbackRead?, fallbackTimeoutMs?, mirrorTimeoutMs?, onEvent?}) => StorageBackend`(带 `ready`/`meta`),`primary` SHALL 接受内置类型或 `StorageBackend`。`storage` 顶层类型 SHALL 保持现状(不加实例 union);残缺对象 backend SHALL 抛 `TypeError`;`dbName` 与 `StorageConfig.dbName` 不一致 SHALL 抛错。未用组合后端时行为 SHALL 零变化。
+SDK SHALL 导出 `createSyncedBackend({primary, mirror, dbName?, fallbackRead?, fallbackTimeoutMs?, mirrorTimeoutMs?, onEvent?}) => StorageBackend`(带 `ready/meta`),`primary` 接受内置类型或 `StorageBackend`;本能力(local-first 单向/回退/轻量队列)SHALL 仅适用于该工厂且 4.35 签名/行为/数据格式不变;server 备份双向同步由独立入口 `createServerSyncStorage` 提供;两者本地缓存命名空间 SHALL 隔离;`StorageBackend.putIfNewer?` 为可选加法;`storage` 顶层类型不变,残缺后端抛 `TypeError`,`dbName` 不一致抛错。
 
 #### Scenario: 现状零变化与残缺后端报错
 
-- **GIVEN** `storage:'indexed'`、`storage:{ backend: customBackend }`、未传 `storage`
+- **GIVEN** `storage:'indexed'`、`storage:{ backend: customBackend }`、未传 `storage`、或 4.34 `createSyncedBackend` 既有调用
 - **WHEN** 保存/恢复/切换会话
-- **THEN** 与现状一致无额外 mirror 调用;GIVEN 传入只有 get/set 的残缺 backend 对象,THEN 抛类型错误不静默用 indexedDB
+- **THEN** 与 4.34 一致无额外 mirror 调用/无信封;GIVEN 传入只有 get/set 的残缺 backend 对象,THEN 抛类型错误不静默用 indexedDB
 
 #### Scenario: 异步 primary 与 dbName
 

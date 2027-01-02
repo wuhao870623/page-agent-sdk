@@ -694,15 +694,15 @@ createChatSdk({
 ```ts
 createChatSdk({
   capabilities: { automation: true },
+  checkpoint: true,         // required: per-task checkpoints and rollback after a fatal error both depend on it
   tokenBudget: 200000,      // token cap per run
   timeBudgetMs: 10 * 60_000,
-  maxAutoRetries: 1,        // how often to roll back to the checkpoint and retry after a fatal error
 })
 
 const results = await sdk.batch(['Clean up expired campaigns', 'Add default covers to articles'], (p) => console.log(p))
 ```
 
-Batch tasks run one by one, with a checkpoint saved before each; one failure doesn't affect the others. After a reload, a run can resume from its checkpoint.
+Batch tasks run one by one. With `checkpoint` enabled, a checkpoint is saved before each task; one failure doesn't affect the others. The automatic rollback-retry in `send()` also needs `checkpoint`; pass the retry count per call: `send(message, { maxAutoRetries: 2 })`. Without `checkpoint`, neither happens.
 
 For unattended runs, turn off or automate everything that needs a click: write approval (`approval`), conflict handling (`conflictPolicy: 'overwrite'`), asking first (`humanConfirm: false`).
 

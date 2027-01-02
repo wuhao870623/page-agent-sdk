@@ -1,0 +1,6 @@
+{
+  "callSites": { "total": 4, "auto": 3, "partial": 0, "manual": 0, "unchanged": 1 },
+  "manualByReason": {},
+  "apiRenames": {},
+  "sites": [{ "line": 9, "status": "auto" }, { "line": 43, "status": "auto" }, { "line": 46, "status": "auto" }, { "line": 47, "status": "unchanged" }]
+}

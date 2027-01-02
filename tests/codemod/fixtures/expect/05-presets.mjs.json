@@ -1,0 +1,14 @@
+{
+  "callSites": { "total": 8, "auto": 5, "partial": 3, "manual": 0, "unchanged": 0 },
+  "manualByReason": { "foreign-spread": 1, "multiple-preset-spreads": 1, "preset-spread-not-first": 1 },
+  "apiRenames": {},
+  "sites": [
+    { "line": 4, "status": "auto", "changes": ["llm → model", "...presets.pageBuilder → createChatSdk(presets.pageBuilder({...}))"] },
+    { "line": 5, "status": "auto" },
+    { "line": 6, "status": "partial", "manual": ["preset-spread-not-first"] },
+    { "line": 7, "status": "auto" }, { "line": 8, "status": "auto" },
+    { "line": 9, "status": "partial", "manual": ["multiple-preset-spreads"] },
+    { "line": 13, "status": "partial", "manual": ["foreign-spread"] },
+    { "line": 18, "status": "auto" }
+  ]
+}

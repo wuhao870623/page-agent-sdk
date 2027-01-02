@@ -30,8 +30,9 @@
 npm run dev       # 本地开发(端口 3000;被占则自动换)
 npm run build     # 库模式构建到 dist/(lib + headless + iife 三产物)
 npm run preview   # 预览构建产物
-npm run test          # 自测(tsx 跑 src/__tests__/selftest.ts,4883 项断言)
-npm run test:e2e      # 集成层 e2e(node 跑构建产物 dist,1557 项;tests/e2e/<module>.mjs 按模块拆分)
+npm run test          # 自测(tsx 跑 src/__tests__/selftest.ts,5285 项断言)
+npm run test:e2e      # 集成层 e2e(node 跑构建产物 dist,1567 项;tests/e2e/<module>.mjs 按模块拆分)
+npm run typecheck     # src 类型检查门禁(全仓有语法错即红;src 正式代码零语义错;约 30 秒)
 npm run test:browser  # 浏览器 E2E(Playwright + mock LLM 双协议拦截,208 项;tests/browser/<demo>.spec.ts)
 npm run test:node-real  # node 真 LLM 冒烟(server-companion P0:headless dist 双协议 read→write→restore;无 key 自动 skip)
 ```
@@ -40,7 +41,7 @@ npm run test:node-real  # node 真 LLM 冒烟(server-companion P0:headless dist 
 
 AI 配置通过 `.env`(前缀 `VITE_`):`VITE_AI_API_KEY` / `VITE_AI_BASE_URL` / `VITE_AI_MODEL` / `VITE_AI_TEMPERATURE`(操作大 JSON 建议低温 0.3)/ `VITE_AI_MAX_TOKENS` / `VITE_AI_SYSTEM_PROMPT`(必须单行)。Anthropic 协议另用 `VITE_ANTHROPIC_API_KEY` / `VITE_ANTHROPIC_BASE_URL` / `VITE_ANTHROPIC_MODEL`(rag-demo 走此组;dev 可经 vite 代理 `location.origin/llm` → 网关(目标随 .env 同步,现为 openhubs),**baseUrl 必须绝对 URL** —— @anthropic-ai/sdk buildURL 直接 `new URL(baseURL+path)`,相对路径抛 Invalid URL)。识图端点 `VITE_VISION_URL`(images-demo 的 describe 调用,analyze 形态 `{image:base64,mime}` → `{data:{description}}`;**内部接口地址只进本地 .env 勿入库**)。凭据只进 `.env`(gitignore),不进代码/仓库。
 
-上下文压缩策略不经 `.env`,由 `createChatSdk({ contextOptions, summaryLlm, maxMemoryRounds, contextPreset })` 显式配置。
+上下文压缩策略不经 `.env`,由 `createChatSdk({ contextOptions, summaryLlm, maxMemoryRounds, contextPreset })` 显式配置;`contextOptions: false` 关闭压缩(summarization)中间件(文档一直这么写,但 4.36.0 之前该取值在构造期抛 `TypeError`,从未真正可用;现在归一为 `capabilities.summarization:false`)。
 
 ## 目录结构
 
@@ -50,7 +51,7 @@ src/core/                       # 通用 SDK 核心(框架无关)
 │   ├── (骨架) createAgent/middleware/state/errors/retry/budget/pool/serialRunner/checkpoint/humanConfirm
 │   └── (能力) todos/skills/memory/permissions/summarization/subagent/verify/usageHints/focus/mission/workingMemory/resourcesPin/contextInspector
 ├── sdk/                        # createChatSdk 入口(_createChatSdk 内部工厂 + mountChatDialog 可注入 UI,依赖反转)
-│   └── defineTool/promptBuilder/llmResolver/conflictManager/optionsResolver/events/contextPreset/ragSubagent/htmlSubagent/toolRegistry/options(类型段 F1)/sessionLifecycle(会话族 F2)/toolAssembly(装配岛 F3)
+│   └── defineTool/promptBuilder/llmResolver/conflictManager/optionsResolver/events/contextPreset/ragSubagent/htmlSubagent/toolRegistry/options(类型段 F1)/sessionLifecycle(会话族 F2)/toolAssembly(装配岛 F3)/normalizeOptions(配置归一化:下游只读归一结果,不直读配置键)
 ├── tools/                      # 纯函数:dataOps/fetchDoc/dataSlotQuery/jsonUtils/schemaUtils/resources/sandbox/domTool/domEdit/envTool/htmlValidate/htmlSanitize/toolError
 ├── toolsets.ts · backends/{vfs,storage,skillStore}.ts · mcp/{client,connectAll}.ts(MCP 全连接编排 F3) · llm/{proxyLlm,constructLlm}.ts
 ├── composables/                # useChat/useContextManager/useMarkdown/contextIndex/chatContext(provide/inject)
@@ -79,6 +80,11 @@ skills/                         # 分发给使用者的 Agent Skill(入 npm 包 
 - **patches 位移取值按元素身份锚定(4.30 数据丢失批,#3;评审跟进由静态重基改写)**:apply 循环里为每条 set/merge 记锚 `WriteAnchor {holder,key}`(目标的父容器在 clone 内的引用 + 键),其后 remove/move/整体 set 应用时同步维护(下标平移 / 改挂到落点 / 失效);批内含 remove/move 时校验值与写回值直接读锚指向的元素,**不做路径算术** —— 静态重基是 `moveByPath` 语义的第二份实现,首版即五种形态算错(目标自身后移差一 / 两位数下标的插入点字符串比较 / 追加型目标被当成「元素消失」整条跳过 / 越界下标取空误拒 / record 类数字键被当下标);目标随后被删 → 该条跳过;批内无位移走原路径直读(零行为变化)。move 落点经 `moveByPath` 可选出参 `landing` 回传,勿在别处复述「先删后插 / clamp / 追加」语义。**随机批差分门禁**(sec-142 元素级 400 批 + sec-145 整体替换 / 嵌套数组 / 跨边界移动 / 字符串追加 / merge 800 批,三方比较「预览 == 落盘 == 不依赖 SDK 的参考实现」)—— 改写回 / 校验取值逻辑必跑,新形态先加进生成器。**终值覆盖(fix-covered-patch-replay)**:set / merge / append 的写回值是那块数据的全批终值,重放之后 live 上那块就是终态 —— 应用循环里登记「终值对象」(及其子树里的对象,`WeakSet` 快速否定 + 命中后按引用精确确认),其后的 patch 若只改动终值子树内部(含两端都在里面的 move)则写回时不重放;叶子上的 set 与 merge 的原始值键按**槽位**算(之后同槽位的字符串追加已在终值里;字符串追加自己只带片段、不是终值来源);跨边界 move 只重放一半(源在终值里 → 只插不删,元素取 move 那一刻的深拷贝、落点取 `moveByPath` 出参;目标在终值里 → 只删不插),插入动作与 `moveByPath` 共用 `placeMovedElement`(模块内导出,不进包入口)。append 的目标类型按**应用时刻**判定(修前按终态原路径现判,叶子随元素位移后字符串追加被当成数组追加而丢失),字符串追加的终值按锚读。身份锚在**所有**批次里都传给校验(目标被同批后面的整体替换覆盖掉的 set / merge 直接跳过,不再按原路径取空而误拒)。写路径性能口径:3000 条叶子 set 约 30ms,3000 条整体替换元素 + 3000 条字符串追加约 260ms。`__pgId` 回填同口径:patch 写回按原序重放,**整体替换发生的那一刻就地继承**(`internalOnReplace`,此刻的位置对应就是元素身份),其后随同一个对象被 remove/move 带走,全部写回后只补新 id(修前事后按位置兜底:替换的元素 / 追加的新元素拿到被删或前移元素的 id,甚至与现存元素重复);append 回执下标写回结束后按元素引用重算
 - **工具面恒全暴露**(3.31 移除 `toolMode`/`interceptors`;4.0 legacy-crud-dedup 移除 get/set/edit/delete_data 四件;4.9 移除 `describe_data` 与 read 不传 jsonPath 等价、真 LLM 基线连续三版 0 调用):`createDataOps` 直出 9 工具,无呈现模式筛选;usageHints 无档位,提示词只随能力开关变化;受保护资源 freeze/verbatim(占位符只在读写边界替换,bind 恒持原值;**freeze 锚定「值」不锚定「数组位置」(freeze-move 豁免 2026-08-28)** —— 调序(move op/整数组 set)时保护字段原值随元素整体位移放行,注册表同步重锚定(commitReanchors 持久迁移,防调序后路径过期误报);值被改/元素被删照拦,仅同数组位移豁免(跨数组不豁免);**含保护字段的容器整体清空/替换显式拒** —— 回填分支按「容器仍在→回填 / merge 根键未传→skip 不捏造 / 根键在场链断→FROZEN_FIELD 带出路」三路,修「set components=[] 捏造骨架→SCHEMA_INVALID 不提保护→模型 15 轮摸路」+ merge 模式骨架覆盖原数组的静默丢失;resource_delete/list 对静态 freeze 给定向文案不误导);**vfs 四池** LRU + 大结果外存(**当轮创建恒保护 2026-09-09**:`setProtectedRefs` 记 invoke 起点水位,`updatedAt ≥ 水位` 的 large_results 同轮 LRU 豁免 —— 修前单轮连续大整读会把本轮早前 offload 淘汰致同轮 vfs_read 404;OOM 1.5x 仍强删;未注入引用集零行为变化)
 - **code-as-data-asset 扩展(3.0,createHtmlSubagent 单模式触发)**:`__pgId` 无感注入(schema extend → safeParse 不剥离 + read 投影隐藏 `__pg*` + 写 `isPathAllowed` 拒 `__pg*` 段,框架 afterWrite 独占补;**checkout 入口幂等补齐宿主路径组件** —— 宿主自定义工具原生流程加的组件不经 SDK write,无 __pgId 会让 checkout/文件地图/commit 全链路失明〔2026-08-21 editor 诊断:「说干完了实际没写入」根因〕);**主 scope read 大文本摘要**(标记字段如 `code` → `<code Nkb>`,子 scope 完整);**两条 data 写路径** —— ① LLM write 工具(经完整契约:schema/乐观锁/快照栈/path guard)② 框架钩子(afterAgent commit 直改 bind,快路径,仅 code 字段豁免 write 契约,不进快照栈 + `recomputeBaseline` 防主 agent autoLock 误冲突)。**internalAfterWrite = 全写路径收敛点(4.5.0 补全)**:write 四意图/draft_commit/eval transform 三模式全走;`DataOpsOptions.sandboxRunner` 内部测试缝(node 无 Worker)详见子 agent 段「能力包」
+
+### 配置归一化(5.0 阶段 1,`sdk/normalizeOptions.ts`;详见 architecture.md §⑫)
+- **读配置只有一个入口**:4.x 的 `ChatSdkOptions` 一进 `_createChatSdk` 就经纯函数 `normalizeOptions(raw, { agentId })` 归一成 `NormalizedOptions`(按 5.0 词汇分组:model / prompt / data / session / storage / skillStorage / capabilities / features / context / limits / approval / subagent / ui + 直通面 + `assembly` 装配开关);下游(`createChatSdk`/`buildCore`、`llmResolver`、`sessionLifecycle`、`optionsResolver`、`contextPreset`、`promptBuilder`、`toolsets`/`usageHints`)**只读归一结果,不直读配置键**。新增配置读取一律加在归一函数里;切 v5 配置形状时只改这一个函数,下游不动。内部模块,**不进根导出**
+- **归一函数是纯函数**:不打印、不抛、不碰 DOM / 存储 / 定时器。有副作用的步骤留在原位执行 —— 建 SessionStore、构造模型实例与 Anthropic 整形、生成随机 id 并告警、装配期 warn(改由归一结果里的布尔驱动)。需要留痕或报错时由入口读归一结果外发,别往归一函数里塞 console(任务 2.2 / 2.3 的落点)。运行时闭包读的是**装配期快照**而非原始配置对象:构造后直接改原始对象不生效(重配置走 `setData` / `setLlm` / `setTools` / `setMemory` / `setSubagents`)
+- **静态门禁在 `sec-155`**(两段,任一段红即 `npm test` 失败):① 按名字扫八片里的 `options.` / `opts.` 直读,键级白名单只有 `_createChatSdk` 入口的 `options.id` 两处(随机 id 生成 + 告警是归一化之前的前置步骤);② 按类型扫形参为 `ChatSdkOptions` 的函数,只许登记过的透传入口(保公共签名的 `resolveLlm` / `resolveDialogConfig` / `buildCompressDecisionInvoke` 与入口本身),且形参零成员访问、只整对象交给 `normalizeOptions`。两段都带自检(反例必须被抓到)。新增直读先问「能不能进归一函数」;确实要在归一化之前读才登记白名单并写明理由
 
 ### 记忆与上下文管理(详见 architecture.md §⑥⑮ + context-management.md)
 - `summarization`(compressInput 不改原数组)与 `trimMemoryMessages`(OOM 裁剪)独立;`maxMemoryRounds >= summaryThresholdRounds`;**llmCache epoch(4.5.0)**:LLM 摘要前缀缓存单例闭包,switchSession/resetSession 经控制面 `reset()` 清缓存 + epoch 翻转(在飞摘要 .then 不匹配丢弃;只清缓存不 epoch = 假修),防会话 A 摘要泄进会话 B 压缩
@@ -161,13 +167,13 @@ before 类正序、after 类逆序、wrap 类洋葱。新增能力做成**中间
 
 #### 1. 单元/集成自测(必跑,无 LLM 依赖)
 ```bash
-npm test    # tsx 跑 src/core/__tests__/selftest.ts,4883 项断言
+npm test    # tsx 跑 src/core/__tests__/selftest.ts,5285 项断言
 ```
-按模块拆分:`src/core/__tests__/modules/sec-NN.ts`(148 个模块)各导出 `run(ctx)`,runner 汇总;共享 `TestCtx` 在 `modules/_ctx.ts`。tsx 跑源码(不经构建),触不到 createChatSdk 顶层 API 作用域。**改任何核心模块后必跑**。
+按模块拆分:`src/core/__tests__/modules/sec-NN.ts`(150 个模块)各导出 `run(ctx)`,runner 汇总;共享 `TestCtx` 在 `modules/_ctx.ts`。tsx 跑源码(不经构建),触不到 createChatSdk 顶层 API 作用域。**改任何核心模块后必跑**。
 
 #### 2. 集成层 e2e(改 createChatSdk 顶层 API 后必跑)
 ```bash
-npm run build && npm run test:e2e    # node 跑 dist 产物,1557 项
+npm run build && npm run test:e2e    # node 跑 dist 产物,1567 项
 ```
 模块在 `tests/e2e/<module>.mjs`(47 个:systemprompt/dynamic-register/inspect/subagents/events/storage/exports/data-slots/presets/boundary/custom-injection/conflict/automation/llm-provider/focus/images/resources/agent-compression/headless-subpath/legacy-subpath/capability-packs/authorization-surface/hang-feedback/main-sub-isolation/session-integrity/context-economy/host-integration/mcp/diagnostics/instruction-adherence/thinking-mode/eval-toolkit/evidence-audit/stale-read-invalidation/auto-title/action-semantics/host-watch/proposals/full-stack/size-budget/memory-architecture/storage-sync/storage-server-backup-sync),共享 stub 在 `tests/e2e/_helpers.mjs`(StubChatModel 在 `_stub-model.mjs`,响应队列驱动真 ReAct)。覆盖顶层 return 对象作用域。**改 createChatSdk 返回对象、AgentCore 接口、动态注册 API、默认提示词、新增导出/配置项后必跑**。
 
@@ -203,13 +209,14 @@ rg -o "createChatSdk|setData|systemPromptHelpers" /tmp/sdk.mjs | sort -u
 | createChatSdk 顶层 API / AgentCore / 导出 | ✅ | ✅ | — | dynamic-demo | — |
 | UI 组件(ChatDialog/DebugDrawer) | — | — | ✅ | ✅ | — |
 | 子 agent / MCP / verify | ✅ 逻辑层 | — | — | 对应 demo | ✅ |
+| 配置读取 / 装配(`normalizeOptions` 与下游六片)| ✅(含 sec-155 静态门禁)| ✅ + `npm run test:parity`(对拍基线)| 改装配默认值时 | dynamic-demo | — |
 | 构建配置 | — | ✅(用 dist) | — | plain.html | — |
 
 #### 新增功能测试同步约定(强制)
-每新增功能/配置项/导出 API,**必须同步补测试**(同 commit),至少 1 条「正常工作」+ 1 条「边界/错误」。判定:selftest = 底层纯函数/工具逻辑/中间件 hooks;e2e = 顶层返回对象方法/AgentCore/新 capabilities/新导出/inspect 反射。命名以 `✓` 开头写「功能名 → 预期行为」。**计数同步**:更新本文件断言计数(4883/1557/207)与 README 中英文;`node scripts/check-test-counts.mjs` 静态对账(各文件声明计数互相一致),发布前 `--run` 实跑取真值。自检:`npm test && npm run build && npm run test:e2e` 三绿方可提交。
+每新增功能/配置项/导出 API,**必须同步补测试**(同 commit),至少 1 条「正常工作」+ 1 条「边界/错误」。判定:selftest = 底层纯函数/工具逻辑/中间件 hooks;e2e = 顶层返回对象方法/AgentCore/新 capabilities/新导出/inspect 反射。命名以 `✓` 开头写「功能名 → 预期行为」。**计数同步**:更新本文件断言计数(5285/1567/208)与 README 中英文;`node scripts/check-test-counts.mjs` 静态对账(各文件声明计数互相一致),发布前 `--run` 实跑取真值。自检:`npm test && npm run build && npm run test:e2e` 三绿方可提交。
 
 #### 发布前必跑顺序
-`npm run build` → `npm test` → `npm run test:e2e` → `npm run test:browser` → `npm run test:exports`(types 与 src 导出对齐)→ `npm run test:types`(对外 types 对齐;**src 真错门禁**:`npx tsc -p tsconfig.json --noEmit 2>&1 | grep 'error TS' | grep -v __tests__ | grep -v examples/` 须为空)→ `npm run test:types-alignment`(d.ts↔src 双向互判,含 E1 的 Same 互赋值签名断言)→ `npm run test:types-novue`(无 vue 项目解析探针:paths 哨兵阻断,E2)→ `npm run test:size`(体积阈值 + **文档体积数字对账**:漂移先 `node tests/size-check.mjs --write-docs` 一键写回)→ `node scripts/check-test-counts.mjs`(三计数+README 徽章+CHANGELOG 对账;漂移即红)→ `npm pack --dry-run`(核对不含 `.env`/`src`/`examples`/笔记)→ 版本 bump → publish → CDN 验证
+`npm run build` → `npm test` → `npm run test:e2e` → `npm run test:browser` → `npm run test:exports`(types 与 src 导出对齐)→ `npm run test:types`(对外 types 对齐)→ `npm run typecheck`(**src 真错门禁**:全仓有语法错即红 + src 正式代码零语义错;测试与示例目录的语义诊断只报个数不拦。**别再写成 `tsc … | grep -v __tests__`** —— tsc 遇到语法错就不再出语义诊断,仓库里只要有一处语法错这种写法就恒为空;2027-01-02 发现它空转了很久,掩盖了 121 处类型错)→ `npm run test:types-alignment`(d.ts↔src 双向互判,含 E1 的 Same 互赋值签名断言)→ `npm run test:types-novue`(无 vue 项目解析探针:paths 哨兵阻断,E2)→ `npm run test:size`(体积阈值 + **文档体积数字对账**:漂移先 `node tests/size-check.mjs --write-docs` 一键写回)→ `node scripts/check-test-counts.mjs`(三计数+README 徽章+CHANGELOG 对账;漂移即红)→ `npm pack --dry-run`(核对不含 `.env`/`src`/`examples`/笔记)→ 版本 bump → publish → CDN 验证
 
 ## SDK 用法
 ```ts

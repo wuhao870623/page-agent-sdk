@@ -694,15 +694,15 @@ createChatSdk({
 ```ts
 createChatSdk({
   capabilities: { automation: true },
+  checkpoint: true,         // 要开:每条任务前存档、致命错误后自动回退,都依赖它
   tokenBudget: 200000,      // 单次任务的 token 上限
   timeBudgetMs: 10 * 60_000,
-  maxAutoRetries: 1,        // 致命错误时自动回退到检查点并重试的次数
 })
 
 const results = await sdk.batch(['整理所有过期活动', '给无封面的文章补默认图'], (p) => console.log(p))
 ```
 
-批量任务逐条执行,每条开始前自动存检查点;某条失败不影响其余。刷新后可从检查点续跑。
+批量任务逐条执行;开了 `checkpoint` 时每条开始前自动存档,某条失败不影响其余。`send()` 遇到致命错误后的自动回退同样需要 `checkpoint`,重试次数按次传入:`send(message, { maxAutoRetries: 2 })`。不开 `checkpoint` 时两者都不会发生。
 
 无人值守时注意:所有需要人点的环节都要关掉或设成自动 —— 写前确认(`approval`)、冲突处理(`conflictPolicy: 'overwrite'`)、主动征询(`humanConfirm: false`)。
 

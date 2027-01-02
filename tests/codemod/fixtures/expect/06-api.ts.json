@@ -1,0 +1,18 @@
+{
+  "callSites": { "total": 6, "auto": 6, "partial": 0, "manual": 0, "unchanged": 0 },
+  "manualByReason": { "api-needs-rewrite": 2, "api-semantic-change": 3 },
+  "apiRenames": { "afterRound": { "total": 2, "auto": 2, "manual": 0 }, "flushStorage": { "total": 4, "auto": 4, "manual": 0 }, "getFocus": { "total": 3, "auto": 3, "manual": 0 }, "hook": { "total": 10, "auto": 10, "manual": 0 }, "inspectContext": { "total": 2, "auto": 2, "manual": 0 }, "listSessions": { "total": 2, "auto": 0, "manual": 2 }, "setLlm": { "total": 2, "auto": 2, "manual": 0 } },
+  "sites": [
+    { "line": 17, "status": "auto", "api": "afterRound", "changes": ["afterRound → flush"] },
+    { "line": 19, "status": "auto", "api": "flushStorage", "changes": ["flushStorage → flush"] },
+    { "line": 21, "status": "auto", "api": "hook", "changes": ["hook → on"] },
+    { "line": 22, "status": "auto", "api": "hook", "changes": ["hook → on"] },
+    { "line": 23, "status": "manual", "api": "listSessions", "manual": ["api-needs-rewrite"] },
+    { "line": 24, "status": "auto", "api": "inspectContext", "changes": ["inspectContext → inspect().context"] },
+    { "line": 25, "status": "partial", "api": "getFocus", "changes": ["getFocus → getFocuses"], "manual": ["api-semantic-change"] },
+    { "line": 26, "status": "auto", "api": "setLlm", "changes": ["setLlm → setModel"] },
+    { "line": 33, "status": "auto", "api": "hook" }, { "line": 34, "status": "auto", "api": "flushStorage" },
+    { "line": 35, "status": "auto", "api": "setLlm" }, { "line": 36, "status": "auto", "api": "hook" },
+    { "line": 40, "status": "manual", "api": "listSessions", "manual": ["api-needs-rewrite"] }
+  ]
+}

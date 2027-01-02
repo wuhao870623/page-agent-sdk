@@ -79,7 +79,7 @@ Full reference for `createChatSdk(options)`. Grouped by purpose. Required: `llm`
 | `maxRetries` | `number` | 2 | Model call retries on network/429/5xx (exponential backoff). 4xx & abort don't retry. |
 | `maxParallelTools` | `number` | 1 | Same-round tool concurrency. `>1` is faster but watch stateful middleware (todos counts). |
 | `maxToolRounds` | `number` | — | Cap agent tool rounds (safety against loops). |
-| `maxMemoryRounds` | `number` | 50 | In-memory dialog rounds cap; oldest compressed to a summary system message (OOM guard). `0` disables. |
+| `maxMemoryRounds` | `number` | 30 | In-memory dialog rounds cap; oldest compressed to a summary system message (OOM guard). `0` disables. |
 | `contextWindow` / `maxOutputTokens` | `number` | by model name | Override model context/output token limits (affects offload threshold & compression trigger). |
 | `debug` | `boolean` | `false` | Verbose logging / DebugDrawer. |
 
@@ -91,7 +91,7 @@ Full reference for `createChatSdk(options)`. Grouped by purpose. Required: `llm`
 | `contextOptions` | `object` | — | Detailed compression params (overrides preset). `false` disables compression. Key fields: `windowRounds`, `summaryThresholdRounds`, `contextWindow`, `summaryThresholdRatio`, `windowRatio`, `enableRecall`, `recallTopK`, `enableLLMSummary`, `preserveLastToolResults` (default `['describe_data','read']` — keep these tools' result summaries in the compressed summary so field descriptions survive compression; set `[]` to disable). `getRegisteredData` is injected internally by the SDK (from `sdk.getData`) to embed a live data description in the summary — no need to set it manually. |
 | `summaryLlm` | `BaseChatModel \| LLMConfig` | main `llm` | Use a cheaper/faster model for summarization. |
 | `summaryTemperature` | `number` | 0.3 | Summary model temperature. |
-| `summaryMaxTokens` | `number` | 1024 | Summary output cap. |
+| `summaryMaxTokens` | `number` | 2048 | Summary output cap. |
 | `summaryTimeoutMs` | `number` | 15000 | On timeout, fall back to index-based summary (no failure). |
 
 ## Subagent (delegation)
@@ -172,4 +172,4 @@ Without `skillStorage.id`, skills default to per-agent isolation (`agent::{agent
 
 ## vfs (in-memory workspace)
 
-`vfs: { initialFiles?, maxBytes? }` — `maxBytes` default 4MB; LRU-evicts oldest files on overflow. Tool results > 6000 chars auto-offload to vfs (only preview + `vfs_read`/`vfs_grep` reference kept). Disabling `capabilities.vfs` degrades to truncation.
+`vfs: { initialFiles?, maxBytes? }` — `maxBytes` default 8MB; LRU-evicts oldest files on overflow. Tool results > 6000 chars auto-offload to vfs (only preview + `vfs_read`/`vfs_grep` reference kept). Disabling `capabilities.vfs` degrades to truncation.

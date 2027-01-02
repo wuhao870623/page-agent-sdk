@@ -90,7 +90,7 @@ Tool results can be large (e.g. `read` of a big JSON, `query_data` hitting many 
 |---|---|---|
 | `offloadThreshold` | 6000 chars | `max(2000, min(20000, contextWindow × 3.5%))` (1M→20000, 32K→2000) |
 | `passThroughChars` | same as threshold | `min(200000, max(threshold, contextWindow × 70%))` (large models cap 200k) |
-| `vfs.maxBytes` | 4MB | vfs LRU eviction limit |
+| `vfs.maxBytes` | 8MB | vfs total cap (each of the four pools has its own cap); LRU eviction beyond it |
 
 ### Boundaries
 
@@ -186,7 +186,7 @@ It also performs **keyword recall**: from old rounds, retrieve the Top-K most re
 | `enableLLMSummary` | true (auto) | Use LLM summary (else zero-cost index summary) |
 | `summaryLlm` | main llm | Dedicated summary model (can be a cheaper small model) |
 | `summaryTemperature` | 0.3 | Summary LLM temperature |
-| `summaryMaxTokens` | 1024 | Summary LLM max output |
+| `summaryMaxTokens` | 2048 | Summary LLM max output |
 | `summaryTimeoutMs` | 15000 | Falls back to index summary on timeout (non-blocking) |
 | `preserveLastToolResults` | `['schema_data','read']` | Keep result summaries of these tools across-round (prevents field descriptions from being summarized away); `[]` disables (since 4.9 describe_data → schema_data) |
 | `getRegisteredData` | auto-injected | Returns current main-data description, injected into summary (prevents LLM from operating on stale memory after `setData` swapped schema) |
@@ -351,12 +351,12 @@ Override individual fields on top of a preset: `contextWindow` / `windowRounds` 
 ### Dedicated summary LLM
 
 - `summaryLlm`: dedicated summary model (defaults to main agent llm); missing apiKey auto-falls back to zero-cost index summary with a warn
-- `summaryTemperature` (default 0.3) / `summaryMaxTokens` (default 1024) / `summaryTimeoutMs` (default 15000, falls back to index summary on timeout, non-blocking)
+- `summaryTemperature` (default 0.3) / `summaryMaxTokens` (default 2048) / `summaryTimeoutMs` (default 15000, falls back to index summary on timeout, non-blocking)
 
 ### Memory / backstop limits
 
 - `maxMemoryRounds` (default 30): over this compresses to summary system; `0` disables Layer ③
-- `vfs.maxBytes` (default 4MB): over this LRU evicts oldest files
+- `vfs.maxBytes` (default 8MB total; pools are 4 / 2 / 2 / 4MB each): over this LRU evicts oldest files
 - `maxSnapshots` (default 20): dataOps per-path snapshot stack
 - `checkpoint.maxCheckpoints` (default 5): session-level rollback points
 

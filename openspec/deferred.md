@@ -883,3 +883,101 @@ A3 曾写「116 个模块」,实测 sec-*.ts = **115**(runner import 同数)—�
 - **服务端鉴权 / 多租户 / 多实例并发条件写**:⏸。`examples/node/server-file-storage.mjs` 仅单进程文件串行写链 + CORS `*` + 无鉴权,文档已写生产契约(DB 条件写 `UPDATE ... WHERE`/事务 + 鉴权);SDK HTTP 契约预留 `headers` 但不含鉴权方案。重启触发条件:提供生产级服务端参考实现或收到鉴权/多实例并发需求。
 - **删除水印 / 墓碑 GC 工具**:⏸。V1 安全优先不物理删远端旧条目,水印与墓碑长期占用服务端空间;文档给出可选 GC 策略(仅清理严格早于水印且无待推送条目),未实现自动 GC API。重启触发条件:服务端文档体积增长被观测为问题,或集成方需要显式清理入口。
 - **on-demand `loadMissing` 未命中时保留 stale 标记**:⏸(提示)。被淘汰/超大标记 + 按需加载路径覆盖主要场景;若远端恢复后超大 session 从「无 meta」直接新建同 id,仍按既有 `session.id` 恢复失败降级语义处理,不静默覆盖原远端数据。重启触发条件:收到超大页面会话离线切换/恢复的事故反馈。
+
+## 2026-12-29(v5-api-config-redesign 三次评审后移出 5.0 / 后续 major)
+
+> 输入 = 2026-12-29 三路只读评审(配置面极简化 / ChatSdk 公共 API / 复杂性与可落地性)。5.0.0 已按简化方案缩范围;以下为评审确认有价值但风险/迁移面不适合塞进 5.0 的后续项。每项:结论 / 核心理由 / 重启触发条件。
+
+- **`ChatSdk` 16 命名空间全量重排 + optional 控制器 + 只读成员去重**:⏸ 移出 5.0。原方案 74→71 成员净减仅 3,却有 4 个单方法空壳命名空间、wrapper/getter 保真风险与 600+ 调用点迁移;评审建议后续 major 再做:命名空间仅 ≥2-3 个有状态领域(目标 8-10),单命令收回根(`setModel/setMission/notifyHostChange/setQuote/clearQuote`),只读统一走 `inspect()`(删 `focus.list`/`mission.get`/`proposals.state`/`checkpoint.list`/`subagents.active/history`),可选功能控制器 `proposals?/actions?/checkpoint?/approval?` 未配置为 undefined。重启触发条件:5.0 配置面稳定发布后、下一次公共 API 清理 major(或单独 `sdk-namespace-v6` change);动手前提供 codemod + 兼容过渡方案(可先发 deprecation minor)。
+- **`ChatSdk` 响应式/只读语义统一(`usage` readonly、`session.list` vs `sessions`、`on` 类型过滤扩展)**:⏸ 随命名空间重排一起评估(5.0 已做 `on` 类型过滤与 `refreshSessions`;Ref 保留)。
+- **5.0 配置面真实用户迁移反馈与 codemod 覆盖率**:⏸;5.0 发布后收集迁移问题,必要时补 codemod 规则/文档;未文档化导出的实际使用无遥测,仅以 issue/反馈为准。
+
+## 2026-12-31(v5-api-config-redesign 两轮团队评审后:移出 5.0 / 不做)
+
+> 输入 = 2026-12-31 两轮团队评审(11 名评审与核实员,109 条发现;配置面、默认值与行为等价、审批、运行时接口与导出、任务分解、配置冗余五个视角 + 对抗核实)。5.0 规划已按结论修订(18 顶层键、统一依赖规则、阶段化等);以下是不进 5.0 的项。每项:结论 / 依据(已核实)/ 重启触发条件。
+
+### 留给后续版本
+
+| 项 | 结论 | 依据 | 重启触发条件 |
+|---|---|---|---|
+| harness 原始 API 的模型入口命名(`CreateAgentOptions.llm` + 平铺键、`createProxyLlm`、`/llm` 子路径名) | ⏸ 5.0 不改名 | `CreateAgentOptions.model?: string` 已表示模型名,`llm → model` 会撞名(types/index.d.ts:2215-2232、createAgent.ts:176);仓内示例与测试对 `createAgent` 的直接调用为零 | 下一次公共 API 清理 major,连同 harness 层配置一起设计 |
+| `missionAnchor` / `workingMemory` 开关内化 | ⏸ 保留在 `features` | 两者只增提示段、无工具成本(mission.ts / workingMemory.ts),示例与文档从未拨过;能力开关只放一个面板 | 有证据表明无人需要关闭时,在后续 major 删除 |
+| `subagent.enabled:false` 之外更细的子 agent 开关 | ⏸ | 5.0 已用 `advanced.subagent.spawn:false` 保留「只关自由 spawn」;更细的组合暂无需求 | 出现真实的组合需求 |
+| `ChatSdk` 16 命名空间重排 | ⏸ | 见上方 2026-12-29 段 | 同上 |
+
+### 评估后不做(有前科,或会丢表达力)
+
+| 设想 | 结论 | 依据 |
+|---|---|---|
+| 能力档位 `features.profile`(full / minimal) | ❌ 不做 | `toolMode` 三态档位 3.31 因「用户不知道有啥作用」整体移除(CHANGELOG.md:1466-1471),`hintsMode` 更早因「太复杂」移除;e2e `MIN_CAPS` 与 `presets.minimal` 不是同一集合(差 `fetch`)。覆盖问题改用「预设改函数 + 深合并」解决 |
+| `dom.inspect` 默认带 `pageContext` | ❌ 不做默认 | 所有 domInspect 用户每轮多一段页面锚点,编辑器 / 搭建场景是噪声(complex-demo 也开着 domInspect);保持各自 opt-in |
+| `hostWatch` 随 `dom.inspect` 默认开 | ❌ 不做默认 | 锚点站每跳一次注一段重读提示;保留 `ignore` 钩子与显式开启 |
+| 审批按风险分级(`approval: true` 由 SDK 判定高危工具) | ❌ 不做 | `bulkGuard` 自动风险门禁 4.1.0 移除,迁移指引是手工圈选(CHANGELOG.md:1026);工具效果标注只有 read / write / none,没有删除语义粒度;MCP 与自定义工具风险未知 |
+| `draftWrite` 运行时自动挂载 | ❌ 不进 5.0 | 能力在构造期一次解析,工具池、提示、能力守卫都基于静态结果;运行时挂载要重建工具池,等于新增一条运行时能力变更通道 |
+| `id` 按挂载点自动派生稳定值 | ❌ 不做 | `autoResume` 默认开,同一挂载点换实体会恢复上一个实体的会话;现状「随机 + 警告」更安全 |
+| `conflictWatchFields` 改默认全字段 | ❌ 不做 | autoLock 全字段检测因宿主每秒回写元数据「必然高频误报」在 3.32 被推翻(CHANGELOG.md:1443-1452) |
+| 超时合并为「常量 + 一个倍率」 | ❌ 不做 | 会丢「0 = 关闭」与「只放宽其中一个」(流 / 工具 / 子 agent 超时);改为在迁移文档给一张超时总表 |
+| 上下文只留预设、删掉细调层 | ❌ 不做 | 细调层是预设之外的覆盖;`contextWindow: 0` 是轮数压缩模式的唯一开关(e2e 依赖) |
+| 裁剪 `StorageConfig` 容量与超时键 | ❌ 不做 | 4.34 刚发布为公共契约,全部被消费;与「4.35 字段完整保留」冲突 |
+| 删 `subagent.temperature` / `maxTokens` | ❌ 不做 | 删除后要在 `subagent.model` 里重写 apiKey / baseUrl |
+
+## 2026-12-31(可拓展性评估:5.1+ 候选登记)
+
+> 输入与完整结论见 `doc/前景规划.md` §6(四路探索 28 个方向、30 条系统性发现 + 对抗核实)。结论:地基撑得住,装配是写死的;扩展点不进 5.0(5.0 只顺手做 4 处零成本小项)。这里只登记名称与触发条件,依据看 §6.2 到 §6.5。
+
+- **装配注册化(逐个加,不一次做完)**:✅ 中间件相对锚点 `Middleware.order`(按内置中间件名定位;不用数字优先级,免得公开内置优先级表)与收口门禁注册槽位(`responseFormat` 作为第一个注册门禁)已并入 `v51-harness-extensions`(5.1 第 0 组);清理钩子(`dispose`)与运行时增删中间件仍等触发(首个需要运行时装卸能力包的场景);固定提示段 / 框架保留工具改自声明标注(触发:第三个第三方能力包);工具来源分组化(触发:新增第三种工具来源);能力「装配表」收进归一化产物(触发:5.0 阶段 1 落地后,与上方 `assemble-by-feature` 合并评估)。
+- **自建 UI 协议**:✅ 已立项为 change `ui-bridge-protocol`(5.2.0,排在 5.1 之后):`UiBridge`、`ui.mount` 自定义挂载、`sdk.subscribe`、审批请求按类型显式订阅 + `sdk.resolveApproval`、`done` 带结束原因、集成方工具进度。其后的框架适配 / shadow widget / 主题与移动端以它的消费者身份另立(触发:首个非 Vue 宿主或嵌入第三方站点的需求)。中间件发自有事件不进该 change(要改钩子签名,另立 minor;触发:第一个要在界面上发自有事件的中间件)。
+- **模型适配器注册表、模型路由与降级、全局模型调用节流**:触发 = 首个要「配置形态」接入的真实供应商,或长任务限流实际发生。
+- **数据格式版本戳与 `SDK_VERSION`**:触发 = 5.1 起加版本戳;迁移器等第一次真实格式变更。
+- **其余方向**:同步合并钩子与 `data_change` 带路径、撤销重做补齐、动态权限与审计字段、可观测性(`summarizeDebugLogs` 纯函数与 `traceId`)、Trusted Types 适配、MCP 新原语、英文指令的门禁检测、移动端与主题 —— 触发条件逐条见 `doc/前景规划.md` §6.4。
+- **明确不做**:agent 循环进 Web Worker;现在抽象 `DataSource`;数据槽内做 CRDT;现在抽模型适配器或开放 `provider` 字符串;新开 `features.teams`;核心建角色模型;给中间件做沙箱;为缓存友好性重排系统提示段。依据见 §6.5。
+
+## 2026-12-31(5.0 阶段 0 准备期发现:既有缺陷与测试欠账)
+
+> 输入 = 实施 `v5-api-config-redesign` 任务 0.1–0.3 时实测得到(对拍基线采集、功能矩阵逐格核对)。都不并入 5.0 的范围,只登记。
+
+### 缺陷
+
+| 项 | 现状 | 处置 |
+|---|---|---|
+| 只开 `capabilities.verify:true` 而不传 `verify` 对象,构造期崩溃 | `createChatSdk.ts` 装配 verify 中间件处用非空断言读 `options.verify!.check`,`options.verify` 为 `undefined` 时抛 `TypeError: Cannot read properties of undefined (reading 'check')`(4.35 dist 实测复现);随包 skill 的 options 表正是这样教的;e2e 一直和 `verify:{}` 搭配所以没暴露 | ✅ 已修并随 **4.36.0** 发布(修复于 2027-01-01,发布于 2027-01-02):非空断言改为可选链,e2e `inspect.mjs` 补 2 条回归 |
+| `load_skill` / `spawn_agent` / `spawn_agents` 在 `inspect().tools` 里的 `source` 是 `'user'` | 其余内置工具都是 `'builtin'`(对拍基线发现) | 低优;改它会变 `inspect()` 输出,5.0 发布后顺手修并登记对拍豁免 |
+
+### 测试欠账(详见 `tests/feature-matrix.md` 的缺口清单与「名不副实的用例」)
+
+| 候选 | 缺什么 | 触发条件 |
+|---|---|---|
+| 冲突条 ConflictBar 的浏览器用例 | selftest / e2e 只到 `pendingConflict` / `resolveConflict` API 层;29 个 browser spec 没有一条操作过冲突条 | 5.0 迁移 `human-confirm-demo.spec.ts` 时顺手补 1 条(外部改 bind → write 挂起 → 条上点 overwrite) |
+| 状态询问门禁的 e2e | 只有 `sec-95` 的纯函数测试;完结 / 零工具 / evidence / 页面断言四个兄弟门禁都有 e2e | 动到 `gateChain.ts` 时补 1 条 |
+| workingMemory 与压缩联动的 e2e | 「压缩后不重复检索」这个核心价值只有单元层 | 动到 `workingMemory.ts` 时补 1 条 |
+| `fetch_document` 限额与类型闸的 e2e | 只有 selftest;e2e 仅导出反射 | 动到 `fetchDoc` 时补 1 条(2MB 抛 `FETCH_TOO_LARGE` 回灌) |
+| 缓存容量 LRU 淘汰的 e2e | selftest `sec-153` 有;e2e 只断言 `cacheBytes` 字段存在 | 动到 `serverSync.ts` 时补 1 条(填满 → 淘汰到 ≤70%) |
+| `multi-agent-demo.spec.ts` 名不副实 | 头注写「多 agent 切换」,唯一用例只测抽屉层叠 | 改名或补切换断言 |
+| 会话恢复三件套的单元层 | `autoResume` / `SESSION_RESTORE_FAILED` / `exportSession-importSession` 只有 e2e,没有 selftest | 低优;e2e 已覆盖 |
+
+**已随手更正、不需跟进**:默认值写错的注释与文档(`maxMemoryRounds` 30、`vfs.maxBytes` 8MB、`summaryMaxTokens` 2048,共 5 个文件)、`storage` 注释里过时的「默认关闭」(3.9 起缺省是内存会话)、usage-guide §11 的 automation 示例(没配 `checkpoint` 却说会自动重试)。
+
+## 2027-01-02(5.0 阶段 1 实施与验收期发现)
+
+> 输入 = 实施并独立验收 `v5-api-config-redesign` 任务 1.0(归一化先行)时实测得到。与 5.0 无关、或尚未处置的登记在这里。
+
+### 缺陷与门禁
+
+| 项 | 现状 | 处置 |
+|---|---|---|
+| **src 类型检查门禁一直失效** | 发布顺序里要求 `npx tsc -p tsconfig.json --noEmit` 过滤掉 `__tests__` 与 `examples/` 后为空;但 tsc 只要遇到语法错就不再输出语义诊断,而唯一的语法错恰好在被过滤的测试目录里 —— `sec-137.ts:43`「箭头函数直接返回对象、下一行紧跟裸 `{` 块」触发 TypeScript 7.0.2 的解析缺陷。门禁因此空转,掩盖了 `migrationMap.ts` 的 121 处类型错(`MigrationKind` 联合漏了 `\|` 分隔符,阶段 0 写入时就漏了,运行时不受影响)与 10 处未使用声明 | ✅ 已修(2027-01-02,分支 `v5`):门禁改为 `npm run typecheck`(`scripts/typecheck-src.mjs`:全仓有语法错即红 + src 正式代码零语义错,分类器带自测;去掉 `sec-137` 的绕开写法实测会判红并列出 7 条语法错);`sec-137` 行尾加分号绕开解析缺陷;补回分隔符;清理未使用声明 |
+| `contextOptions: false` 构造期抛 `TypeError` | 类型与文档都说「`false` 关闭」;实际 `buildCore` 里 `(options.contextOptions && …preserveLastToolResults) ?? 预设` 取到 `false`,`new Set(false)` 抛 `false is not iterable`,该形态不可用(4.x 既有,无人报过)。归一化原样保留,`sec-155` 锁定「同样抛」 | ✅ 已修并随 **4.36.0** 发布(2027-01-02):`false` 归一为 `capabilities.summarization:false`,与文档一致(显式 `summarization:true` 也压不过它;轮数裁剪不受影响);sec-155 +4、e2e agent-compression +8。5.0 删除该取值,改写 `features.summarization:false`,语义不变 —— breaking #1 的表述已更正 |
+| TypeScript 7.0.2 解析缺陷 | 最小复现:`const f = () => ({ a: 1 })` 换行后紧跟 `{ … }` 块 → `TS1003 Identifier expected`;行尾加分号、或下一行不是裸块,则正常。npm 上最新是 7.1.2,未验证是否已修 | 5.0 发布后再评估升级编译器(升级可能带出新诊断,不宜在大重构中途做) |
+| `serverSync.ts` 有 4 个从未被调用的局部函数,另有未用的导入与形参 | `isMetaKey` / `scanLocalKeysLocked` / `removeLocalKeyLocked` / `findOpBySeq` 各只出现一次(定义处);`sleep` 导入未用;两处 `signal` 形参、一处局部变量未用 | ✅ 已清理(2027-01-02,零行为变化);未发现「本该接线却漏接」的迹象,对应路径都有内联实现 |
+| 测试与示例目录的 252 条类型诊断 | 门禁修好之后才看得见:全在 `src/core/__tests__/modules/` 里(TS2554 实参个数、TS2339 属性不存在、TS2722 可能为 undefined、TS2591 缺 node 全局类型等),是测试代码对 SDK 类型用得松;按既有口径豁免,门禁只报个数 | 阶段 4 迁移测试时会大面积改这些文件,届时顺手修;在那之前不单独开工 |
+
+### 工具修复(已做)
+
+- `scripts/test-inventory.mjs`:头注原来写 `node scripts/test-inventory.mjs > tests/test-migration-map.md`,而 shell 的 `>` 在进程启动前就清空了目标文件,脚本读不到旧文件里的「迁移去向」列 —— 回填功能在文档写明的用法下是失效的(2027-01-02 实测丢过一次)。现在原地写入,`--check` 只校验,`--stdout` 输出到标准输出。另把 `sec-155` 标为 v5 工具产物:计入逐文件表,不计入「键 × 文件数」汇总(否则每个键都多出一个文件,「四组测试都没用到」的键就看不出来了)。
+
+### 对拍盲区(进阶段 2 之前补)
+
+`tests/parity/` 现在只对拍工具集、中间件序、system 全文、事件序列与 `inspect()` 投影。下面这些配置值没有反射面,阶段 1 的「零行为变化」对它们靠读代码保证(主会话与独立评审员各读一遍,逐项一致):数值型限额(`maxToolRounds` / `maxPlanRevisions` / `maxRetries` / `maxParallelTools` / `toolTimeoutMs` / `roundTokenBudget` / `streamStallMs` / `streamMaxDurationMs` / `maxMemoryRounds` / `maxSnapshots`)、摘要 / 标题 / 压缩决策模型的参数(`summaryLlm` / `summaryTemperature` / `summaryMaxTokens` / `summaryTimeoutMs` / `decisionTimeoutMs` / `decisionMaxTokens` / `titleLlm`)、`approval.timeoutMs` 的无响应自动拒、`vfs.maxBytes` / `poolBytes`。计划:用本地 HTTP 桩捕获辅助模型的请求体,再用确定性触发(工具循环、可重试错误、并行工具、永不返回的工具、流停滞)把这些值采进基线;旧基线仍可从改动前的提交构建出来,现在补成本最低。
+  - ✅ 已补(2027-01-02):`tests/parity/parity.mjs` 新增 15 个运行时场景,基线 45 → 60 个配置;新条目的基线值采自重构前的构建(`local/baseline-1af9ad1/dist`),原有 45 条逐字节不变。覆盖:摘要 / 标题 / 压缩决策 / 子 agent 模型的请求参数(温度、输出上限、模型名、工具、system 哈希)、摘要超时断开、`maxToolRounds`(收口综合与 70% 预算提示两档)、`maxRetries`、`maxParallelTools`(并行区间是否重叠)、`toolTimeoutMs`、`streamStallMs`、`roundTokenBudget`、`approval.timeoutMs`(无应答自动拒)、`checkpoint.maxCheckpoints`、`maxSnapshots`、`vfs.maxBytes` / `poolBytes` / `initialFiles`、`session.title`。主会话独立复核:旧 45 条逐条与 HEAD 版本比较相同;当前构建与重构前构建对同一份基线都是 541 处差异全在 `verify-true` 豁免项内;**变异验证** —— 同时改掉摘要温度默认值、并行度、工具超时、停滞阈值、工具轮数五个值,5 个场景全部报出差异,还原后归零。
+  - 仍未钉住:`streamMaxDurationMs`、`summaryLlm` 的 Anthropic 分支、`subagent.thinkingMode`、`maxIterations` 用户覆盖;冲突策略场景(`conflictPolicy: 'overwrite'` 对 `'ask'`)需要给桩加「响应后回调」并钉死宿主改 bind 的时序,未做。
+

@@ -18,7 +18,6 @@ import {
   encodeKey,
   estimateBytes,
   isQuotaError,
-  sleep,
   OpDeadline,
   parseSessionKey,
   parseSessionPrefix,
@@ -257,9 +256,6 @@ function canonicalizeEnvelope(rawEnv: StorageEnvelope): StorageEnvelope {
   const raw: unknown = rawEnv
   if (isStrictEnvelope(raw)) return raw
   return encodeEnvelope((rawEnv as { value?: unknown }).value, { version: 0, updatedAt: 0, writer: LEGACY_WRITER })
-}
-function isMetaKey(key: string): boolean {
-  return key.endsWith('::' + META_KIND)
 }
 
 function createServerSyncBackend(server: StorageBackend, cache: StorageBackendType | StorageBackend | undefined, dbName: string): StorageBackend {
@@ -1042,27 +1038,7 @@ function createServerSyncBackend(server: StorageBackend, cache: StorageBackendTy
     }
   }
 
-  async function scanLocalKeysLocked(prefix: string): Promise<string[]> {
-    const lb = await getLocal()
-    const keys: string[] = []
-    await lb.scan(prefix, (key) => {
-      if (!isReservedSyncKey(key)) keys.push(key)
-    })
-    return keys
-  }
-  async function removeLocalKeyLocked(key: string): Promise<void> {
-    const lb = await getLocal()
-    try { await lb.del(key) } catch { /* ignore */ }
-    removeKeyMeta(key)
-  }
-
-  // 计算需补齐 remote 缺失的本地键(LRU 保护等)在 setPrimaryOnly/clearPrefix 使用
-  // (force clear local prefix 的占位)
-
   // ----- push pending -----
-  function findOpBySeq(seq: number): PendingOp | undefined {
-    return ops.find((o) => o.seq === seq)
-  }
   function removeOpBySeq(seq: number): boolean {
     const idx = ops.findIndex((o) => o.seq === seq)
     if (idx >= 0) { ops.splice(idx, 1); return true }
@@ -1435,7 +1411,7 @@ function createServerSyncBackend(server: StorageBackend, cache: StorageBackendTy
         }
       })
     },
-    async clearPrefixPrimaryOnly(prefix, signal) {
+    async clearPrefixPrimaryOnly(prefix, _signal) {
       await getLocal()
       await withSyncLock(async () => {
         if (disposed) return
@@ -1672,7 +1648,7 @@ function createServerSyncBackend(server: StorageBackend, cache: StorageBackendTy
         return cb(key, value)
       }, signal)
     },
-    async clearPrefix(prefix, signal) {
+    async clearPrefix(prefix, _signal) {
       await getLocal()
       await withSyncLock(async () => {
         if (disposed) return
@@ -1712,7 +1688,7 @@ function createServerSyncBackend(server: StorageBackend, cache: StorageBackendTy
   Object.assign(composite, {
     [STRICT_GET]: async (key: string, signal?: AbortSignal): Promise<unknown> => {
       if (isReservedSyncKey(key)) return undefined
-      const lb = await getLocal()
+      await getLocal()
       const raw = await getStrictLocal()(key, signal)
       if (raw === undefined) return undefined
       const env = decodeEnvelope(raw)

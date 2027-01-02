@@ -1466,7 +1466,7 @@ export interface ChatSdkOptions {
   llm: LLMConfig | ChatModelLike;
   /** agent 实例 id(多 agent 共存隔离;不传则随机生成并告警,刷新后无法恢复) */
   id?: string;
-  /** 持久化:默认关闭;赋值后端字符串('indexed'/'session'/'local'/'memory')或配置对象开启;false 关闭 */
+  /** 持久化:缺省是内存会话(可切换多个会话,刷新后不保留);传后端字符串('indexed'/'session'/'local'/'memory')或配置对象开启落盘;false 连内存会话也关闭 */
   storage?: StorageBackendType | StorageConfig | false; // 3.9+ 默认 'memory'(纯内存多会话,不落盘);false 显式关闭;'indexed' 跨刷新
   /** 会话控制 */
   session?: SessionOptions;
@@ -1502,7 +1502,7 @@ export interface ChatSdkOptions {
   permissions?: PermissionRule[];
   /** 自定义中间件(注入到内置中间件之后;可拦截/观察模型调用、工具、prompt) */
   middleware?: any[];
-    vfs?: { initialFiles?: Record<string, string>; maxBytes?: number; poolBytes?: { largeResults?: number; drafts?: number; userFiles?: number } };
+    vfs?: { initialFiles?: Record<string, string>; maxBytes?: number; poolBytes?: { largeResults?: number; drafts?: number; userFiles?: number; resources?: number } };
   /** 每个数据对象最多保留快照数(默认 20) */
   maxSnapshots?: number;
   /** 乐观锁冲突裁决策略(默认 'ask'):ask=挂起 pendingConflict 等人工 resolveConflict;overwrite=agent 强制覆盖(宿主与 agent 争同一份数据且 agent 优先时用,冲突自动收口不挂起,无人值守场景防永挂);keep_external=自动保留外部修改(agent 收到提示重新 read)。自动裁决仍外发 conflict 事件(conflict.autoResolved 标记) */

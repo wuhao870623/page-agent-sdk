@@ -113,17 +113,17 @@ export interface BuildSystemPromptOptions {
  *  - locale:'en-US' 时默认 prompt 用英文版,追加规则段用 reliableWriteRulesEn(默认 prompt 与 UI 语言一致)
  * 纯函数(结构化入参,无闭包依赖),返回值不含「可操作数据」段(该段由 dataHint 中间件每轮动态拼)。
  */
-export function buildSystemPrompt(opts: BuildSystemPromptOptions): string {
-  const en = opts.locale === 'en-US'
-  const hasData = opts.dataOps !== false // 缺省 true:直调方/旧集成零回归
+export function buildSystemPrompt(input: BuildSystemPromptOptions): string {
+  const en = input.locale === 'en-US'
+  const hasData = input.dataOps !== false // 缺省 true:直调方/旧集成零回归
   // 写入规则只在主数据写工具真实存在时注入(修前 dataOps:false 也追加 → 教池里不存在的 read/write)
-  const appendRwr = opts.appendReliableWriteRules !== false && hasData
-  if (opts.systemPrompt) {
-    if (!appendRwr) return opts.systemPrompt
+  const appendRwr = input.appendReliableWriteRules !== false && hasData
+  if (input.systemPrompt) {
+    if (!appendRwr) return input.systemPrompt
     const rules = en ? systemPromptHelpers.reliableWriteRulesEn : systemPromptHelpers.reliableWriteRules
-    return opts.systemPrompt + '\n\n---\n\n' + rules
+    return input.systemPrompt + '\n\n---\n\n' + rules
   }
   if (hasData) return en ? DEFAULT_SYSTEM_PROMPT_EN : DEFAULT_SYSTEM_PROMPT
-  if (opts.domInspect) return (en ? DEFAULT_PAGE_PROMPT_EN : DEFAULT_PAGE_PROMPT)(opts.screenshot === true)
+  if (input.domInspect) return (en ? DEFAULT_PAGE_PROMPT_EN : DEFAULT_PAGE_PROMPT)(input.screenshot === true)
   return en ? DEFAULT_GENERIC_PROMPT_EN : DEFAULT_GENERIC_PROMPT
 }

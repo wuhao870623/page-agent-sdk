@@ -41,7 +41,8 @@ export function resetSessionVars(v: SessionVars): void {
 import type { AgentMessage, SdkEvent, TokenUsage } from '../types'
 import type { SessionMeta, SessionSnapshot, SessionStore } from '../backends/storage'
 import type { Mission, WorkingMemory, Focus } from '../harness/state'
-import type { ChatSdkOptions, AgentCore } from './createChatSdk'
+import type { AgentCore } from './createChatSdk'
+import type { NormalizedOptions } from './normalizeOptions'
 import { lightenMessages } from '../tools/imageInput'
 import { deriveTitle } from './llmResolver'
 import { makeId } from '../utils/id'
@@ -70,7 +71,8 @@ export interface SessionMwBundle {
 /** createSessionLifecycle 依赖面(显式契约:修前为 buildCore 闭包隐式捕获) */
 export interface SessionLifecycleCtx {
   agentId: string
-  options: ChatSdkOptions
+  /** 归一配置(任务 1.0:只读归一结果,不直读 raw options) */
+  normalized: NormalizedOptions
   emit: (e: SdkEvent) => void
   /** store 为 buildCore 内 let(resolveAndLoad 赋值)→ getter 传活引用 */
   getStore: () => SessionStore | null | undefined
@@ -92,7 +94,7 @@ export interface SessionLifecycleCtx {
 
 /** 会话持久化 + 生命周期族(返回函数集;createChatSdk core 字面量委托调用) */
 export function createSessionLifecycle(ctx: SessionLifecycleCtx) {
-  const { agentId, options, emit, core, sessionsRef, sessionVars, messages, mw } = ctx
+  const { agentId, normalized, emit, core, sessionsRef, sessionVars, messages, mw } = ctx
   const getStore = ctx.getStore
 
   /** 刷新历史会话列表到 sessionsRef(switchSession/deleteSession/onClear/init 后调;storage 未开启 no-op) */
@@ -103,12 +105,12 @@ export function createSessionLifecycle(ctx: SessionLifecycleCtx) {
     try {
       sessionsRef.value = (await store.listSessions(agentId)).sort((a, b) => b.lastAccessed - a.lastAccessed)
     } catch (e) {
-      if (options.debug) console.warn('[page-agent-sdk][persist] refreshSessions 失败(已吞):', e)
+      if (normalized.debug) console.warn('[page-agent-sdk][persist] refreshSessions 失败(已吞):', e)
     }
   }
 
   function notePersistFailure(stage: string, e: unknown): void {
-    if (options.debug) console.warn(`[page-agent-sdk][persist] ${stage} 失败(已吞):`, e)
+    if (normalized.debug) console.warn(`[page-agent-sdk][persist] ${stage} 失败(已吞):`, e)
     const logs = core.agent?.debugLogs
     if (logs) {
       logs.value.push({ timestamp: Date.now(), type: 'middleware', data: { stage: 'persist_save_failed', kind: stage, error: String(e).slice(0, 160) } })
@@ -178,7 +180,7 @@ export function createSessionLifecycle(ctx: SessionLifecycleCtx) {
       persistUpdateTitle(core.sessionId, title)
     }
     // LLM 标题(异步,首轮 user+assistant 完成后一次;主旨更准,覆盖规则 title;失败/无 LLM 用规则兜底)
-    const autoTitle = options.autoTitle !== false
+    const autoTitle = normalized.session.autoTitle
     if (autoTitle && ctx.titleLlmInvoke && !sessionVars.titleLLMDone && messages.some((m) => m.role === 'user') && messages.some((m) => m.role === 'assistant')) {
       sessionVars.titleLLMDone = true
       const titleLlmInvoke = ctx.titleLlmInvoke
@@ -199,7 +201,7 @@ export function createSessionLifecycle(ctx: SessionLifecycleCtx) {
         }
       })()
     }
-    if (options.debug) console.log('[page-agent-sdk][persist] save', core.sessionId, `${messages.length} msgs`)
+    if (normalized.debug) console.log('[page-agent-sdk][persist] save', core.sessionId, `${messages.length} msgs`)
   }
 
   /** 切换会话:flush 当前 → 载入/新建目标 → 清内存态并灌入快照(替换语义)→ 返回新会话 id */
@@ -219,16 +221,16 @@ export function createSessionLifecycle(ctx: SessionLifecycleCtx) {
     let snap: SessionSnapshot | undefined
     if (target) {
       snap = await store.load(agentId, target)
-      if (!snap) await store.createSession(agentId, options.session?.title, target)
+      if (!snap) await store.createSession(agentId, normalized.session.title, target)
     } else {
-      target = await store.createSession(agentId, options.session?.title)
+      target = await store.createSession(agentId, normalized.session.title)
     }
     core.sessionId = target
     // 清空当前内存态(替换语义,非叠加)
     messages.splice(0, messages.length)
     ctx.vfsStore.clear?.()
     mw.todosMw.reset([])
-    if (!options.memory) mw.memoryMw.reset('')
+    if (!normalized.memory.source) mw.memoryMw.reset('')
     // P1-5:切会话重置 mission/workingMemory,防旧会话 goal / 定位 path·hash 污染新会话(过期 hash 诱发乐观锁误冲突)
     mw.missionMw.reset()
     mw.workingMemoryMw.reset()
@@ -298,7 +300,7 @@ export function createSessionLifecycle(ctx: SessionLifecycleCtx) {
     if (size > SESSION_EXPORT_MAX_BYTES) {
       throw new Error(`page-agent-sdk: 导入会话超过 ${Math.floor(SESSION_EXPORT_MAX_BYTES / 1024 / 1024)}MB 上限(${(size / 1024 / 1024).toFixed(1)}MB)`)
     }
-    const sid = await store.createSession(agentId, options.session?.title)
+    const sid = await store.createSession(agentId, normalized.session.title)
     await store.save(agentId, sid, snap as Partial<SessionSnapshot>)
     void refreshSessions()
     return { sessionId: sid }
@@ -312,7 +314,7 @@ export function createSessionLifecycle(ctx: SessionLifecycleCtx) {
     messages.splice(0, messages.length) // 自包含清空(与 switchSession 对齐;UI useChat.clearMessages 再 splice 为 no-op)
     ctx.vfsStore.clear?.()
     mw.todosMw.reset([])
-    if (!options.memory) mw.memoryMw.reset('')
+    if (!normalized.memory.source) mw.memoryMw.reset('')
     mw.missionMw.reset()
     mw.workingMemoryMw.reset()
     mw.focusMw.reset()
@@ -323,8 +325,8 @@ export function createSessionLifecycle(ctx: SessionLifecycleCtx) {
     if (core.agent) { core.agent.debugLogs.value = []; core.agent.resetSessionCounters?.() }
     const store = getStore()
     if (store) {
-      store.createSession(core.agentId, options.session?.title, core.sessionId).catch((e: unknown) => {
-        if (options.debug) console.warn('[page-agent-sdk][persist] createSession 失败(已吞):', e)
+      store.createSession(core.agentId, normalized.session.title, core.sessionId).catch((e: unknown) => {
+        if (normalized.debug) console.warn('[page-agent-sdk][persist] createSession 失败(已吞):', e)
       })
     }
     emit({ type: 'session_restored', sessionId: core.sessionId, rounds: 0 })

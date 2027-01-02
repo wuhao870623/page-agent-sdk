@@ -27,8 +27,8 @@ export const domToolsStatic: StructuredToolInterface[] = domTools
  * 数据操作工具工厂(依赖 data 声明,故为工厂而非静态)。
  * 返回工具数组,可直接展开进 createChatSdk({ tools }) 或预声明子 agent 的 tools。
  */
-export function defineDataToolset(config: DataConfig, opts?: DataOpsOptions): StructuredToolInterface[] {
-  return createDataOps(config, opts)
+export function defineDataToolset(config: DataConfig, dataOpsOpts?: DataOpsOptions): StructuredToolInterface[] {
+  return createDataOps(config, dataOpsOpts)
 }
 
 /** capabilities 子集(仅工具相关开关,避免与 createChatSdk 循环依赖) */

@@ -1,0 +1,65 @@
+{
+  "callSites": {
+    "total": 2,
+    "auto": 2,
+    "partial": 0,
+    "manual": 0,
+    "unchanged": 0
+  },
+  "manualByReason": {
+    "unrecognized-receiver": 1
+  },
+  "apiRenames": {
+    "afterRound": {
+      "total": 1,
+      "auto": 1,
+      "manual": 0
+    },
+    "flushStorage": {
+      "total": 1,
+      "auto": 0,
+      "manual": 1
+    },
+    "hook": {
+      "total": 1,
+      "auto": 1,
+      "manual": 0
+    }
+  },
+  "sites": [
+    {
+      "line": 19,
+      "status": "auto",
+      "changes": [
+        "llm → model",
+        "systemPrompt → prompt.system",
+        "dialog → ui(整体并入)",
+        "capabilities.fetch:false → features.fetch:false",
+        "approval.tools → features.approval.rules(每个工具名对应 ask)",
+        "checkpoint → features.checkpoint"
+      ]
+    },
+    {
+      "line": 42,
+      "status": "auto",
+      "api": "hook"
+    },
+    {
+      "line": 43,
+      "status": "auto",
+      "api": "afterRound"
+    },
+    {
+      "line": 56,
+      "status": "auto"
+    },
+    {
+      "line": 57,
+      "status": "manual",
+      "api": "flushStorage",
+      "manual": [
+        "unrecognized-receiver"
+      ]
+    }
+  ]
+}

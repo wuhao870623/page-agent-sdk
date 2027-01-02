@@ -93,7 +93,7 @@ export interface ChatSdkOptions {
    * 不传则随机生成并告警(刷新后无法恢复)。
    */
   id?: string
-  /** 持久化:默认关闭;赋值后端字符串('indexed'/'session'/'local'/'memory')或配置对象开启;false 关闭 */
+  /** 持久化:缺省是内存会话(可切换多个会话,刷新后不保留);传后端字符串('indexed'/'session'/'local'/'memory')或配置对象开启落盘;false 连内存会话也关闭 */
   storage?: StorageBackendType | StorageConfig | false
   /** 会话控制 */
   session?: SessionOptions
@@ -150,8 +150,11 @@ export interface ChatSdkOptions {
   permissions?: PermissionRule[]
   /** 自定义中间件(在内置中间件之后注入;可拦截/观察模型调用、工具执行、prompt 增强等) */
   middleware?: Middleware[]
-  /** 虚拟工作区:初始文件 + 内存字节上限(默认 4MB,超限 LRU 淘汰最旧)+ 主栈工具暴露开关(main-surface-slim Phase 2) */
-  vfs?: { initialFiles?: Record<string, string>; maxBytes?: number; poolBytes?: { largeResults?: number; drafts?: number; userFiles?: number } }
+  /**
+   * 虚拟工作区:初始文件 + 内存容量。总量默认 8MB;四个池各自独立上限、互不挤占 —— largeResults(大结果外存)4MB、drafts(分块草稿)2MB、userFiles(用户文件)2MB、resources(受保护资源占位)4MB;
+   * 超限按池 LRU 淘汰最旧。
+   */
+  vfs?: { initialFiles?: Record<string, string>; maxBytes?: number; poolBytes?: { largeResults?: number; drafts?: number; userFiles?: number; resources?: number } }
   /** 每个 数据槽最多保留快照数(默认 20,FIFO 丢最旧) */
   maxSnapshots?: number
   /** 乐观锁冲突裁决策略(默认 'ask'):ask=挂起 pendingConflict 等人工 resolveConflict;overwrite=agent 强制覆盖(宿主与 agent 争同一份数据且 agent 优先时用,冲突自动收口不挂起,无人值守场景防永挂);keep_external=自动保留外部修改(agent 收到提示重新 read)。自动裁决仍外发 conflict 事件(conflict.autoResolved 标记) */
@@ -160,7 +163,7 @@ export interface ChatSdkOptions {
   conflictWatchFields?: string[]
   /** 数据操作审计回调:每次 set/edit/delete/restore 经此回调外发结构化事件(独立于 debug,无需 debug:true);集成方做合规审计/操作追溯 */
   onAudit?: (entry: { op: string; value?: unknown; detail?: string; timestamp: number }) => void
-  /** 内存中保留的对话轮数上限(默认 50);超限把最旧轮次压缩为摘要 system 消息(防 OOM);0 关闭 */
+  /** 内存中保留的对话轮数上限(默认 30);超限把最旧轮次压缩为摘要 system 消息(防 OOM);0 关闭 */
   maxMemoryRounds?: number
   debug?: boolean
   maxToolRounds?: number
@@ -308,7 +311,7 @@ export interface ChatSdkOptions {
   autoTitle?: boolean
   /** 摘要 LLM 温度(默认 0.3,稳定输出) */
   summaryTemperature?: number
-  /** 摘要 LLM 输出上限(默认 1024;摘要无需大输出,省成本) */
+  /** 摘要 LLM 输出上限(默认 2048;长对话下 1024 容易截断丢要点,2026-08-27 抬升) */
   summaryMaxTokens?: number
   /** 摘要 LLM 超时毫秒(默认 15000;超时回退零成本索引摘要,不阻塞用户) */
   summaryTimeoutMs?: number

@@ -40,7 +40,9 @@ export async function run(ctx: TestCtx): Promise<void> {
   console.log('[sec-137] approval 一次性授权(remember/grants)')
 
   // next 兼容形态:忽略首参(ctx),固定回执;自定义回执用闭包另造
-  const exec = async () => ({ content: '工具已执行', status: 'done' as const })
+  // 行尾分号不能省:TypeScript 7.0.2 把「箭头函数直接返回对象、下一行紧跟裸 { 块」误判成语法错(TS1003),
+  // 而仓库里任何语法错都会让 tsc 不再输出语义诊断 —— 类型检查门禁因此空转过(见 scripts/typecheck-src.mjs)
+  const exec = async () => ({ content: '工具已执行', status: 'done' as const });
 
   // ===== A. 默认关:载荷无 remember;对象形收口(无 grants 注入)防御性按 allowed 处理 =====
   {

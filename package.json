@@ -1,6 +1,6 @@
 {
   "name": "page-agent-sdk",
-  "version": "4.35.0",
+  "version": "4.36.0",
   "type": "module",
   "description": "AI agent SDK for web pages — embed a chat assistant that edits page data via schema-validated tools. A lighter, framework-agnostic alternative to CopilotKit/LangChain for in-page JSON-editing agents. Vue-bundled; works with DeepSeek, OpenAI, MCP.",
   "main": "./dist/page-agent-sdk.umd.cjs",
@@ -65,6 +65,11 @@
     "test:types-alignment": "tsc --noEmit -p tsconfig.types-alignment.json",
     "test:types-novue": "tsc --noEmit -p tests/no-vue/tsconfig.json",
     "test:size": "node tests/size-check.mjs",
+    "typecheck": "node scripts/typecheck-src.mjs",
+    "test:parity": "node tests/parity/parity.mjs --compare",
+    "test:codemod": "node tests/codemod/run.mjs",
+    "migrate:v5": "node --import tsx scripts/migrate-v5.mjs",
+    "doc:migration": "node --import tsx scripts/gen-migration-doc.mjs",
     "test:browser": "playwright test",
     "test:browser:ui": "playwright test --ui",
     "test:draft-real": "tsx tests/runtime/draft-real-llm.ts",
@@ -128,6 +133,7 @@
     "registry": "https://registry.npmjs.org/"
   },
   "devDependencies": {
+    "@babel/parser": "7.29.7",
     "@langchain/anthropic": "^1.5.4",
     "@langchain/core": "^1.2.5",
     "@langchain/openai": "^1.5.5",

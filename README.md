@@ -6,7 +6,7 @@
 
 [![npm](https://img.shields.io/npm/v/page-agent-sdk.svg)](https://www.npmjs.com/package/page-agent-sdk)
 [![license](https://img.shields.io/badge/license-ISC-blue.svg)](https://github.com/wuhao870623/page-agent-sdk/blob/master/LICENSE)
-[![tests](https://img.shields.io/badge/self%20tests-4883%20asserts-brightgreen.svg)](#self-tests)
+[![tests](https://img.shields.io/badge/self%20tests-5285%20asserts-brightgreen.svg)](#self-tests)
 
 ---
 
@@ -237,7 +237,7 @@ Its `references/` folder holds per-topic references (quickstart / API / options 
 |---|---|---|---|
 | ESM (bundled, peer external) | `dist/page-agent-sdk.js` | `import` via npm or esm.sh — recommended for module hosts | ~1.5 MB |
 | UMD | `dist/page-agent-sdk.umd.cjs` | `require()` in Node/legacy bundlers | ~1.2 MB |
-| IIFE (all-inlined, single file) | `dist/page-agent-sdk.iife.js` | `<script src>` CDN direct include, zero config | ~2.3 MB |
+| IIFE (all-inlined, single file) | `dist/page-agent-sdk.iife.js` | `<script src>` CDN direct include, zero config | ~2.4 MB |
 | **headless ESM** (no UI layer) | `dist/page-agent-sdk.headless.js` | `page-agent-sdk/headless` — pure core for `ui:false` custom UI | **~990 KB** |
 | **legacy ESM** (es2017, all-inlined) | `dist/page-agent-sdk.legacy.js` | `page-agent-sdk/legacy` — **webpack ≤4 / vue-cli 2-3 hosts**: `await import('page-agent-sdk/legacy')` lazy chunk, zero transpile/peers | **~3.4 MB** |
 
@@ -258,8 +258,8 @@ Subpath entry points:
 ## Self-tests
 
 ```bash
-npm test             # unit/integration self-tests (4883 assertions, no LLM needed)
-npm run test:e2e     # integration e2e (node, built dist; 1557 assertions)
+npm test             # unit/integration self-tests (5285 assertions, no LLM needed)
+npm run test:e2e     # integration e2e (node, built dist; 1567 assertions)
 npm run test:browser # browser e2e (Playwright + mock LLM; 208 tests)
 ```
 

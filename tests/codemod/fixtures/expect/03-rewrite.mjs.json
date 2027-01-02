@@ -1,0 +1,167 @@
+{
+  "callSites": {
+    "total": 40,
+    "auto": 26,
+    "partial": 14,
+    "manual": 0,
+    "unchanged": 0
+  },
+  "manualByReason": {
+    "approval-intercepts-nothing": 2,
+    "budget-without-automation": 3,
+    "context-inspector-removed": 2,
+    "context-options-false": 1,
+    "decision-timeout-without-agent-compression": 1,
+    "model-caps-no-llm-object": 1,
+    "removed-key": 3,
+    "ui-non-literal-merge": 1,
+    "verify-disabled-drops-keys": 1,
+    "verify-empty": 1,
+    "verify-enabled-true-alone": 1
+  },
+  "apiRenames": {},
+  "sites": [
+    {
+      "line": 5,
+      "status": "auto",
+      "changes": [
+        "llm → model",
+        "ui:true/'default' → 去掉(5.0 用 {} 或省略)",
+        "streaming → ui.streaming",
+        "dialog → ui(整体并入)"
+      ]
+    },
+    {
+      "line": 13,
+      "status": "auto",
+      "changes": [
+        "llm → model",
+        "storage.enabled:false → storage:false(丢弃 backend)"
+      ]
+    },
+    {
+      "line": 14,
+      "status": "auto",
+      "changes": [
+        "llm → model",
+        "storage.enabled:true → 去掉"
+      ]
+    },
+    {
+      "line": 19,
+      "status": "auto",
+      "changes": [
+        "llm → model",
+        "subagent.enabled → advanced.subagent.spawn",
+        "subagent.llm → advanced.subagent.model"
+      ]
+    },
+    {
+      "line": 23,
+      "status": "auto"
+    },
+    {
+      "line": 24,
+      "status": "partial"
+    },
+    {
+      "line": 25,
+      "status": "partial"
+    },
+    {
+      "line": 26,
+      "status": "partial"
+    },
+    {
+      "line": 32,
+      "status": "auto"
+    },
+    {
+      "line": 33,
+      "status": "auto"
+    },
+    {
+      "line": 34,
+      "status": "auto"
+    },
+    {
+      "line": 35,
+      "status": "partial"
+    },
+    {
+      "line": 36,
+      "status": "auto"
+    },
+    {
+      "line": 39,
+      "status": "auto"
+    },
+    {
+      "line": 40,
+      "status": "auto"
+    },
+    {
+      "line": 41,
+      "status": "partial"
+    },
+    {
+      "line": 42,
+      "status": "auto"
+    },
+    {
+      "line": 45,
+      "status": "partial"
+    },
+    {
+      "line": 46,
+      "status": "partial"
+    },
+    {
+      "line": 49,
+      "status": "auto",
+      "changes": [
+        "llm → model",
+        "capabilities.automation:true → features.automation(含预算键)",
+        "tokenBudget → features.automation.tokenBudget",
+        "timeBudgetMs → features.automation.timeBudgetMs",
+        "maxAutoRetries → features.automation.maxAutoRetries"
+      ]
+    },
+    {
+      "line": 50,
+      "status": "partial"
+    },
+    {
+      "line": 51,
+      "status": "partial"
+    },
+    {
+      "line": 52,
+      "status": "auto"
+    },
+    {
+      "line": 53,
+      "status": "partial"
+    },
+    {
+      "line": 56,
+      "status": "auto"
+    },
+    {
+      "line": 57,
+      "status": "partial"
+    },
+    {
+      "line": 60,
+      "status": "auto"
+    },
+    {
+      "line": 61,
+      "status": "partial"
+    },
+    {
+      "line": 64,
+      "status": "partial"
+    }
+  ]
+}

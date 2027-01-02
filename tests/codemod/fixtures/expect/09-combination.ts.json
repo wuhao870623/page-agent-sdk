@@ -1,0 +1,63 @@
+{
+  "callSites": {
+    "total": 5,
+    "auto": 2,
+    "partial": 2,
+    "manual": 0,
+    "unchanged": 1
+  },
+  "manualByReason": {
+    "cap-false-overrides-object": 5,
+    "verify-disabled-drops-keys": 1
+  },
+  "apiRenames": {},
+  "sites": [
+    {
+      "line": 4,
+      "status": "partial",
+      "changes": [
+        "llm → model",
+        "capabilities.skills:false → skills:false",
+        "capabilities.memory:false → memory:false",
+        "capabilities.subagent:false → subagents:false",
+        "capabilities.vfs:false → features.vfs:false",
+        "capabilities.verify:false → features.verify:false",
+        "vfs → features.vfs",
+        "subagent → advanced.subagent",
+        "skills 声明 → skills:false(capabilities.skills:false 恒赢)",
+        "memory 声明 → memory:false(capabilities.memory:false 恒赢)",
+        "subagents 声明 → subagents:false(capabilities.subagent:false 恒赢)"
+      ]
+    },
+    {
+      "line": 16,
+      "status": "partial",
+      "changes": [
+        "llm → model",
+        "verify.enabled:false → features.verify:false"
+      ]
+    },
+    {
+      "line": 19,
+      "status": "auto",
+      "changes": [
+        "llm → model",
+        "verify → features.verify(去掉 enabled)"
+      ]
+    },
+    {
+      "line": 22,
+      "status": "auto",
+      "changes": [
+        "llm → model",
+        "capabilities.domInspect:true → features.dom.inspect:true",
+        "capabilities.domEdit:true → features.dom.edit:true",
+        "screenshot → features.dom.screenshot"
+      ]
+    },
+    {
+      "line": 25,
+      "status": "unchanged"
+    }
+  ]
+}

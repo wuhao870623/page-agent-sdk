@@ -4,6 +4,46 @@
 
 ## [Unreleased]
 
+### 5.0.0(实施中,未发布)—— 配置与接口简化
+
+> 规划见 `openspec/changes/v5-api-config-redesign/`,迁移指南见 `doc/migration-v5.md`。本段随实施进度更新,发布时并入版本段。**下列内容尚未发布。** 其中阶段 1 的内部重构与阶段 0 的开发工具已经随 4.36.0 进入代码库,但对使用者不可见。
+
+阶段 0 —— 准备(开发工具,不进 npm 包):
+
+- 新增 v4 → v5 迁移映射的单一来源 `src/core/sdk/migrationMap.ts`(66 个顶层键与 69 个嵌套键的落点、22 条修正性 breaking、接口改名表),运行时提示表、codemod、迁移文档与覆盖测试共用;`doc/migration-v5.md` 的三节映射由 `scripts/gen-migration-doc.mjs` 生成(`npm run doc:migration`),并写明发布与回滚方案。
+- 新增对拍基线 `tests/parity/`:采集代表性配置(61 个)的工具集、中间件顺序、系统提示词、事件序列等派生物;迁移后用 `npm run test:parity` 逐项比较。2027-01-02 先补了 15 个运行时场景(数值限额与辅助模型参数),发布 4.36.0 时从发布构建重采为 `golden-4.36.0.json`(此前对 4.35 旧基线比较,952 处差异全部落在两个已修复缺陷的豁免项内,其余配置逐项一致),豁免清单清空。
+- 新增功能矩阵 `tests/feature-matrix.md`(逐格指向现有用例)与模块级通过数基线 `tests/baselines/`;`node scripts/check-test-counts.mjs --floors` 逐模块比较下限,不再只看断言总数。
+- 修复测试清单脚本(`scripts/test-inventory.mjs`):按原来头注的写法用 `>` 重定向重新生成,会先清空目标文件,手工回填的「迁移去向」列就丢了。现在原地写入,并加 `--check` 只校验。
+
+阶段 1 —— 归一化先行(内部重构,已随 4.36.0 发布,零行为变化):
+
+- 配置读取收拢到内部纯函数 `normalizeOptions`(`src/core/sdk/normalizeOptions.ts`,不进根导出):4.x 的配置一进入口就归一成按 5.0 词汇分组的结果,下游(装配、模型解析、会话、存储、提示拼装)只读归一结果,不再各自读配置键。静态门禁(`sec-155`)守住「下游不直读配置键」。现有配置写法与行为逐项不变;后续切换到 v5 配置形状时只需改这一个函数。
+
+## [4.36.0] - 2027-01-02
+
+> 定级 **minor**:公共面只有一处类型加法(`vfs.poolBytes` 补上第四池 `resources?`);其余是缺陷修复、文档更正与零行为变化的内部重构。对拍基线(61 个代表性配置)与重构前的构建逐项一致。
+
+### Fixed
+
+- **只开 `capabilities.verify: true` 而不传 `verify` 对象时构造崩溃**:抛 `TypeError: Cannot read properties of undefined (reading 'check')`。随包 skill 的选项表正是这样写的;e2e 一直和 `verify: {}` 搭配使用,所以此前没有暴露。现在按文档描述启用默认的写后读回检查(`maxAttempts` 默认 2、不带 adversarial)。
+- **`contextOptions: false` 让构造直接失败**:文档写的是「`false` 关闭 summarization 中间件」(`doc/context-management` 与集成 skill 的选项表),实际上这个取值会在构造期抛 `TypeError: boolean false is not iterable`,从未真正可用。现在按文档生效:等同 `capabilities.summarization: false`(不装载压缩中间件;依赖它的 `agentCompression` 随之关闭),显式写 `summarization: true` 也压不过它;按轮数裁剪的内存防线(`maxMemoryRounds`)不受影响。5.0 会删掉这个取值,改写为 `features.summarization: false`,语义相同。
+
+### Added
+
+- `vfs.poolBytes` 的公开类型补上第四池 `resources?: number`(运行时早已支持,只是类型声明里漏了)。
+
+### Changed
+
+- 内部重构(零行为变化):配置读取收拢到内部纯函数 `normalizeOptions`,下游只读归一结果。对使用者不可见;包体略有变化,各产物的体积数字见 README。
+- 文档与注释更正:`maxMemoryRounds` 默认 30、`vfs.maxBytes` 8MB、`summaryMaxTokens` 2048;`storage` 的注释改为「缺省是内存会话」;usage-guide §11 的 automation 示例补上 `checkpoint: true`,并去掉在 4.x 顶层不生效的 `maxAutoRetries`。
+- 开发基础设施:新增 `npm run typecheck`(`scripts/typecheck-src.mjs`),取代失效的 `tsc … | grep -v __tests__` 管道 —— 仓库里只要有一处语法错,旧写法就恒为空。顺带修掉它掩盖的问题(`migrationMap.ts` 的 `MigrationKind` 联合类型漏了 `|` 分隔符,运行时不受影响),并清理 `serverSync.ts` 里 4 个从未被调用的局部函数(零行为变化)。
+
+### Test Counts
+
+- selftest 4912 → **5285**(新 `sec-154` 29 条、`sec-155` 373 条;模块 148 → 150)
+- e2e 1557 → **1567**(`inspect` +2、`agent-compression` +8)
+- browser 208 + 1 skipped(不变)
+
 ## [4.35.0] - 2026-12-29
 
 > 定级 **minor**(OpenSpec change `server-backup-sync`):全部为公共面加法 —— 新固定入口 `createServerSyncStorage`、`createHttpStorageBackend`、`StorageEnvelope`/`VersionedResult`/`ServerSyncStorageOptions`/`HttpStorageBackendOptions`、`StorageBackend.putIfNewer?`、`StorageStatus` 新可选字段(`remoteAvailable?/lastPullAt?/syncConflicts?/cacheBytes?/cacheLimit?`)。无策略/超时/重试公共配置项;旧 `createSyncedBackend`(local-first)签名/行为/数据格式零变化。

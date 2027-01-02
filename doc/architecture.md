@@ -429,6 +429,35 @@ flowchart TD
 - 行数变化:createChatSdk 1751→1613、dataOps 969→670、useContextManager 321→235;selftest 537→630、e2e 210 全过
 - **skillStore 桥接延后**:`userSkills` 被 12+ 处引用 + skillsMw / core.infoTick 闭包时序交错,完整抽离风险 > 收益,留独立 change
 
+### 配置归一化(5.0 阶段 1「归一化先行」,2027-01-02)
+
+> OpenSpec `v5-api-config-redesign` 任务 1.0。5.0 要把 66 个顶层配置键收成 18 个;为了不让配置形状的变化散落到每个装配点,先做一步**零行为变化**的重构:所有配置读取收拢到一个纯函数,下游只读它的结果。切 v5 配置时只改这一个函数。
+
+```mermaid
+flowchart LR
+  RAW["ChatSdkOptions<br/>(4.x,66 顶层键)"] --> N["normalizeOptions(raw, { agentId })<br/>纯函数 · 不打印 · 不抛"]
+  N --> G["NormalizedOptions"]
+  G --> C1["createChatSdk / buildCore"]
+  G --> C2["llmResolver<br/>(摘要 / 标题 / 压缩决策 invoke)"]
+  G --> C3["sessionLifecycle"]
+  G --> C4["optionsResolver<br/>(建 SessionStore)"]
+```
+
+| 归一分组 | 内容 | 对应 5.0 |
+|---|---|---|
+| `model` | 输入(实例或配置)、`isInstance`、模型名、顶层声明的能力覆盖、`caps`(声明 > 实例自有属性 > 查表 > 缺省)、图片 content 格式、低能力提示文案 | `model` + `defineModel` |
+| `prompt` / `data` / `session` / `storage` / `skillStorage` | 系统提示与追加规则开关;`DataConfig`(四键 + 描述缺省)与策略键(schemaHint / maxSnapshots / conflict);会话(含 shareContext / autoTitle / 标题模型解析链);存储**决策**(`memory` / `off` / `backend` / `config`,执行留在 optionsResolver);skill 独立存储 | 同名分组 |
+| `capabilities` / `features` / `context` / `limits` / `approval` / `subagent` / `ui` | 能力注册表原样;功能开关(verify 意图推断、checkpoint、hostWatch、humanConfirm 合成 …);预设 ⊕ 细参的解析结果、摘要与决策模型参数;限额(含流超时);审批安装矩阵与中间件参数;子 agent 缺省;UI | `features` / `advanced` / 同名分组 |
+| 直通面 + `assembly` | 只填缺省、不改内容的引用(tools / skills / permissions / middleware / actions / mcp / images …);跨模块共用的装配布尔(`use*`、`dataOpsActive`、`screenshotCapable`、动作语义标记集 …) | — |
+
+**要点:**
+- **决策与执行分离**:归一函数只决定「读哪个值」。建 SessionStore、构造模型实例、Anthropic 实例整形、随机 id 生成与告警、装配期 warn 都留在原位,由归一结果里的值或布尔驱动
+- **两处刻意不归一**:`useVfs`(含自动 HTML 子 agent 的运行时推断)与 `useAgentCompression`(依赖摘要模型是否可用)留在 buildCore 现算 —— 它们依赖运行时对象,不是配置能推导出来的
+- **公共面不变**:`resolveLlm` / `resolveDialogConfig` / `buildCompressDecisionInvoke` 保留原签名,内部把整对象转交归一函数;`isChatModel` 迁入归一模块后由 llmResolver 再导出
+- **静态门禁**(`sec-155`):下游八片里 `options.` / `opts.` 直读归零(白名单仅入口的 `options.id` 两处),形参为 `ChatSdkOptions` 的函数只许登记过的透传入口;两段都带自检(反例必须被抓到)。另有 369 条断言按 66 个键逐个锁定落点与 4.x 默认值
+- **验收**:主会话逐段读 diff,另派一名独立评审员从零审,找到 1 处差异(`id: ''` 时 skillStorage 缺省命名空间)并修复;对拍 541 处差异全在豁免清单,e2e 1559 / browser 208 全过
+- **已知漂移**:运行时闭包读的是装配期快照,不再是原始配置对象 —— 构造后直接改原始对象不再生效(重配置走 `setData` / `setLlm` / `setTools` / `setMemory` / `setSubagents`);这不是文档化的用法
+
 ---
 
 ## ⑬ 体验平面改进(2.16.0):complex 预设 + vfs JSON 感知 + 三池分池 + offload 元数据

@@ -269,6 +269,22 @@ export async function run() {
     assert(v?.adversarial === true, 'verify.adversarial 反映配置(true)')
     sdkOn.unmount()
 
+    // 回归:只开 capabilities.verify:true、不传 verify 对象(随包 skill 选项表的写法)→ 构造成功且自检按默认配置开启
+    // (修前装配 verify 中间件时对 undefined 取 check,构造期抛 TypeError)
+    let sdkCapOnly = null, constructError = null
+    try {
+      sdkCapOnly = createChatSdk({ ui: false, id: 'e2e-verify-cap-only', storage: 'memory', llm: FAKE_LLM, capabilities: { ...MIN_CAPS, verify: true } })
+    } catch (e) {
+      constructError = (e && e.message) || String(e)
+    }
+    assert(constructError === null, `✓ capabilities.verify:true 单独使用 → 构造不抛错(实际抛:${constructError})`)
+    if (sdkCapOnly) {
+      await sdkCapOnly.mount()
+      const vc = sdkCapOnly.inspect().verify
+      assert(vc?.enabled === true && vc?.maxAttempts === 2 && !vc?.adversarial, '✓ capabilities.verify:true 单独使用 → 自检开启并使用默认配置(maxAttempts=2、无 adversarial)')
+      sdkCapOnly.unmount()
+    }
+
     // 配置意图推断(verify 两处配置统一):传 verify.check/maxAttempts/adversarial 任一 → 自动开,无需 capabilities.verify:true
     const sdkInfer = createChatSdk({ ui: false, id: 'e2e-verify-infer', storage: 'memory', llm: FAKE_LLM, capabilities: MIN_CAPS, verify: { maxAttempts: 3 } })
     await sdkInfer.mount()

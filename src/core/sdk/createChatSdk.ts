@@ -56,15 +56,14 @@ import { createDelegateNudgeMiddleware } from '../harness/delegateNudge'
 import { createBaselineGuardMiddleware } from './baselineGuard'
 import { buildDiagnosticsReport, stringifyDiagnosticsReport, type DiagnosticsDataSummary } from './diagnostics'
 import { createHtmlSubagent } from './htmlSubagent'
-import { isChatModel, resolveLlm, flagInstanceInnerRetries, ensureAnthropicShaping } from './llmResolver'
+import { isChatModel, resolveLlmNormalized, flagInstanceInnerRetries, ensureAnthropicShaping } from './llmResolver'
 import { constructLlmFromConfig, constructOpenLlmSync } from '../llm/constructLlm'
 import { createConflictManager } from './conflictManager'
-import { resolveStorage, resolveDialogConfig } from './optionsResolver'
-import { resolveCapabilities } from '../capabilities'
+import { resolveStorageDecision } from './optionsResolver'
+import { normalizeOptions, resolveModelCapsFor, type NormalizedOptions } from './normalizeOptions'
 import { createSdkEvents } from './events'
 import { createOutcomeNoticeMiddleware } from './outcomeNotice'
 import { wireContentTelemetry, type InjectionHint } from '../tools/untrustedContent'
-import { resolveContextOptions, PRESET_PRESERVE } from './contextPreset'
 import { composeMiddlewareStack } from './middlewareStack'
 import { createSessionVars, createSessionLifecycle } from './sessionLifecycle'
 import { createToolRebuilder } from './toolAssembly'
@@ -92,11 +91,10 @@ import { createResourcesPinMiddleware } from '../harness/resourcesPin'
 import { type SessionStore, type SessionSnapshot, type SessionMeta, drainSessionStoreSync, cancelSessionStoreSyncDebounce, subscribeSessionStoreDebug } from '../backends/storage'
 import { createSkillStore, type SkillStore, type PersistedSkill } from '../backends/skillStore'
 import { makeId } from '../utils/id'
-import { resolveModelCaps, MIN_CONTEXT_WINDOW, tableMaxOutputTokens, lowCapsHint } from '../utils/modelCaps'
+import { MIN_CONTEXT_WINDOW } from '../utils/modelCaps'
 import { trimMemoryMessagesImpl, composeTrimSummary } from '../utils/rounds'
 import { indexSummarize, resolvePromptSoftCap } from '../composables/contextIndex'
 import { extractVfsRefs, gcVfsLargeResults } from '../utils/vfsGc'
-import { DEFAULT_STREAM_STALL_MS, DEFAULT_STREAM_MAX_DURATION_MS } from '../utils/stallTimeout'
 import { createSerialRunner } from '../utils/serialRunner'
 import { normalizeUsage } from '../utils/contentParts'
 import type { AgentMessage, StreamHandler, AgentInfo, SdkEvent, SdkEventHandler, TokenUsage, BatchResult, BatchProgress, MessageQuote, AgentImage } from '../types'
@@ -107,9 +105,6 @@ import { rawRead } from '../utils/rawRead'
 
 import type { LLMConfig, ChatSdkOptions, I18nOptions, DialogConfig, ChatSdk, SendOptions, PendingConflict } from './options'
 export type { LLMConfig, SessionOptions, SystemAugmentContext, ChatSdkOptions, I18nOptions, HostWatchConfig, ProposalsConfig, QuickActionItem, DialogConfig, ChatSdk, SendOptions, PendingConflict } from './options'
-
-/** 内存中保留的对话轮数上限(超限压缩为摘要,防 OOM);0 表示关闭 */
-const DEFAULT_MAX_MEMORY_ROUNDS = 30
 
 
 // ===== AgentCore:可被多实例共享的核心上下文 =====
@@ -173,9 +168,9 @@ export interface AgentCore {
   emit: SdkEventHandler
   applySnapshot(snap: SessionSnapshot): void
   afterRound(): void
-  flushStorage(opts?: { sync?: boolean; timeoutMs?: number; syncTimeoutMs?: number }): Promise<void>
+  flushStorage(flushOpts?: { sync?: boolean; timeoutMs?: number; syncTimeoutMs?: number }): Promise<void>
   clearCodeReuse(): void
-  send(message: string, options?: SendOptions): Promise<string>
+  send(message: string, sendOpts?: SendOptions): Promise<string>
   switchSession(sessionId?: string): Promise<string>
   exportSession(sessionId?: string): Promise<Record<string, unknown>>
   importSession(data: unknown): Promise<{ sessionId: string }>
@@ -227,7 +222,7 @@ export interface AgentCore {
   /** 撤销全部一次性授权(4.26):清空会话级授权集,后续调用恢复逐次确认;授权随 switchSession/resetSession 自动失效 */
   revokeApprovalGrants(): void
   /** S2 宿主变更通知:SPA 换文/路由切换/tab 切换后调用 —— 流内页面读结果置过期占位 + 下一 invoke 注入一次性重读提示段 */
-  notifyHostChange(opts?: { reason?: string }): void
+  notifyHostChange(notifyOpts?: { reason?: string }): void
   /** content-proposals:宿主裁决回传(用户点「应用/放弃」后调)→ 出队 + proposal_resolved 事件 + 下轮结局注入;false = id 未知/已裁决 */
   resolveProposal(id: string, outcome: 'applied' | 'discarded', detail?: string): boolean
   /** deferredWrite 动作裁决回传(action-resolve-outcome):结局入队 → 下轮一次性段 + action_resolved 事件;名字键/幂等/严格罩 deferredWrite 名集 */
@@ -410,13 +405,13 @@ function validateFocusInput(
   return { ok: true }
 }
 
-/** 构建一个独立的核心上下文(含持久化恢复 + agent 构造 + 操作函数) */
-function buildCore(options: ChatSdkOptions, agentId: string, hostWatchState?: { enabled: boolean; url: boolean; pushState: boolean; title: boolean; autoNotified: number }): AgentCore {
+/** 构建一个独立的核心上下文(含持久化恢复 + agent 构造 + 操作函数)。任务 1.0:只读归一结果 `n`,不直读 raw options(装配期 warn 由归一布尔驱动,副作用步骤留在原位) */
+function buildCore(n: NormalizedOptions, agentId: string, hostWatchState?: { enabled: boolean; url: boolean; pushState: boolean; title: boolean; autoNotified: number }): AgentCore {
   // ===== 累计 token 用量(每轮 LLM 调用经 sdk-events 中间件 afterModel 提取累加;供 sdk.usage 暴露 + onEvent('usage') 单轮外发) =====
   const usage: TokenUsage = { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 }
   // ===== 乐观锁冲突人工介入(dataOps 写入时检测到主数据已被外部改过 → 挂起等用户决定保留外部/强制覆盖/回退) =====
   // ===== 乐观锁冲突人工介入管理器(emit getter 延迟求值:emit 在下方 listeners 后定义,set 运行时才调) =====
-  const conflictMgr = createConflictManager(() => emit, () => options.conflictPolicy ?? 'ask', () => core.agent?.debugLogs?.value)
+  const conflictMgr = createConflictManager(() => emit, () => n.data.conflict.policy, () => core.agent?.debugLogs?.value)
   // Agent 信息刷新 tick:setSkills/setData 等运行时变更后 ++,经 ChatDialog 传给 DebugDrawer 触发 agentInfo 重新拉取(实时反映动态 skill/data)
   const infoTick = ref(0)
 
@@ -426,9 +421,9 @@ function buildCore(options: ChatSdkOptions, agentId: string, hostWatchState?: { 
    * 先缓冲,agent 建好后补写(声明前移到 store 订阅之前,storage-backend-hardening)。
    */
   const initLogs: Array<{ timestamp: number; type: 'middleware'; data: Record<string, unknown> }> = []
-  const store = resolveStorage(options.storage)
+  const store = resolveStorageDecision(n.storage)
   if (store) {
-    if (options.debug) store.onEvent((e) => console.log('[page-agent-sdk][storage]', e))
+    if (n.debug) store.onEvent((e) => console.log('[page-agent-sdk][storage]', e))
     // 存储事件统一接入:quota/degraded/evicted/write_failed 写 debugLogs(stage storage_*) + 外发 SdkEvent storage(不含高频 flush)
     store.onEvent((e) => {
       if (e.type === 'flush') return
@@ -452,9 +447,9 @@ function buildCore(options: ChatSdkOptions, agentId: string, hostWatchState?: { 
 
   // ===== 模型能力 + 摘要 LLM invoke(统一由 resolveLlm 解析;声明优先 > model 名查表 > 缺省)=====
   // let modelCaps:setLlm 后经 onLlmChange 重解析(影响 offload 阈值/压缩触发/maxTokens 缺省)
-  const { modelCaps: initialModelCaps, summaryLlmInvoke, titleLlmInvoke, compressDecisionInvoke } = resolveLlm(options)
+  const { modelCaps: initialModelCaps, summaryLlmInvoke, titleLlmInvoke, compressDecisionInvoke } = resolveLlmNormalized(n)
   let modelCaps = initialModelCaps
-  if (options.debug) console.log('[page-agent-sdk][modelCaps]', modelCaps)
+  if (n.debug) console.log('[page-agent-sdk][modelCaps]', modelCaps)
   // harden-context-resilience:最小窗口校验(<200K throw,排除小窗口模型;设计假设 ≥200K)
   if (modelCaps.contextWindow < MIN_CONTEXT_WINDOW) {
     throw new Error(
@@ -464,41 +459,32 @@ function buildCore(options: ChatSdkOptions, agentId: string, hostWatchState?: { 
   // low-caps-hint(2026-08-28):上下文已有 200K 硬闸,此处主要提示**输出维度**低于基线(<32K)——
   // 典型形态:网关模型名不匹配能力表 + 未显式配 maxTokens → 请求不带 max_tokens 落 provider/网关缺省(常 4K),
   // 静默低输出是复杂任务最隐蔽的瓶颈。装配期 warn 一次,集成方必见(实测 flash 整页生成撞 4K 截断即此形态)
-  {
-    const llmOpt = options.llm as unknown
-    const modelName = isChatModel(llmOpt) ? ((llmOpt as any).model ?? (llmOpt as any).modelName ?? '') : ((llmOpt as LLMConfig).model ?? '')
-    const reqMax = isChatModel(llmOpt)
-      ? ((llmOpt as any).maxTokens ?? modelCaps.maxOutputTokens)
-      : ((llmOpt as LLMConfig).maxTokens ?? tableMaxOutputTokens((llmOpt as LLMConfig).model) ?? modelCaps.maxOutputTokens)
-    const hint = lowCapsHint(modelName || undefined, modelCaps, reqMax)
-    if (hint) console.warn(hint)
-  }
-  // recall-and-trim-llm 方向2:trim 异步 LLM 增强的配置门 + preserveSet(复用于 summarization 装配,消除重复 resolveContextOptions 调用)
-  const resolvedCtxOpts = resolveContextOptions(options, modelCaps.contextWindow)
-  const enableTrimLlm = resolvedCtxOpts.enableLLMSummary !== false
-  const trimPreserveArr: string[] =
-    (options.contextOptions && (options.contextOptions as any).preserveLastToolResults) ??
-    PRESET_PRESERVE[options.contextPreset ?? 'auto']
+  // low-caps-hint:提示文案已在归一函数算好(模型名 / 请求输出上限 / 基线比较),这里只做装配期 warn 一次
+  if (n.model.lowCapsHint) console.warn(n.model.lowCapsHint)
+  // recall-and-trim-llm 方向2:trim 异步 LLM 增强的配置门 + preserveSet(预设 ⊕ contextOptions 已在归一函数合并,复用于 summarization 装配)
+  const resolvedCtxOpts = n.context.resolved
+  const enableTrimLlm = n.context.enableTrimLlm
+  const trimPreserveArr = n.context.trimPreserve
   const trimPreserveSet = new Set<string>(trimPreserveArr)
   // 当前 LLM 实例/配置:setLlm 后更新(inspect().model 读最新);主 LLM 实例化由 createAgent/setLlm 处理
-  let currentLlm: BaseChatModel | LLMConfig = options.llm
-  if (options.debug && !summaryLlmInvoke) console.warn('[page-agent-sdk][summarization] 未构造 llmInvoke(apiKey 缺失?),摘要回退零成本索引摘要')
+  let currentLlm: BaseChatModel | LLMConfig = n.model.input
+  if (n.debug && !summaryLlmInvoke) console.warn('[page-agent-sdk][summarization] 未构造 llmInvoke(apiKey 缺失?),摘要回退零成本索引摘要')
 
   // ===== 共享 messages(send/mount 唯一来源)=====
   const messages = reactive<AgentMessage[]>([])
 
   // ===== vfs + 中间件(保留可 reset 的引用以便恢复注入)=====
-  const vfsStore = createVfs(options.vfs?.initialFiles, {
+  const vfsStore = createVfs(n.features.vfs.initialFiles, {
     persist: store
       ? { save: (files: Record<string, VfsFile>): void => {
           sl.persistSave({ vfs: files })   // fire-and-forget 统一出口(吞错防 unhandled rejection;函数声明提升,定义在后可调用)
         } }
       : undefined,
-    maxBytes: options.vfs?.maxBytes,
-    poolBytes: options.vfs?.poolBytes,
+    maxBytes: n.features.vfs.maxBytes,
+    poolBytes: n.features.vfs.poolBytes,
   })
 
-  const todosMw = createTodosMiddleware([], { maxPlanRevisions: options.maxPlanRevisions })
+  const todosMw = createTodosMiddleware([], { maxPlanRevisions: n.limits.maxPlanRevisions })
   const missionMw = createMissionMiddleware()
   // 问句意图守卫(instruction-adherence B):逐消息动态定性,防问句被误路由成操作(长对话实测事故驱动)。
   // 默认开无开关(3.30/3.31 配置面收敛方向);pin 段跨压缩存活;onHit 留痕去重(闭包引用 core,运行时已初始化)
@@ -523,11 +509,8 @@ function buildCore(options: ChatSdkOptions, agentId: string, hostWatchState?: { 
   // 这些路径集成方无法应答)→ 30s 自动拒 + observable。approval.timeoutMs 显式覆盖:正值生效;
   // Infinity/负数 = 关(stream onEvent 自建确认通道的集成方留口)。
   // emit 延迟求值(同 conflictMgr 模式:emit 在下方定义,中间件运行时才调)。
-  const rawApprovalMs = options.approval?.timeoutMs
-  const approvalNoRespMs =
-    rawApprovalMs !== undefined && Number.isFinite(rawApprovalMs) && rawApprovalMs > 0 ? rawApprovalMs
-    : rawApprovalMs !== undefined && (!Number.isFinite(rawApprovalMs) || rawApprovalMs < 0) ? 0
-    : 30_000
+  // approval.timeoutMs 的无响应时长归一(正有限 → 原值;Infinity/负 → 0 关;未传 → 30s)已在归一函数完成
+  const approvalNoRespMs = n.approval.noRespMs
   const onApprovalAutoReject = (info: { toolName: string; waitedMs: number }): void => {
     emit({ type: 'error', message: `确认请求(${info.toolName})${Math.round(info.waitedMs / 1000)}s 无响应已自动拒绝 —— 当前路径无 UI 响应方;可传 approval.timeoutMs 调整(Infinity = 无限等)`, severity: 'observable', code: 'APPROVAL_AUTO_REJECTED', context: info } as any)
   }
@@ -546,28 +529,26 @@ function buildCore(options: ChatSdkOptions, agentId: string, hostWatchState?: { 
     return pgId ? { ...f, pgId } : f
   }
   const workingMemoryMw = createWorkingMemoryMiddleware()
-  const memoryMw = createMemoryMiddleware(options.memory || '')
+  const memoryMw = createMemoryMiddleware(n.memory.source || '')
   // memory 为函数(同步/异步)时,后台预求值,首次 beforeAgent 前尽量就绪(不阻塞 mount)
-  if (typeof options.memory === 'function') void memoryMw.refresh()
+  if (typeof n.memory.source === 'function') void memoryMw.refresh()
 
   // agent 实例引用 holder(checkpoint manager 需读 agent.getState 取 todos,但 agent 在 initDone 内才创建;闭包延后读取)
   const agentRef: { current: any } = { current: null }
 
   // data:单主对象配置(schema + bind 直连,工具直接读写 bind,不挂 window;集成方按需自己挂 window)
-  const finalDataConfig: DataConfig | undefined = options.data
-    ? { ...options.data, description: options.data.description ?? '主数据对象' }
-    : undefined
+  const finalDataConfig: DataConfig | undefined = n.data.config  // data 展开 + description 缺省已在归一函数完成
 
   // HTML 子 agent 自动装配(3.9+,浏览器端页面搭建主场景开箱即用,无开关):
   // 无显式 html 子 agent + subagent 能力开 + schema 推断命中「数组元素含 code 字段」→ 自动加一个默认
   // createHtmlSubagent()(vfs 工作副本 + 格式校验 + 增量 commit + 委派编排全套,info 留痕)。
   // 显式 createHtmlSubagent(...) 优先不重复装;无 code 数组(纯数据应用)零变化;
   // 推断不出的形态(顶层 code 字段/开放 schema)不装 → 主 agent 自己写(降级直写编排)。
-  const autoHtmlAgent = !(options.subagents ?? []).some((s) => (s as SubagentConfig)._codeAsset)
-    && resolveCapabilities(options.capabilities).subagent
-  let declaredSubagents: SubagentConfig[] | undefined = options.subagents
+  const autoHtmlAgent = !(n.subagents ?? []).some((s) => (s as SubagentConfig)._codeAsset)
+    && n.capabilities.subagent
+  let declaredSubagents: SubagentConfig[] | undefined = n.subagents  // 未传保持 undefined(不建预声明中间件)
   if (autoHtmlAgent && finalDataConfig?.schema && inferWritablePaths(finalDataConfig.schema).length) {
-    declaredSubagents = [...(options.subagents ?? []), createHtmlSubagent()]
+    declaredSubagents = [...(n.subagents ?? []), createHtmlSubagent()]
     console.info('[page-agent-sdk] 检测到 schema 含代码组件数组(如 components[].code),已自动装配 HTML 代码子 agent(委派编排 + vfs 工作副本 + 格式校验 + 增量 commit)。需定制(codeField/formatCheck/craftNotes 等)请显式传 createHtmlSubagent(...)')
   }
 
@@ -609,8 +590,7 @@ function buildCore(options: ChatSdkOptions, agentId: string, hostWatchState?: { 
   const codeAssetLargeTextPaths = codeAssetConfigs.flatMap((s) => s._codeAsset.writablePaths.map((wp) => `${wp}.${s._codeAsset.codeField}`))
 
   // 会话级 checkpoint(默认关;传 options.checkpoint 开启):每轮自动存 + 一键回滚到上次正常时
-  const checkpointOpts = options.checkpoint
-  const useCheckpoint = checkpointOpts !== undefined && checkpointOpts !== false
+  const useCheckpoint = n.features.checkpoint.enabled
   const checkpointMgr: CheckpointManager | null = useCheckpoint
     ? createCheckpointManager({
         getData: () => liveData()?.bind,  // 单对象 data 模式:快照/回滚主数据 bind(getter 适配 sdk.setData 运行时替换)
@@ -620,31 +600,31 @@ function buildCore(options: ChatSdkOptions, agentId: string, hostWatchState?: { 
         todosMw,
         getTodos: () => agentRef.current?.getState?.()?.todos ?? [],
         messages,
-        maxCheckpoints:
-          checkpointOpts && typeof checkpointOpts === 'object' ? checkpointOpts.maxCheckpoints : undefined,
+        maxCheckpoints: n.features.checkpoint.maxCheckpoints,
         // 回滚后 bind 已回退:workingMemory 的 lastHashes 是回退前的 hash,清掉(dropped 定位 path 可保留)
         onRestore: () => workingMemoryMw.clearHashes(),
       })
     : null
-  const checkpointAuto = !checkpointOpts || typeof checkpointOpts !== 'object' || checkpointOpts.auto !== false
+  const checkpointAuto = n.features.checkpoint.auto
 
   // 内置能力开关(默认全开;false 则对应中间件/工具不装载)
-  const caps = resolveCapabilities(options.capabilities)  // 单一解析(消除 !==false/===true 混;opt-in/out 经注册表 defaultOn,requires 表达依赖)
-  const useDataOps = caps.dataOps
-  const useDraft = caps.draftWrite  // draft_write/commit 分块构建大 JSON(opt-in,默认关;需 dataOps + vfs)
-  const useAutomation = caps.automation  // 无人值守自动化(预算闸+错误恢复;opt-in,最远)
+  const caps = n.capabilities  // 注册表单一解析已在归一函数完成(opt-in/out 经 defaultOn,requires 未满足强制关);本地别名供下方装配判定
+  const useDataOps = n.assembly.useDataOps
+  const useDraft = n.assembly.useDraft  // draft_write/commit 分块构建大 JSON(opt-in,默认关;需 dataOps + vfs)
+  const useAutomation = n.assembly.useAutomation  // 无人值守自动化(预算闸+错误恢复;opt-in,最远)
 
   // 最终 systemPrompt 的 base 段(不含数据段):用户 systemPrompt(或默认)+ 可选 reliableWriteRules 追加,统一由 buildSystemPrompt 处理
   // 数据段移交 dataHint 中间件每轮从 liveData() 动态重算(修 setData 不同步 Bug);inspect 与 createAgent 共用 baseSystemPrompt 保持一致
   // dialog-i18n Phase 2:locale='en-US' 时默认 prompt/追加规则段用英文版(与 UI 同语言;自定义 systemPrompt 不受影响)
   // 4.16 能力感知默认身份:传 dataOps/domInspect/screenshot —— dataOps:false 时默认身份不再是「JSON 操作助手」、
   // 也不追加写入规则(写入工具不在池,勿教不存在的工具);screenshotCapable 在此前置(只依赖 caps/modelCaps/options)
-  const screenshotCapable = caps.domInspect && (modelCaps.vision === true || typeof options.images?.describe === 'function')
+  const screenshotCapable = n.assembly.screenshotCapable  // domInspect 开 && (主模型 vision || images.describe)
   const baseSystemPromptRaw = buildSystemPrompt({
-    ...options,
-    locale: options.i18n?.locale,
-    dataOps: useDataOps && !!finalDataConfig,
-    domInspect: caps.domInspect === true,
+    systemPrompt: n.prompt.system,
+    appendReliableWriteRules: n.prompt.appendWriteRules,
+    locale: n.locale,
+    dataOps: n.assembly.dataOpsActive,
+    domInspect: n.features.dom.inspect,
     screenshot: screenshotCapable,
   })
   // 主 agent 编排自适应注入(集成方零配置):有 html 子 agent→委派编排 / 无 agent+schema 有 code 字段→自己写编排+warn / 无 code 字段→不注入
@@ -663,18 +643,18 @@ function buildCore(options: ChatSdkOptions, agentId: string, hostWatchState?: { 
   // dataOps/fetch 可经 capabilities 关闭(默认开,保持零配置;关则不进工具池,省 token/上下文);筛选经纯函数 selectBuiltinTools(可单测)
   const dataOpsTools = useDataOps && finalDataConfig
     ? createDataOps(finalDataConfig, {
-        onAudit: options.onAudit ?? (options.debug ? (e) => console.log('[page-agent-sdk][data audit]', e) : undefined),
-        maxSnapshots: options.maxSnapshots,
+        onAudit: n.data.onAudit,
+        maxSnapshots: n.data.maxSnapshots,
         onConflict: conflictMgr.set,
-        conflictWatchFields: options.conflictWatchFields,
+        conflictWatchFields: n.data.conflict.watchFields,  // 未声明 → [](dataOps `?? []` 同义,不开自动检测)
         // write-conflict C 形态装配条件:>1 且 conflictWatchFields 武装 → dataOps 闭包级写互锁
-        maxParallelTools: options.maxParallelTools,
+        maxParallelTools: n.limits.maxParallelTools,
         vfsStore: (useDraft || !!finalDataConfig?.resources?.length) ? vfsStore : undefined,  // draft 工具 / 受保护资源(opt-in):vfsStore 提供 → createDataOps 装 draft_write/draft_commit + resource_*
         // code-as-data-asset:htmlSubagent writablePaths → pgIdPaths(schema extend 加 __pgId:safeParse 不剥离 + afterWrite 补 __pgId)+ largeTextPaths(主 scope read code 摘要)
         ...(codeAssetPgIdPaths.length ? { pgIdPaths: codeAssetPgIdPaths } : {}),
         ...(codeAssetLargeTextPaths.length ? { largeTextPaths: codeAssetLargeTextPaths } : {}),
         // 读侧过滤(enforce-write-authorization D3):存在 permissions 读 deny 规则时注入路径策略
-        ...(options.permissions?.length ? { readPolicy: createReadPathPolicy(options.permissions) } : {}),
+        ...(n.permissions.length ? { readPolicy: createReadPathPolicy(n.permissions) } : {}),
       })
     : []
   const dataOpsFiltered = useDataOps ? dataOpsTools : []
@@ -700,7 +680,7 @@ function buildCore(options: ChatSdkOptions, agentId: string, hostWatchState?: { 
   // wrapToolCall 调用前后 hash 比对,变化则全 scope 基线一次刷新;dataOps 内置工具自管基线跳过。
   const dataOpsManagedNames = new Set(dataOpsTools.map((t) => t.name))
   // 守卫 hash 与 dataOps 基线口径同源:白名单模式仅监听字段参与前后比对;['*']/未声明走全量
-  const gw = options.conflictWatchFields ?? []
+  const gw = n.data.conflict.watchFields
   const guardWatchKeys: ReadonlySet<string> | undefined = !gw.includes('*') && gw.length ? new Set(gw) : undefined
   // C1(2026-09-09 perf):guardHash 输入先经 rawRead 解包 —— 非托管工具每调用前后各一次全 bind hash,
   // reactive 形态 watchFieldsHash 放大 9.7×(Bench A);hash 值对 raw 与 proxy 恒等,比对语义零变化
@@ -745,20 +725,20 @@ function buildCore(options: ChatSdkOptions, agentId: string, hostWatchState?: { 
   }
   // view_image(4.23,真机 dump 驱动:问「第 N 张图画的是啥」时模型手里有 slide URL 却无工具可看,
   // 只能截当前渲染帧 —— autoplay 已切帧则答非所问):视觉消费方在即装配(不要求 domInspect,纯图无 DOM 依赖)
-  const visualCapable = modelCaps.vision === true || typeof options.images?.describe === 'function'
+  const visualCapable = n.assembly.visualCapable  // 主模型 vision || images.describe
   const viewImageTool = visualCapable
     ? createViewImageTool({
         getVision: () => modelCaps.vision === true,
-        describe: options.images?.describe,
+        describe: n.images?.describe,
         onShot: (image, meta) => { pendingShots.push({ image, meta }) },
       })
     : undefined
   const screenshotTool = screenshotCapable
     ? createScreenshotTool({
-        render: options.screenshot?.renderer,
+        render: n.features.dom.screenshot?.renderer,
         // 聚焦取景锚定(2026-09-19):core.getFocus 运行时闭包(此处 core 未构造,工具调用晚于构造)
         getActiveFocus: () => core.getFocus(),
-        focusSelector: options.screenshot?.focusSelector,
+        focusSelector: n.features.dom.screenshot?.focusSelector,
         stow: (image) => {
           if (!image.dataUri) return undefined
           try {
@@ -768,14 +748,14 @@ function buildCore(options: ChatSdkOptions, agentId: string, hostWatchState?: { 
           } catch { return undefined }
         },
         getVision: () => modelCaps.vision === true,
-        describe: options.images?.describe,
+        describe: n.images?.describe,
         onShot: (image, meta) => { pendingShots.push({ image, meta }) },
       })
     : undefined
   // 截图合成消息格式 + 通道中间件:每次模型调用前 drain pendingShots → 追加 user 消息带图 parts。
   // req.messages 即循环 currentMessages 同引用(:977 直传)→ 注入消息在本轮 invoke 内持续存活、随 invoke 消亡;
   // trimContextIfNeeded 只裁 ToolMessage(HumanMessage 免疫),offload 只作用于工具结果字符串 —— 双保险
-  const imageContentFormat: 'openai' | 'anthropic' = (!isChatModel(options.llm) && ((options.llm as LLMConfig).provider ?? 'openai') === 'anthropic') ? 'anthropic' : 'openai'
+  const imageContentFormat = n.assembly.imageContentFormat
   const screenshotChannelMw: Middleware | null = (screenshotTool || viewImageTool)
     ? {
         name: 'screenshotChannel',
@@ -825,8 +805,8 @@ function buildCore(options: ChatSdkOptions, agentId: string, hostWatchState?: { 
   builtinTools.forEach((t) => toolSources.set(t.name, 'builtin'))
   // userTools 可变:支持运行时 setTools/addTool/removeTool 动态增删用户工具
   // content-proposals 通道工具并入 user 面(回调是集成方代码:read/onProposal —— 看门狗已在工厂内打标)
-  const proposalChannel = options.proposals
-    ? createProposalChannel(options.proposals, {
+  const proposalChannel = n.proposals
+    ? createProposalChannel(n.proposals, {
         emit: (e) => { try { emit(e as unknown as import('../types').SdkEvent) } catch { /* 事件面异常不炸通道 */ } },
         log: (kind, data) => {
           core.agent?.debugLogs?.value?.push({
@@ -837,14 +817,14 @@ function buildCore(options: ChatSdkOptions, agentId: string, hostWatchState?: { 
       })
     : null
   const userTools: StructuredToolInterface[] = [
-    ...(options.tools || []),
+    ...n.tools,
     ...(proposalChannel?.tools ?? []),
   ]
   userTools.forEach((t) => toolSources.set(t.name, 'user'))
   // 宿主动作(actions):集成方注册的页面操作 → 自动包成命名 tool;异常隔离(run 抛错回灌 LLM 不崩,
   // 回执 toolError 结构化 ACTION_FAILED)。onError 留痕 debugLogs(proposal/dom_edit 同款直接 push,
   // 消息截 300 字与 read_failed 同口径 —— 修前失败零记录,集成方排障只能靠模型转述)
-  const actionTools: StructuredToolInterface[] = actionsToTools(options.actions ?? {}, {
+  const actionTools: StructuredToolInterface[] = actionsToTools(n.actions, {
     onError: ({ name, message }) => {
       core.agent?.debugLogs?.value?.push({
         timestamp: Date.now(), type: 'middleware',
@@ -858,16 +838,9 @@ function buildCore(options: ChatSdkOptions, agentId: string, hostWatchState?: { 
   // 静态装配期收集(actions 不支持运行时增删);未标记 = 两集为空 = 现行为零变化。
   // content-proposals 同口径并入:read_content 进失效面(读宿主内容,随 notifyHostChange 过期)、
   // propose_content 进「待确认」口径(提案送达 ≠ 写入 —— 4.20 机制直接罩住新通道)
-  const proposalReadName = proposalChannel ? (options.proposals?.readToolName || 'read_content') : null
-  const proposalWriteName = proposalChannel ? (options.proposals?.toolName || 'propose_content') : null
-  const hostReadActionNames = new Set([
-    ...Object.entries(options.actions ?? {}).filter(([, def]) => def?.readsHostState === true).map(([name]) => name),
-    ...(proposalReadName ? [proposalReadName] : []),
-  ])
-  const deferredWriteActionNames = new Set([
-    ...Object.entries(options.actions ?? {}).filter(([, def]) => def?.deferredWrite === true).map(([name]) => name),
-    ...(proposalWriteName ? [proposalWriteName] : []),
-  ])
+  // 两个语义标记集(readsHostState / deferredWrite + 提案读写工具名,含 proposalChannel 存在时的缺省工具名)已在归一函数静态收集
+  const hostReadActionNames = n.assembly.hostReadActionNames
+  const deferredWriteActionNames = n.assembly.deferredWriteActionNames
   // deferredWrite 动作结局回传(action-resolve-outcome,2026-10-16):通道恒建(零 deferred 动作的集成
   // resolveAction 对一切名字返 false + warn,sdk 方法面稳定);中间件只在确有 deferred 动作时装配。
   // 留痕/事件与 proposalChannel 同款闭包接线(stage 与 4.26.2 的 action_failed 同族)
@@ -887,8 +860,7 @@ function buildCore(options: ChatSdkOptions, agentId: string, hostWatchState?: { 
   // 不回填已释放 core 的 mcpClosers(防连接泄漏:mcp-e2e 真测发现的后台化伴生竞态)
   let mcpBackgroundReleased = false
   // 人工确认(主动侧):默认开启(不猜测,不确定/多方案/高风险时主动征询);顶层 humanConfirm:false 或 approval.humanConfirmTool:false 关闭
-  const useHumanConfirm =
-    options.humanConfirm !== false && (options.approval ? options.approval.humanConfirmTool !== false : true)
+  const useHumanConfirm = n.features.humanConfirmation  // humanConfirm !== false && approval.humanConfirmTool !== false(归一函数合成)
   const humanConfirmTool = useHumanConfirm ? createHumanConfirmTool() : null
   if (humanConfirmTool) toolSources.set(HUMAN_CONFIRM_TOOL_NAME, 'builtin')
   // 会话级 checkpoint 回滚工具(供 LLM 自纠:流程异常/走偏时回退到上次正常态)
@@ -920,7 +892,7 @@ function buildCore(options: ChatSdkOptions, agentId: string, hostWatchState?: { 
   // set_focus 校验 path 在 schema 内(getSchemaAtPath 命中)才聚焦,非法回灌错误让 LLM 自纠(同 sdk.setFocus 校验逻辑)
   // focus 工具装配门(2026-09-21 收窄):无数据槽(dataOps:false)时 set_focus 系列是 jsonPath 幻影
   // —— 门户真机 dump:4 个 schema 死重/请求 + 教学误导;focusMw 实例仍建(UI chip/截图取景消费零影响)
-  const useFocus = caps.focus && useDataOps
+  const useFocus = n.assembly.useFocus  // caps.focus && caps.dataOps(无数据槽时 set_focus 是 jsonPath 幻影)
   const setFocusTool = tool(
     async ({ path, label }: { path: string; label?: string }) => {
       const schema = liveData()?.schema
@@ -995,12 +967,13 @@ function buildCore(options: ChatSdkOptions, agentId: string, hostWatchState?: { 
 
   let allTools: StructuredToolInterface[] = rebuildExtraTools()
   /** 重建 extraTools(传 createAgent 的 tools):dedupeTools 收敛 builtin + userTools + actions + humanConfirm + checkpoint + mcp(后覆盖先,返回唯一集) */
-  const usePlanning = caps.planning
-  const useMission = caps.missionAnchor // mission 默认开(分层默认核心;长任务防跑偏)
-  const useWorkingMemory = caps.workingMemory // workingMemory 默认开(pin 最近 path/hash,防压缩后丢定位)
-  const useSkills = caps.skills
+  const usePlanning = n.assembly.usePlanning
+  const useMission = n.assembly.useMission // mission 默认开(分层默认核心;长任务防跑偏)
+  const useWorkingMemory = n.assembly.useWorkingMemory // workingMemory 默认开(pin 最近 path/hash,防压缩后丢定位)
+  const useSkills = n.assembly.useSkills
   // code-as-data-asset:htmlSubagent 单模式强依赖 vfs 工作副本 + vfs 工具(checkout/commit + 子 agent vfs_edit);集成商关了 vfs 也强制开(零感知)
-  const useVfs = caps.vfs || hasCodeAsset
+  // (装配门依赖运行时推断的 hasCodeAsset,留在装配层;归一面只有 features.vfs.enabled)
+  const useVfs = n.features.vfs.enabled || hasCodeAsset
   // vfs 是内置中间件,其工具(createVfsMiddleware 注入)标 builtin(否则 inspect().tools 里会落到 'user',语义错)
   if (useVfs) {
     for (const n of VFS_TOOL_NAMES) toolSources.set(n, 'builtin')
@@ -1010,82 +983,82 @@ function buildCore(options: ChatSdkOptions, agentId: string, hostWatchState?: { 
     for (const t of todosMw.tools ?? []) toolSources.set(t.name, 'builtin')
   }
   const useSummarization = caps.summarization
-  const useAgentCompression = caps.agentCompression && !!compressDecisionInvoke // agentCompression 开 + summaryLlm 可用(支持工具)→ decide 驱动;否则降级静态
-  if (options.debug && caps.agentCompression && !compressDecisionInvoke) {
+  // agentCompression 开 + summaryLlm 可用(支持工具)→ decide 驱动;否则降级静态(装配门依赖运行时的 compressDecisionInvoke,留在装配层)
+  const useAgentCompression = caps.agentCompression && !!compressDecisionInvoke
+  if (n.debug && caps.agentCompression && !compressDecisionInvoke) {
     console.warn('[page-agent-sdk][agentCompression] agentCompression 开启但 summaryLlm 不可用(或缺 apiKey / 模型不支持工具),压缩决策不启用,回退静态压缩')
   }
-  const useMemory = caps.memory
-  const useSubagent = caps.subagent
+  const useMemory = n.assembly.useMemory
+  const useSubagent = n.assembly.useSubagent
   // 子 agent 观察层 tracker(会话级共享:spawn + 预声明中间件统一记录 active/history 运行态)
   const subagentTracker = useSubagent ? createSubagentTracker() : undefined
-  // verify 默认关(烧 token);开启 = capabilities.verify:true **或** 传了 verify.check/maxAttempts/adversarial(配置意图推断,
-  // 对齐 auto-html-agent 模式,治「两处都要配」集成摩擦);capabilities.verify 显式 false 不自动开(显式关闭优先)
-  const verifyMaxAttempts = options.verify?.maxAttempts ?? 2
-  const verifyIntent = !!(options.verify?.check || options.verify?.maxAttempts || options.verify?.adversarial)
-  // capabilities.verify 显式 false 阻止自动开(caps 经 resolveCapabilities 归一,显式/默认 false 不可辨 → 回读原始配置)
-  const verifyCapExplicitOff = options.capabilities?.verify === false
-  const useVerify = (caps.verify || (verifyIntent && !verifyCapExplicitOff)) && options.verify?.enabled !== false && verifyMaxAttempts > 0
-  const useContextInspector = caps.contextInspector  // 上下文检查(默认开,纯计算零 LLM 成本;inspectContext/进度条/tab)
+  // verify 默认关(烧 token);意图推断(check/maxAttempts/adversarial 任一)、capabilities.verify 显式 false 阻止自动开、
+  // verify.enabled:false 优先、maxAttempts<=0 关 —— 判定链在归一函数完成,这里只取结果 + 诊断 warn
+  const verifyMaxAttempts = n.features.verify.maxAttempts
+  const useVerify = n.features.verify.enabled
+  const useContextInspector = n.assembly.useContextInspector  // 上下文检查(默认开,纯计算零 LLM 成本;inspectContext/进度条/tab)
   // 诊断:常见误用 warn(与 options.id/mcp 的 warn 惯例一致),避免"以为开了实际没开"
-  if (verifyIntent && !useVerify && options.verify?.enabled !== false) {
+  if (n.features.verify.intent && !useVerify && !n.features.verify.explicitlyDisabled) {
     console.warn('[page-agent-sdk][verify] 检测到 verify 配置(check/maxAttempts/adversarial)但未装载(capabilities.verify:false 显式关闭 或 maxAttempts≤0)')
   }
 
   // 子 agent 中间件(capabilities.subagent 或 subagent.enabled 为 false 则关闭)
-  const subOpts = options.subagent
+  const subOpts = n.subagent
   // 子 agent 工具:allowedTools(从主池按名选)
-  const subAllowed = subOpts?.allowedTools ?? []
+  const subAllowed = subOpts.allowedTools
   // fix-authorization-surface P1-16:permissions/approval 提升具名 const,同实例注入子栈(childGuards)。
   // 修原「委派路径整体绕过把关」—— 子 agent 写操作同样过主 permissions 自动拒 + approval 人工确认
-  const permissionsMw = options.permissions?.length
-    ? createPermissionsMiddleware(options.permissions, { getTools: () => (core.agent?.allTools ?? allTools) as StructuredToolInterface[] })
+  const permissionsMw = n.permissions.length
+    ? createPermissionsMiddleware(n.permissions, { getTools: () => (core.agent?.allTools ?? allTools) as StructuredToolInterface[] })
     : undefined
   // 审批预览组合通道(approval-preview-fix,2026-09-20):集成方 approval.previewWrite **优先** ——
   // 修前被 spread 后的显式键无条件覆写丢弃(d.ts 声明的公共选项实际是死的):自定义工具(如宿主
   // annotate_selection 的「标哪段」由选区决定、不在 args 里)确认条永远拿不到预览 = 盲批。集成方返
   // null 再落 dataOps write 预览(approval.preview 显式开才接;仅 write 名命中,中间件保持通用)
-  const dataOpsApprovalPreview = options.approval?.preview === true && dataOpsPreviewWrite
+  const dataOpsApprovalPreview = n.approval.preview && dataOpsPreviewWrite
     ? (name: string, args: any) => (name === 'write' ? dataOpsPreviewWrite(args) : null)
     : undefined
-  const approvalPreviewWrite = (options.approval?.previewWrite || dataOpsApprovalPreview)
-    ? (name: string, args: any) => options.approval?.previewWrite?.(name, args) ?? dataOpsApprovalPreview?.(name, args) ?? null
+  const approvalPreviewWrite = (n.approval.previewWrite || dataOpsApprovalPreview)
+    ? (name: string, args: any) => n.approval.previewWrite?.(name, args) ?? dataOpsApprovalPreview?.(name, args) ?? null
     : undefined
   // timeoutMs 装配层归一:undefined → approvalNoRespMs(无 UI 默认 30s / UI 无限等);显式值(含 Infinity=0 无限等)原样透传
   // 一次性授权(4.26):approvalGrants 由装配层持有(switchSession/resetSession 清空、revokeApprovalGrants 撤销、
   // inspect().approvals 反射);remember 开启时中间件消费它 —— 已授权工具名免确认直通,UI 出现「允许并不再询问」入口
   const approvalGrants = new Set<string>()
-  const approvalMw = options.approval && (options.approval.tools !== undefined || !!options.approval.confirm || options.approval.remember === true)
+  // 安装条件矩阵(tools !== undefined || !!confirm || remember === true)在归一函数判定;入参显式构造(中间件只读 tools/confirm/remember/grants/timeoutMs/onAutoReject/previewWrite,原 spread 带入的 humanConfirmTool/preview 它不读)
+  const approvalMw = n.approval.install
     ? createApprovalMiddleware({
-        ...options.approval,
-        remember: options.approval.remember === true,
+        tools: n.approval.tools,
+        confirm: n.approval.confirm,
+        remember: n.approval.remember,
         grants: approvalGrants,
-        timeoutMs: options.approval.timeoutMs ?? approvalNoRespMs,
+        timeoutMs: n.approval.timeoutMs ?? approvalNoRespMs,
         onAutoReject: onApprovalAutoReject,
         previewWrite: approvalPreviewWrite,
-        ...(options.i18n?.locale === 'en-US' ? { locale: 'en-US' } : {}),
+        ...(n.en ? { locale: 'en-US' } : {}),
       })
     : undefined
   const childGuards: Middleware[] = [...(permissionsMw ? [permissionsMw] : []), ...(approvalMw ? [approvalMw] : []), ...(baselineGuardMw ? [baselineGuardMw] : [])]  // 序同主栈:permissions 外层 → approval 内层;baseline-guard 子栈自定义工具改 bind 同样刷基线
   const subagentMw =
-    !useSubagent || subOpts?.enabled === false
+    !useSubagent || !subOpts.spawn
       ? undefined
       : createSubagentMiddleware({
-          llm: subOpts?.llm ?? options.llm,
+          llm: subOpts.model ?? n.model.input,
           allTools: () => core.agent?.allTools ?? allTools, // P0-1(getter→合并池):含中间件工具(vfs 等);原指向局部 rebuildExtraTools 池致能力包 allowedTools 恒落空
           allowedTools: subAllowed.length ? subAllowed : undefined,
           // stale-read-invalidation 透传(主/子一致;未设 = 子 createAgent 默认 true)
-          ...(options.staleReadInvalidation !== undefined ? { staleReadInvalidation: options.staleReadInvalidation } : {}),
-          ...(options.i18n?.locale === 'en-US' ? { locale: 'en-US' } : {}),
+          ...(n.features.staleReadInvalidation !== undefined ? { staleReadInvalidation: n.features.staleReadInvalidation } : {}),
+          ...(n.en ? { locale: 'en-US' } : {}),
           // 子 agent 独立配置(自定义身份/温度/上下文上限/技能)
-          systemPrompt: subOpts?.systemPrompt,
-          temperature: subOpts?.temperature,
-          maxTokens: subOpts?.maxTokens,
-          skills: subOpts?.skills,
-          maxDepth: subOpts?.maxDepth,
-          maxParallel: subOpts?.maxParallel,
+          systemPrompt: subOpts.systemPrompt,
+          temperature: subOpts.temperature,
+          maxTokens: subOpts.maxTokens,
+          skills: subOpts.skills,
+          maxDepth: subOpts.maxDepth,
+          maxParallel: subOpts.maxParallel,
           // 思考深度锁定(subagent-thinking-mode-lock):顶层 subagent.thinkingMode 全局缺省,spawn 路径同样生效
-          thinkingMode: subOpts?.thinkingMode,
-          debug: options.debug,
+          thinkingMode: subOpts.thinkingMode,
+          debug: n.debug,
           // focus-auto-switch:子 agent 继承主焦点;P1#5 读**生效快照**(invoke-freeze 口径)——
           // 宿主 mid-run 焦点不穿透委派(主/子写面一致);agent 主动变更经 mutate 同步快照,继承同样感知
           getFocuses: () => focusMw.getActiveFocuses(),
@@ -1154,7 +1127,7 @@ function buildCore(options: ChatSdkOptions, agentId: string, hostWatchState?: { 
     ? createSubtreeWriteGuardMiddleware({ getSummarizedPaths: () => dataOpsController.getSummarizedPaths!(), clearSummarizedPaths: () => dataOpsController.clearSummarizedPaths!() })
     : undefined
   const subagentsMw = useSubagent && subagentsForAssemble !== undefined
-    ? createSubagentsMiddleware(subagentsForAssemble, { llm: options.llm, thinkingModeDefault: options.subagent?.thinkingMode, staleReadInvalidation: options.staleReadInvalidation, ...(options.i18n?.locale === 'en-US' ? { locale: 'en-US' } : {}), allTools: () => core.agent?.allTools ?? allTools, debug: options.debug, getFocuses: () => focusMw.getActiveFocuses(), getSchema: () => liveData()?.schema ?? null, getBind: () => liveData()?.bind, tracker: subagentTracker, guardMiddleware: childGuards.length ? childGuards : undefined, getVfsFiles: useVfs ? () => vfsStore.files : undefined, ...(hasCodeAsset ? { getCodeAssetMap: () => codeAssetConfigs.map((s2) => ({ writablePaths: s2._codeAsset.writablePaths, codeVfsPrefix: s2._codeAsset.codeVfsPrefix })) } : {}), enterDataScope: dataOpsController?.enterScope ? (id) => dataOpsController.enterScope!(id) : undefined, exitDataScope: dataOpsController?.exitScope ? (id) => dataOpsController.exitScope!(id) : undefined, onUsage: (u) => { usage.prompt_tokens = (usage.prompt_tokens ?? 0) + (u.prompt_tokens ?? 0); usage.completion_tokens = (usage.completion_tokens ?? 0) + (u.completion_tokens ?? 0); usage.total_tokens = (usage.total_tokens ?? 0) + (u.total_tokens ?? 0); if (u.reasoning_tokens) usage.reasoning_tokens = (usage.reasoning_tokens ?? 0) + u.reasoning_tokens }, timeoutMs: options.subagent?.timeoutMs,
+    ? createSubagentsMiddleware(subagentsForAssemble, { llm: n.model.input, thinkingModeDefault: n.subagent.thinkingMode, staleReadInvalidation: n.features.staleReadInvalidation, ...(n.en ? { locale: 'en-US' } : {}), allTools: () => core.agent?.allTools ?? allTools, debug: n.debug, getFocuses: () => focusMw.getActiveFocuses(), getSchema: () => liveData()?.schema ?? null, getBind: () => liveData()?.bind, tracker: subagentTracker, guardMiddleware: childGuards.length ? childGuards : undefined, getVfsFiles: useVfs ? () => vfsStore.files : undefined, ...(hasCodeAsset ? { getCodeAssetMap: () => codeAssetConfigs.map((s2) => ({ writablePaths: s2._codeAsset.writablePaths, codeVfsPrefix: s2._codeAsset.codeVfsPrefix })) } : {}), enterDataScope: dataOpsController?.enterScope ? (id) => dataOpsController.enterScope!(id) : undefined, exitDataScope: dataOpsController?.exitScope ? (id) => dataOpsController.exitScope!(id) : undefined, onUsage: (u) => { usage.prompt_tokens = (usage.prompt_tokens ?? 0) + (u.prompt_tokens ?? 0); usage.completion_tokens = (usage.completion_tokens ?? 0) + (u.completion_tokens ?? 0); usage.total_tokens = (usage.total_tokens ?? 0) + (u.total_tokens ?? 0); if (u.reasoning_tokens) usage.reasoning_tokens = (usage.reasoning_tokens ?? 0) + u.reasoning_tokens }, timeoutMs: n.subagent.timeoutMs,
       ...(componentLock ? { componentLock, resolveComponents: (args: { components?: string[]; task: string }) => resolveTargetComponents(args, collectComponentNames(liveData()?.bind, codeAssetPgIdPaths)) } : {}) })
     : undefined
 
@@ -1165,8 +1138,8 @@ function buildCore(options: ChatSdkOptions, agentId: string, hostWatchState?: { 
    *  getInfo(AgentInfo.subagents)与 inspect().subagent.subagents 同源共用。
    *  'applied' = LLMConfig 构造路径可锁定;'inherited' = 未设继承现状;'instance-noop' = 预构造实例物理不可改 */
   const reflectSubagentThinking = (s: SubagentConfig) => {
-    const tm = s.thinkingMode ?? options.subagent?.thinkingMode
-    const thinkingApplied = tm ? (isChatModel(s.llm ?? options.llm) ? 'instance-noop' : 'applied') : 'inherited'
+    const tm = s.thinkingMode ?? n.subagent.thinkingMode
+    const thinkingApplied = tm ? (isChatModel(s.llm ?? n.model.input) ? 'instance-noop' : 'applied') : 'inherited'
     return { ...s, ...(tm ? { thinkingMode: tm } : {}), thinkingApplied }
   }
 
@@ -1176,11 +1149,12 @@ function buildCore(options: ChatSdkOptions, agentId: string, hostWatchState?: { 
   // verify 中间件(check 省略时默认 createWriteBackCheck 写后读回验证)。maxAttempts 经 maxVerifyAttempts 透传 createAgent,非中间件字段
   const verifyMw = useVerify
     ? createVerifyMiddleware({
-        check: options.verify!.check ?? createWriteBackCheck({
+        // 不能用非空断言:只开 capabilities.verify:true 而不传 verify 对象时(随包 skill 的写法)这里是 undefined,修前构造期直接抛 TypeError
+        check: n.features.verify.check ?? createWriteBackCheck({
           schemas: () => (liveData() ? { '': liveData()!.schema } : {}) as Record<string, any>,  // 动态取最新(适配 sdk.setData)
           root: () => liveData()?.bind,  // 单对象 data 模式:读回 root = bind(不挂 window);getter 适配 sdk.setData 运行时替换
         }),
-        adversarial: options.verify?.adversarial ? { llm: options.llm, tools: readonlyTools } : undefined,
+        adversarial: n.features.verify.adversarial ? { llm: n.model.input, tools: readonlyTools } : undefined,
       })
     : undefined
 
@@ -1188,7 +1162,7 @@ function buildCore(options: ChatSdkOptions, agentId: string, hostWatchState?: { 
   const contextInspectorMw = useContextInspector
     ? createContextInspectorMiddleware({
         contextWindow: modelCaps.contextWindow,
-        thresholdRatio: resolveContextOptions(options, modelCaps.contextWindow).summaryThresholdRatio,
+        thresholdRatio: n.context.resolved.summaryThresholdRatio,
       })
     : undefined
 
@@ -1199,8 +1173,8 @@ function buildCore(options: ChatSdkOptions, agentId: string, hostWatchState?: { 
       humanConfirm: useHumanConfirm,
       screenshot: !!screenshotTool, // page-screenshot:非 capability(装配条件含 vision/describe,hints 直接访问)
       domEdit: caps.domEdit, // dom-edit:capability 开关(requires domInspect 已由注册表归一)
-      hasActions: !!options.actions && Object.keys(options.actions).length > 0, // A8:闭环末环(宿主动作)装配态
-      hasProposals: !!options.proposals, // content-proposals:read/propose 纪律(未装不教)
+      hasActions: n.assembly.hasActions, // A8:闭环末环(宿主动作)装配态
+      hasProposals: n.assembly.hasProposals, // content-proposals:read/propose 纪律(未装不教)
       viewImage: !!viewImageTool, // view_image:URL 原图直投引导(未装不教)
       // 预声明子 agent(供"规划-反思-执行"路由提示;只取 id/description/temperature 轻量字段)
       subagents: effectiveSubagents?.map(reflectSubagentThinking),
@@ -1209,7 +1183,7 @@ function buildCore(options: ChatSdkOptions, agentId: string, hostWatchState?: { 
     // C1 自感知预算:softCap 解析结果(token 维度触发;装配期一次,阈值近似够用)
     { promptSoftCap: resolvePromptSoftCap(modelCaps.contextWindow, resolvedCtxOpts.promptSoftCapTokens) },
     // model-text-i18n(D3):usageHints 教学段跟随 i18n.locale(缺省 zh 与迁移前逐字一致)
-    options.i18n?.locale,
+    n.locale,
   )
 
   // 页面锚点(page-quote 配套):每轮 system 注入当前页 title+URL(pin 段跨压缩);node/headless 无 document 降级不注入
@@ -1307,27 +1281,27 @@ function buildCore(options: ChatSdkOptions, agentId: string, hostWatchState?: { 
   // 插中间件栈最前(usageHints 之前),保证数据段紧跟 base —— LLM 看到的 system 结构与现状等价
   // 仅 finalDataConfig 存在时装载;无 data → buildDataPrompt 返 '' → augmentPrompt 返 undefined → 跳过
   const dataHintMw: Middleware | null = finalDataConfig
-    ? { name: 'dataHint', augmentPrompt: () => buildDataPrompt(liveData(), options.schemaHint) || undefined }
+    ? { name: 'dataHint', augmentPrompt: () => buildDataPrompt(liveData(), n.data.schemaHint) || undefined }
     : null
 
   // augmentSystem 钩子:集成方按运行时状态(state/data)动态注入 system prompt 段
   // 插 subagents 之后、用户 middleware 之前(遵循 verify 既定「用户自定义中间件前」约定)
   // 回调异常降级为跳过该段 + debug 日志(不崩 agent);仅 options.augmentSystem 存在时装载
-  const augmentSystemMw: Middleware | null = options.augmentSystem
+  const augmentSystemMw: Middleware | null = n.prompt.augment
     ? {
         name: 'augmentSystem',
         augmentPrompt: (state) => {
           try {
-            return options.augmentSystem!({ state, data: liveData() })
+            return n.prompt.augment!({ state, data: liveData() })
           } catch (e) {
-            if (options.debug) console.log('[page-agent-sdk][augmentSystem] 回调抛错,降级跳过:', (e as Error).message)
+            if (n.debug) console.log('[page-agent-sdk][augmentSystem] 回调抛错,降级跳过:', (e as Error).message)
             return undefined
           }
         },
       }
     : null
   // SDK 事件系统(sdk.hook 注册监听器;emit 外发事件给 options.onEvent + 各 listener,approval_request 不外发,各自 try/catch 隔离)
-  const events = createSdkEvents(options.onEvent)
+  const events = createSdkEvents(n.onEvent)
   const emit = events.emit
 
   // 注入遥测(content-trust-and-observability,默认开无开关):外部内容通道回执组装点
@@ -1363,13 +1337,9 @@ function buildCore(options: ChatSdkOptions, agentId: string, hostWatchState?: { 
   })
 
   // ===== Skill 独立持久化(与 storage 选项分离;默认 indexedDB,可手动指定 id 跨页复用)=====
-  const skillStore: SkillStore | null =
-    options.skillStorage === false ? null : createSkillStore({
-      ...(typeof options.skillStorage === 'object' ? options.skillStorage : {}),
-      id: options.skillStorage && typeof options.skillStorage === 'object' && options.skillStorage.id
-        ? options.skillStorage.id
-        : `agent::${agentId}`,
-    })
+  const skillStore: SkillStore | null = n.skillStorage.enabled
+    ? createSkillStore({ ...(n.skillStorage.config ?? {}), id: n.skillStorage.id })  // id:显式 ?? `agent::<agentId>`(归一函数)
+    : null
 
   // preferences(跨会话用户偏好记忆)已随 4.1.0 移除(config-surface-pruning round2);迁移:自行存储偏好经 systemPrompt/augmentSystem 注入
 
@@ -1377,7 +1347,7 @@ function buildCore(options: ChatSdkOptions, agentId: string, hostWatchState?: { 
   const syncUserSkills = () => {
     const ctrl = skillsMw ? skillsMw.controller : null
     if (ctrl) {
-      const initial = (options.skills || []).filter((s) => !userSkills.some((u) => u.name === s.name))
+      const initial = n.skills.filter((s) => !userSkills.some((u) => u.name === s.name))
       ctrl.set([...initial, ...userSkills])
     }
     core.infoTick.value++
@@ -1406,7 +1376,7 @@ function buildCore(options: ChatSdkOptions, agentId: string, hostWatchState?: { 
         userSkills = [...notInMemory, ...userSkills]
         const ctrl = skillsMw ? skillsMw.controller : null
         if (ctrl) {
-          const initial = (options.skills || []).filter((s) => !userSkills.some((u) => u.name === s.name))
+          const initial = n.skills.filter((s) => !userSkills.some((u) => u.name === s.name))
           ctrl.set([...initial, ...userSkills])
         }
         core.infoTick.value++
@@ -1439,10 +1409,10 @@ function buildCore(options: ChatSdkOptions, agentId: string, hostWatchState?: { 
     ? createSkillsMiddleware([
         // domInspect 开 → 并入 DOM 检视 skill(dom_search/dom_info 按需 load_skill 注入,不占常驻 tool schema;
         // 集成方同名 skill 显式声明优先,不重复;A8:withDataOps/withVfs 按装配态门控「改数据」「vfs 外存」教学)
-        ...(caps.domInspect && !(options.skills || []).some((s) => s.name === domInspectSkillName) ? [makeDomInspectSkill({ withScreenshot: !!screenshotTool, withDomEdit: caps.domEdit, withDataOps: useDataOps && !!finalDataConfig })] : []),
+        ...(caps.domInspect && !n.skills.some((s) => s.name === domInspectSkillName) ? [makeDomInspectSkill({ withScreenshot: !!screenshotTool, withDomEdit: caps.domEdit, withDataOps: useDataOps && !!finalDataConfig })] : []),
     // page-analysis(页面内容分析策略:问题分型/探索纪律/回答纪律;截图/编辑段随装配态)
-    ...(caps.domInspect && !(options.skills || []).some((s) => s.name === pageAnalysisSkillName) ? [makePageAnalysisSkill({ withScreenshot: !!screenshotTool, withDomEdit: caps.domEdit, withVfs: useVfs })] : []),
-        ...(options.skills || []),
+    ...(caps.domInspect && !n.skills.some((s) => s.name === pageAnalysisSkillName) ? [makePageAnalysisSkill({ withScreenshot: !!screenshotTool, withDomEdit: caps.domEdit, withVfs: useVfs })] : []),
+        ...n.skills,
       ], {
         // vfs 启用时注入 readVfs,让 skill 文档源(vfs://path)能读取 vfs 文件
         readVfs: useVfs ? (p: string) => vfsStore.files[p]?.content : undefined,
@@ -1511,15 +1481,15 @@ function buildCore(options: ChatSdkOptions, agentId: string, hostWatchState?: { 
     ...(augmentSystemMw ? [augmentSystemMw] : []),
     ...(contextInspectorMw ? [contextInspectorMw] : []),  // context-inspector:wrapModelCall 快照实际消息构成(大小/分类/占比)
     ...(screenshotChannelMw ? [screenshotChannelMw] : []),  // page-screenshot:vision 截图合成 user 消息通道(工具结果后带图 parts)
-    ...(options.middleware || []),
+    ...n.middleware,
     // 资源预算闸(automation-layer Phase 4):wrapModelCall 每轮检查 token/time,超限 → aborted response 停止 agent + emit BUDGET_EXCEEDED
-    ...(useAutomation ? [createBudgetMiddleware(usage, { tokenBudget: options.tokenBudget, timeBudgetMs: options.timeBudgetMs }, emit)] : []),
+    ...(useAutomation ? [createBudgetMiddleware(usage, { tokenBudget: n.features.automation.tokenBudget, timeBudgetMs: n.features.automation.timeBudgetMs }, emit)] : []),
     // SDK 事件中间件(最末,最后观察):数据写后发 data_change;每轮结束发 message_update
     // 始终装载 —— 集成方可能运行时 sdk.hook() 订阅,构造时无 onEvent 也需就绪;无监听器时 emit 为 no-op,开销可忽略
     createSdkEventMiddleware(emit, messages, liveData, usage),
   ])
 
-  const maxMemoryRounds = options.maxMemoryRounds ?? DEFAULT_MAX_MEMORY_ROUNDS
+  const maxMemoryRounds = n.context.maxMemoryRounds
 
   // flow-robustness P1#3:原 P1-1 的 makeApprovalWatch(send/batch 事件级 30s 自动拒)已移除 ——
   // approval/humanConfirm 中间件本体默认 30s 无响应自动拒(无 UI 路径,装配层注入,见 buildCore),
@@ -1639,7 +1609,7 @@ function buildCore(options: ChatSdkOptions, agentId: string, hostWatchState?: { 
       }
       if (snap.todos?.length) todosMw.reset(snap.todos)
       // memory:options.memory 优先(非空覆盖),否则用持久化的
-      if (snap.memory && !options.memory) memoryMw.reset(snap.memory)
+      if (snap.memory && !n.memory.source) memoryMw.reset(snap.memory)
       // automation 断点续跑:恢复 checkpoint 栈 + 累计 usage(刷新后 restoreLastCheckpoint 能用 + 预算统计连续)
       if (snap.checkpoints?.length && checkpointMgr) checkpointMgr.importStack(snap.checkpoints)
       // 恢复累计 usage(断点续跑:刷新后预算统计连续)。一次性恢复覆盖:此处把 snap.usage 整体赋到 usage;
@@ -1663,7 +1633,7 @@ function buildCore(options: ChatSdkOptions, agentId: string, hostWatchState?: { 
             focusMw.setFocus(null) // 清默认态,逐个 addFocus 重建多焦点
             valid.forEach((f) => focusMw.addFocus(anchoredFocus(f)))
           }
-          if (options.debug && valid.length < foci.length) {
+          if (n.debug && valid.length < foci.length) {
             const dropped = foci.filter((f) => !valid.includes(f)).map((f) => f.path)
             console.warn('[page-agent-sdk][focus] 恢复的焦点部分 path 已失效(schema 变化/无 schema),剔除:', dropped)
           }
@@ -1717,13 +1687,13 @@ function buildCore(options: ChatSdkOptions, agentId: string, hostWatchState?: { 
      * 超时经 degraded/storage 事件留痕);sync:true 额外以独立有限总预算(默认 5000,不受 opTimeoutMs:0 影响)
      * 等待组合后端 mirror 队列+在飞排空(失败只留痕不 reject);无 store 快速 resolve。
      */
-    async flushStorage(opts?: { sync?: boolean; timeoutMs?: number; syncTimeoutMs?: number }): Promise<void> {
+    async flushStorage(flushOpts?: { sync?: boolean; timeoutMs?: number; syncTimeoutMs?: number }): Promise<void> {
       if (!store) return
-      if (opts?.sync) cancelSessionStoreSyncDebounce(store)
-      try { await store.flush(opts?.timeoutMs) } catch { /* flush 自身不 reject;防御 */ }
-      if (opts?.sync) {
-        const budget = opts.syncTimeoutMs !== undefined && Number.isFinite(opts.syncTimeoutMs) && opts.syncTimeoutMs > 0
-          ? Math.min(Math.floor(opts.syncTimeoutMs), 2_147_483_647)
+      if (flushOpts?.sync) cancelSessionStoreSyncDebounce(store)
+      try { await store.flush(flushOpts?.timeoutMs) } catch { /* flush 自身不 reject;防御 */ }
+      if (flushOpts?.sync) {
+        const budget = flushOpts.syncTimeoutMs !== undefined && Number.isFinite(flushOpts.syncTimeoutMs) && flushOpts.syncTimeoutMs > 0
+          ? Math.min(Math.floor(flushOpts.syncTimeoutMs), 2_147_483_647)
           : 5000
         try { await drainSessionStoreSync(store, budget) } catch { /* 同步失败只留痕不 reject */ }
       }
@@ -1736,20 +1706,20 @@ function buildCore(options: ChatSdkOptions, agentId: string, hostWatchState?: { 
       s.__pgLastCheckout?.clear()
     },
 
-    async send(message: string, options?: SendOptions): Promise<string> {
+    async send(message: string, sendOpts?: SendOptions): Promise<string> {
       await core.initDone
       // 存活守卫(rv-core F6):runSerial 排队的 send 在等待期间双实例 unmount(release → refCount 0)后
       // 照常执行会烧 LLM + 写已释放 core;refCount≤0 直接拒(排队等待白等比烧 token 好)
       if (core.refCount <= 0) throw new Error('page-agent-sdk: agent 已释放(unmount),拒绝排队中的 send')
-      // 容错:partial 调用(headless 实测 sdk.send(msg) 不传 options)→ 默认空对象,避免 options.mission 误访问 undefined
-      options = options ?? {}
+      // 容错:partial 调用(headless 实测 sdk.send(msg) 不传 sendOpts)→ 默认空对象,避免 sendOpts.mission 误访问 undefined
+      sendOpts = sendOpts ?? {}
       // mission 显式覆盖(send({mission}) 优先于自动 capture)
-      if (options?.mission && useMission) missionMw.setMission(options.mission)
+      if (sendOpts?.mission && useMission) missionMw.setMission(sendOpts.mission)
       let msg = message
       // image-input-vision 三分支收口(D6 诚实语义):
       // ① 多模态主模型(vision)→ content parts 直发;② 非 vision + 配 images.describe → 集成方识图转述注入(图片不直发);
       // ③ 非 vision + 未配 describe → send 拒绝 + emit(recoverable;不静默丢图 —— 丢图后 agent 凭空回答比报错恶劣)
-      const images = (options.images ?? []).filter((im) => im && (im.dataUri || im.vfsRef || im.url))
+      const images = (sendOpts.images ?? []).filter((im) => im && (im.dataUri || im.vfsRef || im.url))
       if (images.length > MAX_IMAGES_PER_ROUND) {
         throw new Error(`[page-agent-sdk] 单轮最多 ${MAX_IMAGES_PER_ROUND} 张图片(收到 ${images.length})`)
       }
@@ -1767,18 +1737,18 @@ function buildCore(options: ChatSdkOptions, agentId: string, hostWatchState?: { 
       // checkpoint 在 beforeModel save(时点在 push user 后)→ restore 后 messages 已含本轮 user,故用 pushed 标记避免重复 push。
       // flow-robustness P1#12:send 路径同 stream 刷新 vfs 被引用集(原只在 stream 注册 → 跨轮 LRU 淘汰被引用 large_results → vfs_read 404)
       vfsStore?.setProtectedRefs?.(extractVfsRefs(messages))
-      const maxAuto = useAutomation ? (options.maxAutoRetries ?? 1) : 0
+      const maxAuto = useAutomation ? (sendOpts.maxAutoRetries ?? 1) : 0
       let attempt = 0
       let pushed = false
       // P1-1(fix-hang-and-feedback):无响应方路径自动拒确认 + observable error 转发(详见 makeStreamWatch 注释)
-      const streamWatch = makeStreamWatch(options.signal)
+      const streamWatch = makeStreamWatch(sendOpts.signal)
       // abort→冲突收口联动(flow-robustness P0#2):core.stream 入口有同款,send(invoke)路径原本缺失 ——
       // 乐观锁冲突 ask 挂起期间 signal abort 不解 onConflict Promise → send 永不返回(unmount/switch/reset
       // 可解但 headless 编程式 abort 无出路)。abort 即按「保留外部」收口(keep_external 不写入,与生命周期口径一致)
-      if (options.signal) {
+      if (sendOpts.signal) {
         const abortConflict = () => conflictMgr.resolve('keep_external')
-        if (options.signal.aborted) abortConflict()
-        else options.signal.addEventListener('abort', abortConflict, { once: true })
+        if (sendOpts.signal.aborted) abortConflict()
+        else sendOpts.signal.addEventListener('abort', abortConflict, { once: true })
       }
       const sidAtSend = core.sessionId  // 孤儿收口(rv-core F5):invoke 期间 resetSession/switch 换会话的比对锚
       while (true) {
@@ -1786,9 +1756,9 @@ function buildCore(options: ChatSdkOptions, agentId: string, hostWatchState?: { 
           // page-quote:显式 SendOptions.quote 优先且不消费待发;否则消费 pendingQuote(划词/宿主挂起的引用 chip)。
           // automation 重试不重 push(pushed 标记),quote 已随消息不丢;消费即清在此点;S4:anchor 归一后透传
           let explicitQ: MessageQuote | undefined
-          if (options.quote?.text) {
-            const anc = normalizeQuoteAnchor(options.quote.anchor)
-            explicitQ = { text: normalizeQuoteText(options.quote.text), ...(options.quote.source ? { source: options.quote.source } : {}), ...(anc ? { anchor: anc } : {}) }
+          if (sendOpts.quote?.text) {
+            const anc = normalizeQuoteAnchor(sendOpts.quote.anchor)
+            explicitQ = { text: normalizeQuoteText(sendOpts.quote.text), ...(sendOpts.quote.source ? { source: sendOpts.quote.source } : {}), ...(anc ? { anchor: anc } : {}) }
           }
           const q = explicitQ ?? pendingQuote.value ?? undefined
           messages.push({ role: 'user', content: msg, timestamp: Date.now(), ...(images.length ? { images } : {}), ...(q ? { quote: q } : {}) })
@@ -1797,12 +1767,12 @@ function buildCore(options: ChatSdkOptions, agentId: string, hostWatchState?: { 
         }
         try {
           // P1-4(fix-hang-and-feedback):signal 穿透 —— 原 invoke 不带 signal,send 完全不可中断(headless 唯一出路=刷新)
-          let reply = await core.agent!.invoke(messages, options.signal, streamWatch)
+          let reply = await core.agent!.invoke(messages, sendOpts.signal, streamWatch)
           // 孤儿收口(rv-core F5):abort 落在模型调用内 → createAgent 不抛、返回 partial;resetSession 同步
           // 无闸,期间已清态/换 sessionId → 不向新会话推孤儿 assistant 也不落盘(返回 partial 给调用方,
           // 留痕丢弃原因)。refCount≤0 = 已 unmount(release),同理不写已释放 core
-          if (options.signal?.aborted || core.sessionId !== sidAtSend || core.refCount <= 0) {
-            core.agent?.debugLogs?.value?.push({ timestamp: Date.now(), type: 'middleware', data: { stage: 'orphan_round_dropped', fromSession: sidAtSend, aborted: !!options.signal?.aborted, sessionChanged: core.sessionId !== sidAtSend } })
+          if (sendOpts.signal?.aborted || core.sessionId !== sidAtSend || core.refCount <= 0) {
+            core.agent?.debugLogs?.value?.push({ timestamp: Date.now(), type: 'middleware', data: { stage: 'orphan_round_dropped', fromSession: sidAtSend, aborted: !!sendOpts.signal?.aborted, sessionChanged: core.sessionId !== sidAtSend } })
             return reply
           }
           messages.push({ role: 'assistant', content: reply, timestamp: Date.now() })
@@ -1818,7 +1788,7 @@ function buildCore(options: ChatSdkOptions, agentId: string, hostWatchState?: { 
           return reply
         } catch (err) {
           // abort(用户经 signal 中止):不计错误,静默上抛(同 useChat「abort 不计入 error」语义)
-          if (isAbort(err, options.signal)) throw err
+          if (isAbort(err, sendOpts.signal)) throw err
           let ae = asAgentError(err, 'fatal')
           // model-offline-guidance:emit 携带结构化 MODEL_UNAVAILABLE 码(引导文案已由 coreModelCall 装饰进 message;此处兜底装饰经不经 coreModelCall 的错误源;severity 仍 fatal)
           if (decorateModelUnavailable(err)) ae = { ...ae, code: 'MODEL_UNAVAILABLE', message: err instanceof Error ? err.message : ae.message }
@@ -2005,7 +1975,7 @@ function buildCore(options: ChatSdkOptions, agentId: string, hostWatchState?: { 
         }
         newLlm = constructOpenLlmSync(cfg)
       }
-      if (typeof (newLlm as any).bindTools !== 'function' && options.debug) {
+      if (typeof (newLlm as any).bindTools !== 'function' && n.debug) {
         console.warn('[page-agent-sdk][setLlm] 新模型不支持 bindTools(tool calling 会失效)')
       }
       // B3(retry-visibility 边界,2026-09-09):预构造实例内层重试 >0 → warn + observable(与装配期同口径)
@@ -2013,13 +1983,8 @@ function buildCore(options: ChatSdkOptions, agentId: string, hostWatchState?: { 
       currentLlm = llmOpt
       // harden-context-resilience:权威重算 modelCaps(用原 llmOpt,保留 LLMConfig.contextWindow 声明)+ 最小窗口校验 + 集中回灌
       // (setLlm 把 LLMConfig 构造成 BaseChatModel 实例后 contextWindow 声明丢失;onLlmChange 拿不到 → 在此用 llmOpt 重算)
-      const llmCfg = isChatModel(llmOpt) ? undefined : (llmOpt as LLMConfig)
-      modelCaps = resolveModelCaps({
-        model: llmCfg?.model ?? (llmOpt as any).model ?? (llmOpt as any).modelName,
-        contextWindow: options.contextWindow ?? llmCfg?.contextWindow,
-        maxOutputTokens: options.maxOutputTokens ?? llmCfg?.maxOutputTokens,
-        vision: llmCfg?.vision ?? (llmOpt as any).vision,
-      })
+      // instanceCaps:false = 4.x setLlm 路径不读实例自有窗口(与装配期表达式本就不同,原样保留);顶层声明经 n.model.decl 沿用
+      modelCaps = resolveModelCapsFor(llmOpt, n.model.decl, { instanceCaps: false })
       if (modelCaps.contextWindow < MIN_CONTEXT_WINDOW) {
         throw new Error(`[page-agent-sdk][setLlm] 新模型上下文窗口 ${modelCaps.contextWindow} 小于最小支持 ${MIN_CONTEXT_WINDOW}(需 ≥200K 窗口模型)`)
       }
@@ -2030,7 +1995,7 @@ function buildCore(options: ChatSdkOptions, agentId: string, hostWatchState?: { 
       summarizationMw?.setContextWindow?.(modelCaps.contextWindow)
       contextInspectorMw?.setContextWindow?.(modelCaps.contextWindow)
       core.infoTick.value++
-      if (options.debug) console.log('[page-agent-sdk][setLlm] 重解析 modelCaps + 回灌:', modelCaps)
+      if (n.debug) console.log('[page-agent-sdk][setLlm] 重解析 modelCaps + 回灌:', modelCaps)
     },
     /** 运行时更新 memory;支持 string 与同步/异步函数(异步函数后台求值,下一轮 beforeAgent 前就绪)。同步落盘会话快照(memory-architecture-fixes D3)*/
     setMemory(source: string | (() => string | Promise<string>)): void {
@@ -2052,7 +2017,7 @@ function buildCore(options: ChatSdkOptions, agentId: string, hostWatchState?: { 
     /** 运行时替换预声明子 agent 列表(重新生成委派工具 + rebind) */
     setSubagents(configs: SubagentConfig[]): void {
       if (!subagentsController) {
-        if (options.debug) console.warn('[page-agent-sdk][setSubagents] 未配 subagents:[] 或 capabilities.subagent 关闭,忽略')
+        if (n.debug) console.warn('[page-agent-sdk][setSubagents] 未配 subagents:[] 或 capabilities.subagent 关闭,忽略')
         return
       }
       // 注入遥测接线(同初始装配):新进 rag 工具壳接计数留痕(幂等,已接过的 no-op)
@@ -2063,7 +2028,7 @@ function buildCore(options: ChatSdkOptions, agentId: string, hostWatchState?: { 
     /** 运行时追加预声明子 agent */
     addSubagent(config: SubagentConfig): void {
       if (!subagentsController) {
-        if (options.debug) console.warn('[page-agent-sdk][addSubagent] 未配 subagents:[] 或 capabilities.subagent 关闭,忽略')
+        if (n.debug) console.warn('[page-agent-sdk][addSubagent] 未配 subagents:[] 或 capabilities.subagent 关闭,忽略')
         return
       }
       wireContentTelemetry(config.tools, onInjectionSuspicion)  // 注入遥测接线(同 setSubagents)
@@ -2073,7 +2038,7 @@ function buildCore(options: ChatSdkOptions, agentId: string, hostWatchState?: { 
     /** 运行时移除预声明子 agent(by id) */
     removeSubagent(id: string): boolean {
       if (!subagentsController) {
-        if (options.debug) console.warn('[page-agent-sdk][removeSubagent] 未配 subagents:[] 或 capabilities.subagent 关闭,忽略')
+        if (n.debug) console.warn('[page-agent-sdk][removeSubagent] 未配 subagents:[] 或 capabilities.subagent 关闭,忽略')
         return false
       }
       const removed = subagentsController.remove(id)
@@ -2096,11 +2061,11 @@ function buildCore(options: ChatSdkOptions, agentId: string, hostWatchState?: { 
         sessionId: core.sessionId,
         model: isChatModel(currentLlm) ? ((currentLlm as any).model ?? (currentLlm as any).modelName) : (currentLlm as LLMConfig).model,
         // 代理到 createAgent 权威拼装(base + Σ augmentPrompt,含 usageHints/skills/memory/todos/subagents/augmentSystem 等全部段);agent 未构造时回退 base+data(fix-introspection-consistency)
-        systemPrompt: core.agent?.getEffectiveSystemPrompt?.() ?? (baseSystemPrompt + buildDataPrompt(liveData(), options.schemaHint)),
+        systemPrompt: core.agent?.getEffectiveSystemPrompt?.() ?? (baseSystemPrompt + buildDataPrompt(liveData(), n.data.schemaHint)),
         tools: (core.agent?.allTools ?? allTools).map((t) => ({ name: t.name, description: t.description, schema: (t as any).schema, source: toolSources.get(t.name) || 'user' })),
-        skills: (skillsMw ? skillsMw.controller.get() : (options.skills ?? [])).map((s) => ({ name: s.name, description: s.description })),
+        skills: (skillsMw ? skillsMw.controller.get() : n.skills).map((s) => ({ name: s.name, description: s.description })),
         data: liveData() ? { description: liveData()!.description, schema: liveData()!.schema } : undefined,
-        contextPreset: options.contextPreset ?? 'auto',
+        contextPreset: n.context.preset,
         // 压缩触发配置反射(context-economy-phase2:softCap 解析结果可见,集成方可核对提前压缩是否生效)
         compression: {
           contextWindow: modelCaps.contextWindow,
@@ -2119,7 +2084,7 @@ function buildCore(options: ChatSdkOptions, agentId: string, hostWatchState?: { 
         // auto-host-watch 反射:配置存在才出现(_createChatSdk 传入 state 载体);enabled=false = 服务端/headless 特性探测全缺(合法 no-op)
         ...(hostWatchState ? { hostWatch: { ...hostWatchState } } : {}),
         // 一次性授权反射(4.26):配置存在才出现;grantedTools = 当前会话已免确认的工具名(宿主据此做撤销 UI)
-        ...(options.approval ? { approvals: { remember: options.approval.remember === true, grantedTools: [...approvalGrants] } } : {}),
+        ...(n.approval.present ? { approvals: { remember: n.approval.remember, grantedTools: [...approvalGrants] } } : {}),
         llmRetries: core.agent?.getLlmRetries?.() ?? 0,
         llmCallFailures: core.agent?.getLlmCallFailures?.() ?? 0,
         // A9 观测面:收口门禁会话累计(page_assertion_gate 键存在性 = S3 domInspect 装配反射) +
@@ -2141,14 +2106,14 @@ function buildCore(options: ChatSdkOptions, agentId: string, hostWatchState?: { 
         workingMemory: useWorkingMemory ? workingMemoryMw.getWorkingMemory() : undefined,
         focus: useFocus ? focusMw.getFocus() : undefined,
         focuses: useFocus ? focusMw.getFocuses() : [],
-        actions: actionsToInspectInfo(options.actions ?? {}),
+        actions: actionsToInspectInfo(n.actions),
         subagent: {
           enabled: !!subagentMw,
-          maxDepth: options.subagent?.maxDepth ?? 1,
-          maxParallel: options.subagent?.maxParallel ?? 4,
+          maxDepth: n.subagent.maxDepth ?? 1,
+          maxParallel: n.subagent.maxParallel ?? 4,
           // 单次委派总时长(flow-robustness P1#4:undefined → 默认 1800000(2026-08-28 抬升对齐流总时长);0 = 关;反射实际生效值)
-          timeoutMs: options.subagent?.timeoutMs !== undefined ? (options.subagent.timeoutMs > 0 ? options.subagent.timeoutMs : 0) : 1_800_000,
-          allowedTools: options.subagent?.allowedTools ?? [],
+          timeoutMs: n.subagent.timeoutMs !== undefined ? (n.subagent.timeoutMs > 0 ? n.subagent.timeoutMs : 0) : 1_800_000,
+          allowedTools: n.subagent.allowedTools,
           // 预声明子 agent 列表(动态:反映 setSubagents/addSubagent/removeSubagent 后的最新;含 thinkingMode/thinkingApplied 反射)
           subagents: (subagentsController?.get() ?? []).map(reflectSubagentThinking),
           // 观察层:运行中(active)+ 历史(history LRU≤20)委派状态(会话级,实时反映)
@@ -2160,7 +2125,7 @@ function buildCore(options: ChatSdkOptions, agentId: string, hostWatchState?: { 
         verify: {
           enabled: !!verifyMw,
           maxAttempts: useVerify ? verifyMaxAttempts : 0,
-          adversarial: useVerify && !!options.verify?.adversarial,
+          adversarial: useVerify && n.features.verify.adversarial,
         },
         // 上下文构成快照(每轮 wrapModelCall 覆盖;复用 state.lastCompression 注入压缩统计,非新增写入路径)
         context: (() => {
@@ -2223,7 +2188,7 @@ function buildCore(options: ChatSdkOptions, agentId: string, hostWatchState?: { 
     /** 显式设置/覆盖 mission(传 {goal} 重设;传 {goal,criteria} 整体替换;传 {} 清空);capabilities 关时 warn 不抛 */
     setMission(m: Partial<Mission>): void {
       if (!useMission) {
-        if (options.debug) console.warn('[page-agent-sdk][mission] capabilities.missionAnchor 关闭,setMission 忽略')
+        if (n.debug) console.warn('[page-agent-sdk][mission] capabilities.missionAnchor 关闭,setMission 忽略')
         return
       }
       missionMw.setMission(m)
@@ -2239,24 +2204,24 @@ function buildCore(options: ChatSdkOptions, agentId: string, hostWatchState?: { 
     },
     /** 设置聚焦焦点(替换全部;path 经 getSchemaAtPath 校验在 schema 内才可聚焦);非法/无 schema 返回 {ok:false,error};capabilities.focus:false 返回 {ok:false} 不抛 */
     setFocus(focus: Focus): { ok: boolean; error?: string } {
-      const r = validateFocusInput(focus, 'setFocus', useFocus, () => liveData()?.schema, options.debug)
+      const r = validateFocusInput(focus, 'setFocus', useFocus, () => liveData()?.schema, n.debug)
       if (!r.ok) return r
       focusMw.setFocus(anchoredFocus(focus))
-      if (options.debug && focusMw.isInvokeActive()) console.info('[page-agent-sdk][focus] 在途流程进行中,聚焦将在下一次输入生效(当前流程不受影响)')
+      if (n.debug && focusMw.isInvokeActive()) console.info('[page-agent-sdk][focus] 在途流程进行中,聚焦将在下一次输入生效(当前流程不受影响)')
       core.infoTick.value++ // 触发 DebugDrawer 刷新
       return { ok: true }
     },
     /** 追加聚焦焦点(multi-focus 累积,去重 by path;校验同 setFocus);capabilities.focus:false 返回 {ok:false} */
     addFocus(focus: Focus): { ok: boolean; error?: string } {
-      const r = validateFocusInput(focus, 'addFocus', useFocus, () => liveData()?.schema, options.debug)
+      const r = validateFocusInput(focus, 'addFocus', useFocus, () => liveData()?.schema, n.debug)
       if (!r.ok) return r
       // 焦点数上限:augmentPrompt 为每个焦点注入子树 schema,过多撑爆 system prompt(harden-context-resilience 25% 预算会 drop)
       if (focusMw.getFocuses().length >= 8) {
-        if (options.debug) console.warn('[page-agent-sdk][focus] addFocus 拒绝:焦点数已达上限 8(augmentPrompt 注入每焦点子树 schema,过多致 system prompt 超预算)')
+        if (n.debug) console.warn('[page-agent-sdk][focus] addFocus 拒绝:焦点数已达上限 8(augmentPrompt 注入每焦点子树 schema,过多致 system prompt 撑爆)')
         return { ok: false, error: '焦点数上限 8(避免 system prompt 撑爆)' }
       }
       focusMw.addFocus(anchoredFocus(focus))
-      if (options.debug && focusMw.isInvokeActive()) console.info('[page-agent-sdk][focus] 在途流程进行中,聚焦将在下一次输入生效(当前流程不受影响)')
+      if (n.debug && focusMw.isInvokeActive()) console.info('[page-agent-sdk][focus] 在途流程进行中,聚焦将在下一次输入生效(当前流程不受影响)')
       core.infoTick.value++
       return { ok: true }
     },
@@ -2279,8 +2244,8 @@ function buildCore(options: ChatSdkOptions, agentId: string, hostWatchState?: { 
       pendingQuote.value = norm ? { text: norm, ...(source ? { source } : {}), ...(anc ? { anchor: anc } : {}) } : null
     },
     /** S2 宿主变更通知(host-integration-contract):幂等可重复调 —— 流内触发页面读占位失效,跨轮注入一次性重读提示段 */
-    notifyHostChange(opts?: { reason?: string }): void {
-      const reason = typeof opts?.reason === 'string' ? opts.reason.trim().slice(0, 200) : ''
+    notifyHostChange(notifyOpts?: { reason?: string }): void {
+      const reason = typeof notifyOpts?.reason === 'string' ? notifyOpts.reason.trim().slice(0, 200) : ''
       hostChangeState.epoch += 1
       // notices 去重封顶(≤5,防滥用刷屏;占位本身是替换不涨 token)
       if (reason && !hostChangeState.notices.includes(reason)) hostChangeState.notices.push(reason)
@@ -2377,7 +2342,7 @@ function buildCore(options: ChatSdkOptions, agentId: string, hostWatchState?: { 
       console.warn('[page-agent-sdk][persist] 存储初始化 5s 未就绪(可能被其他标签页锁住),已放行;持久化暂降级内存,就绪后自动恢复')
       emit({ type: 'error', message: '存储初始化 5s 未就绪(IDB blocked?),已放行降级运行', severity: 'observable', code: 'STORAGE_READY_TIMEOUT' } as any)
     }
-    const sessOpts = options.session || {}
+    const sessOpts = n.session
     if (sessOpts.id) {
       core.sessionId = sessOpts.id
       const { snap, failed } = await safeLoad(core.sessionId)
@@ -2386,12 +2351,12 @@ function buildCore(options: ChatSdkOptions, agentId: string, hostWatchState?: { 
         emit({ type: 'session_restored', sessionId: core.sessionId, rounds: snap.messages?.length ?? 0 })
       } else if (failed) await startDegradedSession(sessOpts.id, failed, sessOpts.title)
       else await store.createSession(agentId, sessOpts.title, core.sessionId)  // 读正常但无快照(meta 空会话):沿用显式 id(现状)
-    } else if (sessOpts.autoResume !== false) {
+    } else if (sessOpts.autoResume) {
       const { sessions, failed: listFailed } = await safeList()
       if (listFailed) {
         await startDegradedSession(undefined, `会话列表读取失败(${listFailed})`, sessOpts.title)  // 列表都读不到:新建会话并留痕(带实际 id),不猜哪条是最近会话
       } else {
-        if (options.debug) console.log('[page-agent-sdk][restore] listSessions', agentId, sessions.length, sessions.map((s) => s.sessionId))
+        if (n.debug) console.log('[page-agent-sdk][restore] listSessions', agentId, sessions.length, sessions.map((s) => s.sessionId))
         if (sessions.length) {
           const firstId = sessions[0].sessionId
           core.sessionId = firstId
@@ -2399,15 +2364,15 @@ function buildCore(options: ChatSdkOptions, agentId: string, hostWatchState?: { 
           if (snap) {
             core.applySnapshot(snap)
             emit({ type: 'session_restored', sessionId: core.sessionId, rounds: snap.messages?.length ?? 0 })
-            if (options.debug) console.log('[page-agent-sdk][restore] 恢复会话', core.sessionId, `${snap.messages?.length ?? 0} msgs`)
+            if (n.debug) console.log('[page-agent-sdk][restore] 恢复会话', core.sessionId, `${snap.messages?.length ?? 0} msgs`)
           } else if (failed) {
             await startDegradedSession(firstId, failed, sessOpts.title)  // 降级到新会话,不采纳首条 id(防覆盖原历史)
-          } else if (options.debug) {
+          } else if (n.debug) {
             console.log('[page-agent-sdk][restore] 会话 meta 存在但快照为空', core.sessionId)
           }
         } else {
           core.sessionId = await store.createSession(agentId, sessOpts.title)
-          if (options.debug) console.log('[page-agent-sdk][restore] 新建会话(无历史)', core.sessionId)
+          if (n.debug) console.log('[page-agent-sdk][restore] 新建会话(无历史)', core.sessionId)
         }
       }
     } else {
@@ -2415,7 +2380,7 @@ function buildCore(options: ChatSdkOptions, agentId: string, hostWatchState?: { 
     }
     // memory 落盘(memory-architecture-fixes D3):每次启动确保持久化(options.memory 或 applySnapshot 恢复的值/预挂载 setMemory 的值;
     // 空则跳过省一次写)。加载时 options.memory 优先已在 applySnapshot 处理;函数 source 落盘已解析文本
-    if (useMemory && (options.memory || memoryMw.get())) sl.persistSave({ memory: memoryMw.get() || (typeof options.memory === 'string' ? options.memory : '') })
+    if (useMemory && (n.memory.source || memoryMw.get())) sl.persistSave({ memory: memoryMw.get() || (typeof n.memory.source === 'string' ? n.memory.source : '') })
     void sl.refreshSessions()  // session-history Phase 6:init 载入会话后刷新历史列表(内部已吞错)
   }
 
@@ -2505,7 +2470,7 @@ function buildCore(options: ChatSdkOptions, agentId: string, hostWatchState?: { 
    */
   // F3:图片发送管线委托 tools/imageInput(stow 原图收口 + describe 旁路;modelCaps 为 let → getter 传活值)
   const imagePipeline = createImagePipeline({
-    getConfig: () => options.images,
+    getConfig: () => n.images,
     getVision: () => modelCaps.vision === true,
     emit,
     getVfsStore: () => core.vfsStore,
@@ -2515,7 +2480,7 @@ function buildCore(options: ChatSdkOptions, agentId: string, hostWatchState?: { 
   // F2b:会话持久化 + 生命周期族委托 sdk/sessionLifecycle(依赖显式传;修前闭包隐式捕获 20+ 绑定,P0-4 温床)
   const sl = createSessionLifecycle({
     agentId,
-    options,
+    normalized: n,
     emit,
     getStore: () => store,
     core,
@@ -2542,9 +2507,9 @@ function buildCore(options: ChatSdkOptions, agentId: string, hostWatchState?: { 
     // setTools rebind 迟到注入(下一轮 LLM 即可用;就绪前对话正常,只是暂无 MCP 工具)。
     // 竞态安全:若握手在下方 createAgent 前完成(constructLlmFromConfig 的 await 间隙),allTools 重建后
     // 直接随 tools: allTools 进 agent;若在之后走 setTools 注入 —— 两路幂等不重复。
-    if (options.mcp?.length) {
+    if (n.mcp?.length) {
       void connectAllMcpServers({
-        servers: options.mcp!,
+        servers: n.mcp!,
         emit,
         isReleased: () => mcpBackgroundReleased,
         core: { mcpClosers: core.mcpClosers, mcpServers: core.mcpServers, mcpFailed: core.mcpFailed, infoTick: core.infoTick },
@@ -2567,22 +2532,22 @@ function buildCore(options: ChatSdkOptions, agentId: string, hostWatchState?: { 
           if (core.agent) core.agent.setTools(allTools)
           core.infoTick.value++
         },
-        debug: options.debug,
+        debug: n.debug,
       })
     }
     // 主 LLM:实例直传;LLMConfig 经 constructLlmFromConfig(provider 分支,Anthropic 动态 import)构造实例注入
-    // 实例路径过 ensureAnthropicShaping(fix-common-path-failures 1.2;配置路径已在 constructLlmFromConfig 内打)
-    const mainLlm = isChatModel(options.llm) ? (ensureAnthropicShaping(options.llm) as BaseChatModel) : await constructLlmFromConfig(options.llm as LLMConfig)
+    // 实例路径过 ensureAnthropicShaping(fix-common-path-failures 1.2;配置路径已在 constructLlmFromConfig 内打);实例化留在这里(归一函数只分类)
+    const mainLlm = n.model.isInstance ? (ensureAnthropicShaping(n.model.input as BaseChatModel) as BaseChatModel) : await constructLlmFromConfig(n.model.input as LLMConfig)
     // B3(retry-visibility 边界,2026-09-09):预构造实例内层重试 >0 → warn + observable(SDK 构造路径内层恒 0 不触发)
     flagInstanceInnerRetries(mainLlm, { emit })
     core.agent = createAgent({
       llm: mainLlm,
       // model-text-i18n(D3):i18n.locale 驱动模型可见文本(工具描述/usageHints/门禁);经内部扩展字段传给 createAgent
-      ...(options.i18n?.locale === 'en-US' ? { locale: 'en-US' } : {}),
+      ...(n.en ? { locale: 'en-US' } : {}),
       systemPrompt: baseSystemPrompt,
       tools: allTools,
       middleware: middlewares,
-      maxToolRounds: options.maxToolRounds,
+      maxToolRounds: n.limits.maxToolRounds,
       // section-orchestrator 0a:轮次预算提醒的委派教学按能力感知(subagent:false 集成不点名不存在的工具;
       // 默认只读 spawn_agent 也算委派能力 —— subagents 未声明时 subagentsForAssemble 为 undefined 但工具在场)
       hasSubagent: useSubagent,
@@ -2592,14 +2557,14 @@ function buildCore(options: ChatSdkOptions, agentId: string, hostWatchState?: { 
       // action 语义标记(action-host-semantics):页面依据/事实清单口径扩展(空集 = 零行为差)
       pageReadTools: hostReadActionNames.size ? hostReadActionNames : undefined,
       deferredWriteTools: deferredWriteActionNames.size ? deferredWriteActionNames : undefined,
-      maxRetries: options.maxRetries,
+      maxRetries: n.limits.maxRetries,
       // P1-7(fix-hang-and-feedback):流停滞看门狗(默认 90s;0 关;chunk 间隔超时中断防 loading 永转)
-      stallMs: options.streamStallMs ?? DEFAULT_STREAM_STALL_MS,
+      stallMs: n.limits.stream.stallMs,
       // 流总时长上限(默认 1800s;0 关;启动阶段同样受限,见 createAgent 启动闸):间隔看门狗盲区兜底 —— 空转帧黑洞 chunk 不断但无实质内容
-      streamMaxMs: options.streamMaxDurationMs ?? DEFAULT_STREAM_MAX_DURATION_MS,
+      streamMaxMs: n.limits.stream.maxDurationMs,
       // per-tool 看门狗(flow-robustness P0#1,默认 120s / 0 关):只对集成方注入工具生效(toolWatchdog 打标)
-      toolTimeoutMs: options.toolTimeoutMs,
-      maxParallelTools: options.maxParallelTools,
+      toolTimeoutMs: n.limits.toolTimeoutMs,
+      maxParallelTools: n.limits.maxParallelTools,
       // 模型能力透传(已在 buildCore 解析,声明优先 > 表 > 缺省):驱动 maxTokens 缺省与 offload 阈值
       contextWindow: modelCaps.contextWindow,
       maxOutputTokens: modelCaps.maxOutputTokens,
@@ -2609,9 +2574,9 @@ function buildCore(options: ChatSdkOptions, agentId: string, hostWatchState?: { 
       // verify 自纠上限:装载 verify 时用 verify.maxAttempts(默认 2),否则 0(关闭自纠 = 现状)
       maxVerifyAttempts: useVerify ? verifyMaxAttempts : 0,
       // C4 单 invoke token 预算(opt-in,默认关):超限友好收口;与 automation 全局 tokenBudget 正交
-      roundTokenBudget: options.roundTokenBudget ?? 0,
+      roundTokenBudget: n.limits.roundTokenBudget,
       // stale-read-invalidation(默认 true):窗口内写后旧读占位;false 主/子一致关闭零变化
-      staleReadInvalidation: options.staleReadInvalidation,
+      staleReadInvalidation: n.features.staleReadInvalidation,
       // setLlm 后回调:重解析模型能力(contextWindow/maxOutputTokens 影响 offload 阈值/压缩)
       onLlmChange: (newLlm: BaseChatModel) => {
         // 仅更新实例引用;modelCaps 重算 + 最小窗口校验 + 集中回灌由 createChatSdk.setLlm 权威处理
@@ -2619,7 +2584,7 @@ function buildCore(options: ChatSdkOptions, agentId: string, hostWatchState?: { 
         //  onLlmChange 拿不到原 cfg.contextWindow → 在 setLlm 用原 llmOpt 重算更准)
         currentLlm = newLlm
       },
-      debug: options.debug,
+      debug: n.debug,
     })
     // server-sync 内部 debug 留痕(如 storage_sync_conflict)接入 debugLogs;早期缓冲通过 subscribe 一次冲刷
     if (store) {
@@ -2645,32 +2610,33 @@ function buildCore(options: ChatSdkOptions, agentId: string, hostWatchState?: { 
 
 export function _createChatSdk(options: ChatSdkOptions, mounter?: DialogMounter): ChatSdk {
   // ===== agent 实例 id(多共存隔离)=====
+  // 随机 id 生成 + 告警是有副作用的步骤,须在归一化之前执行(skillStorage 缺省 id 以 agentId 为输入)—— raw.id 仅此两处直读(白名单)
   const agentId: string = options.id ?? makeId()
   if (!options.id) {
     console.warn(
       `[page-agent-sdk] 未传 options.id,已生成随机 id "${agentId}"。刷新后持久化数据无法恢复,请传稳定 id。`,
     )
   }
+  // ===== 归一配置(任务 1.0:下游只读归一结果,不再直读 options.<键>)=====
+  const n = normalizeOptions(options, { agentId })
   // 流式输出(默认 true 逐字);false 时 ChatDialog 走非流式 fetchResponse(等整段)
-  const streaming = options.streaming ?? true
-  const ui = options.ui ?? 'default'
+  const streaming = n.ui.streaming
+  const uiEnabled = n.ui.enabled
 
   // ===== auto-host-watch S1:hostWatch 声明式自动报案(配置即开关;mount 装配 / unmount dispose)=====
   // state 载体穿透进 buildCore 供 inspect() 反射;同构配置在服务端(headless/无 window)合法 no-op(enabled=false)
-  const hostWatchCfg = options.hostWatch === true
-    ? { url: true }
-    : options.hostWatch && typeof options.hostWatch === 'object' ? options.hostWatch : null
+  const hostWatchCfg = n.features.hostWatch
   const hostWatchState = { enabled: false, url: false, pushState: false, title: false, autoNotified: 0 }
   let hostWatcherHandle: HostWatcherHandle | null = null
 
   // ===== 获取或创建 core(shareContext 时同 id 复用)=====
   let core: AgentCore
-  const existing = options.shareContext ? sharedCores.get(agentId) : undefined
+  const existing = n.session.shareContext ? sharedCores.get(agentId) : undefined
   if (existing) {
     core = existing
   } else {
-    core = buildCore(options, agentId, hostWatchCfg ? hostWatchState : undefined)
-    if (options.shareContext) sharedCores.set(agentId, core)
+    core = buildCore(n, agentId, hostWatchCfg ? hostWatchState : undefined)
+    if (n.session.shareContext) sharedCores.set(agentId, core)
   }
   core.refCount++ // 本实例持有一引用
 
@@ -2679,7 +2645,7 @@ export function _createChatSdk(options: ChatSdkOptions, mounter?: DialogMounter)
   let dialogController: DialogController | null = null
 
   // 对话框 UI 配置(归组写法;mount 渲染 ChatDialog 时读取)
-  const dialogCfg = resolveDialogConfig(options)
+  const dialogCfg = n.ui.dialog
   let flushHandler: (() => void) | null = null
   let visHandler: (() => void) | null = null
 
@@ -2692,7 +2658,7 @@ export function _createChatSdk(options: ChatSdkOptions, mounter?: DialogMounter)
     }
     // mount 时传 container 覆盖 options.container(异步绑定:创建时可不传,mount 时才指定)
     // E6:局部变量覆盖,不回写 options(保持用户传入对象不变)
-    const container = overrideContainer !== undefined ? overrideContainer : options.container
+    const container = overrideContainer !== undefined ? overrideContainer : n.container
 
     // 装 flush/visibility 兜底 handler(headless 与 UI 两模式共用;防丢 debounce 内的待写)
     const installFlush = () => {
@@ -2745,8 +2711,8 @@ export function _createChatSdk(options: ChatSdkOptions, mounter?: DialogMounter)
     installHostWatcher()
 
     // headless:不渲染 UI(ui 显式 false,或 headless 入口未注入 mounter —— 后者无 mounter 但 ui 非 false → warn 降级提示)
-    if (ui === false || !mounter) {
-      if (ui !== false) {
+    if (!uiEnabled || !mounter) {
+      if (uiEnabled) {
         console.warn('[page-agent-sdk/headless] 未含 UI 组件,ui 渲染降级 headless;如需 UI 请 import page-agent-sdk 主包')
       }
       installFlush()
@@ -2762,8 +2728,8 @@ export function _createChatSdk(options: ChatSdkOptions, mounter?: DialogMounter)
       el: el as HTMLElement,
       core,
       dialogCfg,
-      i18n: options.i18n,
-      debug: options.debug === true,
+      i18n: n.i18n,
+      debug: n.debug === true,
       streaming,
       runSerial: core.runSerial,  // P1-11:core 级串行闸(UI 会话按钮与 API 层同链)
       hide,
@@ -2825,9 +2791,9 @@ export function _createChatSdk(options: ChatSdkOptions, mounter?: DialogMounter)
     hide,
     show,
     // P1-4(fix-hang-and-feedback):send/batch 接外部 signal(可中断);内部 controller 登记进注册表供 unmount/switchSession 收口
-    send: (msg, opts) => core.runSerial(async () => {
-      const { controller, untrack } = core.trackActive(opts?.signal)
-      try { return await core.send(msg, { ...opts, signal: controller.signal }) } finally { untrack() }
+    send: (msg, sendOpts) => core.runSerial(async () => {
+      const { controller, untrack } = core.trackActive(sendOpts?.signal)
+      try { return await core.send(msg, { ...sendOpts, signal: controller.signal }) } finally { untrack() }
     }),
     /** 批处理(automation):逐任务跑 agent,每任务前 checkpoint,任务间错误隔离(单任务失败不中断整批);详见 ChatSdk.batch */
     batch: (tasks, onProgress, signal) => core.runSerial(async () => {
@@ -2869,7 +2835,7 @@ export function _createChatSdk(options: ChatSdkOptions, mounter?: DialogMounter)
     /** 显式持久化当前轮(headless sdk.stream 不自动落盘,需手动调;storage 未开启 → no-op) */
     afterRound: core.afterRound,
     /** 等待持久化落定(默认本地 pending+in-flight;sync:true 有界等待远端 mirror 队列;不 reject) */
-    flushStorage: (opts) => core.flushStorage(opts),
+    flushStorage: (flushOpts) => core.flushStorage(flushOpts),
     /** 清除代码资产复用缓存(用户「重新生成」前调):清 vfs 未提交重试集合 + checkout hash,强制子 agent 重新生成而非复用工作副本 */
     clearCodeReuse: () => core.clearCodeReuse(),
     /** 调试日志(供 DebugDrawer 等;switchSession/onClear 清空) */
@@ -2985,19 +2951,19 @@ export function _createChatSdk(options: ChatSdkOptions, mounter?: DialogMounter)
      * 默认经 schema 校验,不合法返回 {ok:false,error};校验通过写入并发 data_change 事件,返回 {ok:true}。
      * opts.validate:false 跳过校验(集成方自行保证数据合法);opts.emit:false 不发 data_change 事件。
      */
-    importData: (json, opts) => {
+    importData: (json, importOpts) => {
       const cfg = core.liveData()
       if (!cfg || !core.dataOpsController) return { ok: false, error: 'dataOps 未开启或无主数据' }
       const bind = cfg.bind
       if (bind == null || typeof bind !== 'object') return { ok: false, error: '主数据 bind 非对象,无法就地还原(集成方应用对象包裹)' }
-      if (opts?.validate !== false) {
+      if (importOpts?.validate !== false) {
         const r = (cfg.schema as any).safeParse(json)
         if (!r.success) return { ok: false, error: 'schema 校验失败:' + (r.error?.message ?? '未知错误') }
       }
       restoreInPlace(bind as Record<string, unknown> | unknown[], json)
       core.dataOpsController?.markDataDirty?.()  // 整体替换 bind → 标脏(下次 checkpoint save 必 clone 新基线,防复用旧 bind clone)
       core.workingMemoryMw.reset()  // 整体替换主数据:旧定位路径/hash 已失效(memory-architecture-fixes D2)
-      if (opts?.emit !== false) core.emit({ type: 'data_change', operation: 'set', value: bind })
+      if (importOpts?.emit !== false) core.emit({ type: 'data_change', operation: 'set', value: bind })
       return { ok: true }
     },
     /** 往 vfs 异步注入/更新文件(集成方侧命令式入口;与 vfs_write 工具一致语义) */

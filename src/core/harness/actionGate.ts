@@ -1,6 +1,6 @@
 import { pathsOverlap, effectivePageReadTools } from './readInvalidation'
 import { stripQuoteContext } from '../tools/quoteInput'
-import { resolveModelLocale, resolveModelText } from './modelText'
+import { resolveModelText } from './modelText'
 
 /**
  * imperative-zero-tool-gate 纯函数 —— 操作指令零工具收尾门禁(防「谎报完成」)

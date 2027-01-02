@@ -1,0 +1,215 @@
+{
+  "callSites": {
+    "total": 17,
+    "auto": 0,
+    "partial": 13,
+    "manual": 4,
+    "unchanged": 0
+  },
+  "manualByReason": {
+    "approval-human-confirm-tool-non-literal": 1,
+    "approval-intercepts-nothing": 1,
+    "approval-tools-non-literal": 1,
+    "capabilities-non-literal": 3,
+    "computed-key": 1,
+    "context-options-non-literal": 1,
+    "foreign-spread": 1,
+    "human-confirm-non-literal": 1,
+    "non-literal-arg": 4,
+    "storage-enabled-non-literal": 1,
+    "target-conflict": 1,
+    "ui-non-literal-merge": 2,
+    "unrecognized-receiver": 5,
+    "verify-enabled-non-literal": 1
+  },
+  "apiRenames": {
+    "afterRound": {
+      "total": 1,
+      "auto": 0,
+      "manual": 1
+    },
+    "flushStorage": {
+      "total": 1,
+      "auto": 0,
+      "manual": 1
+    },
+    "hook": {
+      "total": 1,
+      "auto": 0,
+      "manual": 1
+    },
+    "listSessions": {
+      "total": 1,
+      "auto": 0,
+      "manual": 1
+    },
+    "setLlm": {
+      "total": 1,
+      "auto": 0,
+      "manual": 1
+    }
+  },
+  "sites": [
+    {
+      "line": 6,
+      "status": "partial",
+      "manual": [
+        "capabilities-non-literal"
+      ]
+    },
+    {
+      "line": 7,
+      "status": "partial",
+      "manual": [
+        "capabilities-non-literal"
+      ]
+    },
+    {
+      "line": 8,
+      "status": "partial",
+      "manual": [
+        "capabilities-non-literal"
+      ]
+    },
+    {
+      "line": 12,
+      "status": "partial",
+      "manual": [
+        "foreign-spread"
+      ]
+    },
+    {
+      "line": 14,
+      "status": "manual",
+      "manual": [
+        "non-literal-arg"
+      ]
+    },
+    {
+      "line": 15,
+      "status": "manual",
+      "manual": [
+        "non-literal-arg"
+      ]
+    },
+    {
+      "line": 18,
+      "status": "manual",
+      "manual": [
+        "non-literal-arg"
+      ]
+    },
+    {
+      "line": 19,
+      "status": "manual",
+      "manual": [
+        "non-literal-arg"
+      ]
+    },
+    {
+      "line": 22,
+      "status": "partial",
+      "manual": [
+        "computed-key"
+      ]
+    },
+    {
+      "line": 25,
+      "status": "partial",
+      "manual": [
+        "target-conflict"
+      ]
+    },
+    {
+      "line": 26,
+      "status": "partial",
+      "manual": [
+        "ui-non-literal-merge",
+        "ui-non-literal-merge"
+      ]
+    },
+    {
+      "line": 29,
+      "status": "partial",
+      "manual": [
+        "storage-enabled-non-literal"
+      ]
+    },
+    {
+      "line": 30,
+      "status": "partial",
+      "manual": [
+        "verify-enabled-non-literal"
+      ]
+    },
+    {
+      "line": 31,
+      "status": "partial",
+      "manual": [
+        "human-confirm-non-literal"
+      ]
+    },
+    {
+      "line": 32,
+      "status": "partial",
+      "manual": [
+        "approval-tools-non-literal"
+      ]
+    },
+    {
+      "line": 33,
+      "status": "partial",
+      "manual": [
+        "approval-human-confirm-tool-non-literal",
+        "approval-intercepts-nothing"
+      ]
+    },
+    {
+      "line": 34,
+      "status": "partial",
+      "manual": [
+        "context-options-non-literal"
+      ]
+    },
+    {
+      "line": 37,
+      "status": "manual",
+      "api": "afterRound",
+      "manual": [
+        "unrecognized-receiver"
+      ]
+    },
+    {
+      "line": 38,
+      "status": "manual",
+      "api": "flushStorage",
+      "manual": [
+        "unrecognized-receiver"
+      ]
+    },
+    {
+      "line": 39,
+      "status": "manual",
+      "api": "hook",
+      "manual": [
+        "unrecognized-receiver"
+      ]
+    },
+    {
+      "line": 40,
+      "status": "manual",
+      "api": "setLlm",
+      "manual": [
+        "unrecognized-receiver"
+      ]
+    },
+    {
+      "line": 41,
+      "status": "manual",
+      "api": "listSessions",
+      "manual": [
+        "unrecognized-receiver"
+      ]
+    }
+  ]
+}
